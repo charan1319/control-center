@@ -3,7 +3,7 @@ import fastifyStatic from '@fastify/static';
 import fastifyWebSocket from '@fastify/websocket';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, basename } from 'node:path';
-import { hostname } from 'node:os';
+import { hostname, uptime } from 'node:os';
 import { execFileSync, execFile, execSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, watch, openSync, readSync, fstatSync, closeSync, readdirSync, statSync } from 'node:fs';
@@ -335,28 +335,37 @@ function hookRateLimited(ip) {
 // Returns array of session_ids that were marked stopped.
 function cleanupZombies() {
   const liveTmuxNames = new Set(ptyManager.listTmuxSessions().map(s => s.name));
+  const bootTimeMs = Date.now() - uptime() * 1000;
   const active = db.getActiveSessions();
   const stopped = [];
 
   for (const s of active) {
-    if (s.status === 'waiting_permission') continue;
     const hasLiveTmux = s.tmux_target && liveTmuxNames.has(s.tmux_target);
-    if (!hasLiveTmux) {
-      const msAgo = s.last_heartbeat
-        ? Date.now() - new Date(s.last_heartbeat.replace(' ', 'T') + 'Z').getTime()
-        : Infinity;
-      if (msAgo > 4 * 60 * 60 * 1000) {
-        db.updateStatus(s.session_id, 'stopped');
-        stopped.push(s.session_id);
+    if (hasLiveTmux) continue;
 
-        // Notify dashboard if a todo was linked to this zombie session
-        const todo = db.getTodoBySessionId(s.session_id);
-        if (todo) {
-          const msg = JSON.stringify({ type: 'todo_session_stopped', todo_id: todo.id, session_id: s.session_id });
-          for (const client of dashboardClients) {
-            try { if (client.readyState === 1) client.send(msg); } catch {}
-          }
-        }
+    const heartbeatMs = s.last_heartbeat
+      ? new Date(s.last_heartbeat.replace(' ', 'T') + 'Z').getTime()
+      : null;
+    // A tmux-managed session cannot survive a host reboot: pane gone + last
+    // heartbeat predating boot means it died with the host, regardless of
+    // status or heartbeat age. Sessions without a tmux_target (registered
+    // from outside Control Center) keep the conservative 4-hour rule.
+    const diedWithHost = s.tmux_target && (heartbeatMs === null || heartbeatMs < bootTimeMs);
+    if (!diedWithHost) {
+      if (s.status === 'waiting_permission') continue;
+      const msAgo = heartbeatMs === null ? Infinity : Date.now() - heartbeatMs;
+      if (msAgo <= 4 * 60 * 60 * 1000) continue;
+    }
+
+    db.updateStatus(s.session_id, 'stopped');
+    stopped.push(s.session_id);
+
+    // Notify dashboard if a todo was linked to this zombie session
+    const todo = db.getTodoBySessionId(s.session_id);
+    if (todo) {
+      const msg = JSON.stringify({ type: 'todo_session_stopped', todo_id: todo.id, session_id: s.session_id });
+      for (const client of dashboardClients) {
+        try { if (client.readyState === 1) client.send(msg); } catch {}
       }
     }
   }
@@ -1452,6 +1461,7 @@ export async function buildServer(opts = {}) {
         cwd: cwd || process.env.HOME,
         initialPrompt: promptWithPulse,
         cli_type: cli_type || 'claude',
+        reservedNames: db.getReservedTmuxTargets(),
       });
 
       // Start headless PTY capture immediately so scrollback is captured from session start
@@ -2515,6 +2525,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
         label: todo.title,
         cwd,
         initialPrompt,
+        reservedNames: db.getReservedTmuxTargets(),
       });
 
       // Start headless PTY capture immediately
@@ -2598,8 +2609,14 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       const prevMtime = transcriptMtimes.get(session.session_id);
       transcriptMtimes.set(session.session_id, mtimeMs);
 
+      // First sight of this transcript (e.g. right after a server restart)
+      // only seeds the baseline — emitting a heartbeat here would credit
+      // pre-restart writes as fresh activity and shield sessions that died
+      // with the host from zombie cleanup.
+      if (!prevMtime) continue;
+
       // Skip if file hasn't changed since last check
-      if (prevMtime && mtimeMs <= prevMtime) continue;
+      if (mtimeMs <= prevMtime) continue;
 
       // Skip if existing heartbeat is already fresh (< 5s old)
       if (session.last_heartbeat) {

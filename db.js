@@ -284,6 +284,14 @@ const stmts = {
     WHERE s.status IN ('active', 'waiting_permission')
   `),
 
+  // tmux names still claimed by non-stopped sessions — a new session must not
+  // reuse one, or the old session's dashboard card would attach to the new
+  // session's terminal (and Kill on the old card would kill the new session).
+  getReservedTmuxTargets: db.prepare(`
+    SELECT DISTINCT tmux_target FROM sessions
+    WHERE status != 'stopped' AND tmux_target IS NOT NULL AND tmux_target != ''
+  `),
+
   insertFileEdit: db.prepare(
     `INSERT INTO file_edits (session_id, file_path, tool_name) VALUES (@session_id, @file_path, @tool_name)`
   ),
@@ -535,6 +543,10 @@ export function getRecentEvents(limit = 100) {
 
 export function getActiveSessions() {
   return stmts.getActiveSessions.all();
+}
+
+export function getReservedTmuxTargets() {
+  return stmts.getReservedTmuxTargets.all().map(r => r.tmux_target);
 }
 
 export function ensureSession(session_id) {

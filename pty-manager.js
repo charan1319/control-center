@@ -310,10 +310,14 @@ export function listTmuxSessions() {
  * the Claude Code TUI time to initialize. It may fail silently if the TUI
  * isn't ready. The session is still created and usable either way.
  */
-export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude' }) {
-  const existing = listTmuxSessions().map(s => s.name);
+export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [] }) {
+  // Skip names claimed by live tmux sessions AND names still registered to
+  // non-stopped DB sessions (reservedNames) — after a reboot wipes the tmux
+  // server, numbering would otherwise restart at 0 and reuse a dead session's
+  // name, pointing that session's dashboard card at the new terminal.
+  const taken = new Set([...listTmuxSessions().map(s => s.name), ...reservedNames]);
   let n = 0;
-  while (existing.includes(`${config.tmuxSessionPrefix}${n}`)) n++;
+  while (taken.has(`${config.tmuxSessionPrefix}${n}`)) n++;
   const sessionName = `${config.tmuxSessionPrefix}${n}`;
 
   // Validate session name (should always pass since we generate it, but belt-and-suspenders)
