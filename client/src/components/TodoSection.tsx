@@ -39,10 +39,12 @@ export function TodoSection({ project }: TodoSectionProps) {
   const [planCreating, setPlanCreating] = useState(false);
   const planGoalRef = useRef<HTMLTextAreaElement>(null);
 
+  const [todosLoaded, setTodosLoaded] = useState(false);
   const fetchTodos = useCallback(async () => {
     try {
       const result = await api.getTodos(project);
       setTodos(result.todos);
+      setTodosLoaded(true);
     } catch {
       // Silently fail — the section simply stays empty
     }
@@ -53,10 +55,17 @@ export function TodoSection({ project }: TodoSectionProps) {
     fetchTodos();
   }, [fetchTodos]);
 
-  // Listen for todo_session_stopped WS messages (only the ones not seen yet)
-  const lastTodoStopSeq = useRef(0);
+  // Listen for todo_session_stopped WS messages. Events from before this mount
+  // are skipped (a previous mount handled them); events that arrive before the
+  // TODO list has loaded wait until it has, otherwise they would be matched
+  // against an empty list and lost.
+  const lastTodoStopSeq = useRef<number | null>(null);
   useEffect(() => {
-    const events = getTodoStopEvents().filter(e => e.seq > lastTodoStopSeq.current);
+    const all = getTodoStopEvents();
+    if (lastTodoStopSeq.current === null) lastTodoStopSeq.current = all.length > 0 ? all[all.length - 1].seq : 0;
+    if (!todosLoaded) return;
+    const seen = lastTodoStopSeq.current;
+    const events = all.filter(e => e.seq > seen);
     if (events.length === 0) return;
     lastTodoStopSeq.current = events[events.length - 1].seq;
 
@@ -73,7 +82,7 @@ export function TodoSection({ project }: TodoSectionProps) {
       });
       fetchTodos();
     }
-  }, [todoStopVersion, getTodoStopEvents, todos, fetchTodos]);
+  }, [todoStopVersion, getTodoStopEvents, todos, todosLoaded, fetchTodos]);
 
   // Focus title input when add form opens
   useEffect(() => {

@@ -3,12 +3,19 @@ import { useWebSocket } from './useWebSocket';
 import { api } from '../api';
 import type { TranscriptEntry, ContextUsage } from '../types';
 
-// Append live chunks to a freshly fetched tail, keeping only chunk entries
-// newer than the last fetched one (the rest is already in the fetch).
+// Append live entries to a freshly fetched tail, keeping only what the fetch
+// does not already contain: entries newer than the last fetched timestamp, and
+// entries sharing that timestamp that are not in the fetch (several entries can
+// carry the same timestamp, so ">" alone would drop real ones).
 function mergeNewer(fetched: TranscriptEntry[], live: TranscriptEntry[]): TranscriptEntry[] {
   if (live.length === 0) return fetched;
-  const lastTs = fetched.length > 0 ? fetched[fetched.length - 1].timestamp : undefined;
-  const newer = lastTs ? live.filter(e => e.timestamp && e.timestamp > lastTs) : live;
+  if (fetched.length === 0) return live;
+  let lastTs: string | undefined;
+  for (let i = fetched.length - 1; i >= 0 && !lastTs; i--) lastTs = fetched[i].timestamp;
+  if (!lastTs) return [...fetched, ...live];
+  const key = (e: TranscriptEntry) => `${e.type}\n${e.timestamp}\n${e.content}`;
+  const atLast = new Set(fetched.filter(e => e.timestamp === lastTs).map(key));
+  const newer = live.filter(e => e.timestamp && (e.timestamp > lastTs! || (e.timestamp === lastTs && !atLast.has(key(e)))));
   return newer.length > 0 ? [...fetched, ...newer] : fetched;
 }
 
@@ -73,9 +80,11 @@ export function useTranscript(sessionId: string | null) {
     api.getTranscript(sessionId, 100)
       .then(data => {
         if (cancelled) return;
-        // Live chunks that arrived while the fetch was in flight: keep only what
-        // is newer than the fetched tail (the rest is already in the response).
-        setEntries(mergeNewer(data.entries, getTranscriptUpdates(sessionId).flat()));
+        // Live chunks that arrived while the fetch was in flight were already
+        // appended to the (cleared) entries by the update effect; keep the ones
+        // the response does not contain.
+        const queued = getTranscriptUpdates(sessionId).flat();
+        setEntries(prev => mergeNewer(data.entries, [...prev, ...queued]));
         setHasMore(data.hasMore);
         // Server computes this from the full file tail, not the entries window
         if (data.turnComplete !== undefined) setTurnComplete(data.turnComplete);
@@ -94,8 +103,7 @@ export function useTranscript(sessionId: string | null) {
 
   // Refetch when the server says the transcript became available after we
   // subscribed, or after a reconnect. The API response is authoritative, so
-  // it replaces the entries; queued live chunks from before it are dropped
-  // because the response already contains them.
+  // it replaces the entries; only live entries newer than its tail survive.
   useEffect(() => {
     if (!sessionId) return;
     const mark = getTranscriptRefetchMark(sessionId);
@@ -105,7 +113,8 @@ export function useTranscript(sessionId: string | null) {
     api.getTranscript(sessionId, 100)
       .then(data => {
         if (cancelled) return;
-        setEntries(mergeNewer(data.entries, getTranscriptUpdates(sessionId).flat()));
+        const queued = getTranscriptUpdates(sessionId).flat();
+        setEntries(prev => mergeNewer(data.entries, [...prev, ...queued]));
         setHasMore(data.hasMore);
         if (data.turnComplete !== undefined) setTurnComplete(data.turnComplete);
         if (data.contextUsage) setContextUsage(data.contextUsage);

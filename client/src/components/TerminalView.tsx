@@ -339,20 +339,17 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
     setConnectAttempt(a => a + 1);
   }, []);
 
-  if (status === 'error') {
-    return (
-      <div className="terminal-view">
+  // The live container stays mounted in every state: the connection effect
+  // needs it, so Retry after an error would find nothing to attach to otherwise.
+  return (
+    <div className="terminal-view">
+      {status === 'error' && (
         <div className="terminal-error" role="alert">
           {errorMessage || `Failed to connect to terminal for ${tmuxTarget}. Is the tmux session still running?`}
           {' '}
           <button type="button" onClick={retry}>Retry</button>
         </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="terminal-view">
+      )}
       {status === 'connecting' && (
         <div className="terminal-connecting" role="status">
           <div className="terminal-connecting-spinner" aria-hidden="true" />

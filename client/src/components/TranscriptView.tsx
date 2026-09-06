@@ -356,6 +356,8 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
   const prevEntriesLenRef = useRef(0);
   const prevHiddenRef = useRef(hidden);
   const followingRef = useRef(false); // our own smooth scroll to the bottom is in progress
+  const followTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastScrollTopRef = useRef(0);
   // Track entries count when each queued message was first seen (set via effect, read in useMemo)
   const queuedBaselinesRef = useRef<Map<number, number>>(new Map());
 
@@ -408,13 +410,21 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
 
     const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 50;
     // While our own smooth scroll animates, intermediate positions are not the
-    // user scrolling up — reacting to them would stop following the chat.
+    // user scrolling up — reacting to them would stop following the chat. Our
+    // scroll only ever moves down, so a decrease means the user interrupted it
+    // (browsers cancel a programmatic smooth scroll on input): handle that as
+    // a normal scroll, or the guard would stay armed and swallow every event.
+    const movedUp = el.scrollTop < lastScrollTopRef.current;
+    lastScrollTopRef.current = el.scrollTop;
     if (followingRef.current) {
-      if (atBottom) {
+      if (atBottom || movedUp) {
         followingRef.current = false;
-        setIsScrolledUp(false);
+        clearTimeout(followTimerRef.current);
       }
-      return;
+      if (!movedUp) {
+        if (atBottom) setIsScrolledUp(false);
+        return;
+      }
     }
     setIsScrolledUp(!atBottom);
 
@@ -492,9 +502,14 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
     if (!el) return;
     const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     followingRef.current = !reduceMotion;
+    // Safety net: the animation should land within a second or two; if no
+    // scroll event ever reports the bottom, do not leave the guard armed.
+    clearTimeout(followTimerRef.current);
+    if (!reduceMotion) followTimerRef.current = setTimeout(() => { followingRef.current = false; }, 3000);
     el.scrollTo({ top: el.scrollHeight, behavior: reduceMotion ? 'auto' : 'smooth' });
     setIsScrolledUp(false);
   }, []);
+  useEffect(() => () => clearTimeout(followTimerRef.current), []);
 
   const paired = entries.length > 0 ? pairEntries(entries) : [];
 

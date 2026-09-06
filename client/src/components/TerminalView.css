@@ -23,12 +23,17 @@
   height: 100%;
 }
 
+/* Connecting/error notices are overlays, not flex siblings: as siblings they
+   took the whole height, the (invisible) live container measured 0px, and the
+   first resize sent on connect was 1 row — which shrinks the shared tmux
+   window for every attached client. */
 .terminal-connecting {
+  position: absolute;
+  inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 10px;
-  height: 100%;
   color: var(--color-muted);
   font-size: 13px;
 }
@@ -47,10 +52,11 @@
 }
 
 .terminal-error {
+  position: absolute;
+  inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 100%;
   color: var(--color-danger);
   font-size: 13px;
   padding: 16px;
