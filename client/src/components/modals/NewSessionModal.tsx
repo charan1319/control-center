@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useEscape } from '../../hooks/useEscape';
+import { useDialog } from '../../hooks/useDialog';
 import { api } from '../../api';
 import { useToast } from '../Toast';
 import type { ProjectPreset, SessionTemplate } from '../../types';
@@ -14,6 +15,8 @@ interface NewSessionModalProps {
 export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
   const { showToast } = useToast();
   const overlayRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  useDialog(cardRef, isOpen);
 
   const [label, setLabel] = useState('');
   const [cwdPreset, setCwdPreset] = useState('');
@@ -139,18 +142,19 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
 
   return (
     <div className="modal-overlay" ref={overlayRef} onClick={handleOverlayClick}>
-      <div className="modal-card">
+      <div className="modal-card" ref={cardRef} role="dialog" aria-modal="true" aria-labelledby="new-session-title" tabIndex={-1}>
         <div className="modal-header">
-          <h2>New Session</h2>
-          <button className="modal-close" onClick={onClose}>&times;</button>
+          <h2 id="new-session-title">New Session</h2>
+          <button type="button" className="modal-close" onClick={onClose} aria-label="Close">&times;</button>
         </div>
 
         <div className="modal-body">
           {/* Template selector */}
           <div className="new-session-template-row">
             <div className="modal-field">
-              <label className="modal-label">Template</label>
+              <label className="modal-label" htmlFor="ns-template">Template</label>
               <select
+                id="ns-template"
                 className="modal-select"
                 value={templateId}
                 onChange={e => handleTemplateChange(e.target.value)}
@@ -172,8 +176,9 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
 
           {/* Label */}
           <div className="modal-field">
-            <label className="modal-label">Label *</label>
+            <label className="modal-label" htmlFor="ns-label">Label *</label>
             <input
+              id="ns-label"
               className="modal-input"
               type="text"
               placeholder="e.g. Feature X"
@@ -185,9 +190,10 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
 
           {/* CWD */}
           <div className="modal-field">
-            <label className="modal-label">Working Directory</label>
+            <label className="modal-label" htmlFor={projects.length > 0 ? 'ns-cwd-preset' : 'ns-cwd-custom'}>Working Directory</label>
             {projects.length > 0 ? (
               <select
+                id="ns-cwd-preset"
                 className="modal-select"
                 value={cwdPreset}
                 onChange={e => handlePresetChange(e.target.value)}
@@ -200,6 +206,8 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
             ) : null}
             {showCustomCwd && (
               <input
+                id="ns-cwd-custom"
+                aria-label="Custom working directory"
                 className="modal-input new-session-cwd-custom"
                 type="text"
                 placeholder="/path/to/project"
@@ -211,8 +219,9 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
 
           {/* Project name */}
           <div className="modal-field">
-            <label className="modal-label">Project Name</label>
+            <label className="modal-label" htmlFor="ns-project">Project Name</label>
             <input
+              id="ns-project"
               className="modal-input"
               type="text"
               placeholder="Auto-filled from preset"
@@ -223,8 +232,9 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
 
           {/* Initial prompt */}
           <div className="modal-field">
-            <label className="modal-label">Initial Prompt</label>
+            <label className="modal-label" htmlFor="ns-prompt">Initial Prompt</label>
             <textarea
+              id="ns-prompt"
               className="modal-textarea"
               placeholder="What should Claude work on?"
               value={initialPrompt}
@@ -236,8 +246,9 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
           {/* Auto-approve + CLI type row */}
           <div className="modal-row">
             <div className="modal-field">
-              <label className="modal-label">Auto-approve</label>
+              <label className="modal-label" htmlFor="ns-auto">Auto-approve</label>
               <select
+                id="ns-auto"
                 className="modal-select"
                 value={autoApprove}
                 onChange={e => setAutoApprove(Number(e.target.value))}
@@ -248,8 +259,9 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
               </select>
             </div>
             <div className="modal-field">
-              <label className="modal-label">CLI Type</label>
+              <label className="modal-label" htmlFor="ns-cli">CLI Type</label>
               <select
+                id="ns-cli"
                 className="modal-select"
                 value={cliType}
                 onChange={e => setCliType(e.target.value)}

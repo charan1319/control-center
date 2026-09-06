@@ -77,7 +77,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
     <div className="layout">
       <Header onNewSession={handleNewSession} onHistoryOpen={handleHistoryOpen} />
 
-      <div className="layout-main">
+      <main className="layout-main">
         <div className={`layout-left${hasAnySelection ? ' has-selection' : ''}${hasSplit ? ' has-split' : ''}`}>
           {historyOpen ? (
             <HistoryView
@@ -124,7 +124,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
             </div>
           </div>
         )}
-      </div>
+      </main>
 
       {/* Mobile overlay backdrop — only for single panel */}
       {hasAnySelection && !isDesktop && (

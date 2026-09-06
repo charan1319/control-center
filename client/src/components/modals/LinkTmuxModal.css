@@ -53,3 +53,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+button.link-tmux-item {
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+button.link-tmux-item:disabled {
+  cursor: wait;
+  opacity: 0.7;
+}

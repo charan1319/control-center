@@ -32,7 +32,7 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
       <div className="session-list">
         <div className="empty-state" role="status">
           <div className="empty-state-icon" aria-hidden="true">&gt;_</div>
-          <h3>{initialized ? 'Reconnecting to server…' : 'Connecting…'}</h3>
+          <h2>{initialized ? 'Reconnecting to server…' : 'Connecting…'}</h2>
         </div>
       </div>
     );
@@ -43,7 +43,7 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
       <div className="session-list">
         <div className="empty-state">
           <div className="empty-state-icon">&gt;_</div>
-          <h3>No sessions yet</h3>
+          <h2>No sessions yet</h2>
           <p>
             Claude Code sessions will appear here automatically when you start them.
             <br />
@@ -61,9 +61,9 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
       <div className="sessions-grid">
         {pendingSessions.length > 0 && (
           <div className="pending-section">
-            <div className="pending-heading">
+            <h2 className="pending-heading">
               Pending Permission ({pendingSessions.length})
-            </div>
+            </h2>
             <div className="project-sessions pending-sessions">
               {pendingSessions.map(s => (
                 <SessionCard
@@ -98,7 +98,7 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
         ) : (
           <div className="empty-state" style={{ padding: '30px 20px' }}>
             <div className="empty-state-icon">&gt;_</div>
-            <h3>No active sessions</h3>
+            <h2>No active sessions</h2>
             <p>All sessions are stopped. Launch a new one to get started.</p>
           </div>
         )}

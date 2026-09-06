@@ -125,7 +125,6 @@
 }
 
 .todo-details-textarea:focus {
-  outline: none;
   border-color: var(--color-primary);
 }
 
@@ -251,4 +250,22 @@
   .todo-launch-popover-actions .btn-confirm-launch:hover {
     opacity: 0.9;
   }
+}
+
+button.todo-title {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+}
+
+.todo-send-select {
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ctp-surface1);
+  background: var(--ctp-mantle);
+  color: var(--ctp-text);
 }

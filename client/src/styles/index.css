@@ -35,7 +35,7 @@
   --color-warning: var(--ctp-peach);         /* waiting, attention needed */
   --color-danger: var(--ctp-red);            /* errors, destructive actions */
   --color-info: var(--ctp-teal);             /* informational badges, metadata */
-  --color-muted: var(--ctp-overlay0);        /* disabled, inactive, captions */
+  --color-muted: var(--ctp-overlay1);        /* disabled, inactive, captions — 4.4:1+ on base/mantle (overlay0 was 3.4) */
 }
 
 *, *::before, *::after {
@@ -130,4 +130,17 @@ input, textarea, select {
   .header { padding-top: calc(10px + env(safe-area-inset-top, 0px)); }
   .input-bar { padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px)); }
   .sd-header { padding-top: calc(10px + env(safe-area-inset-top, 0px)); }
+}
+
+/* iOS Safari zooms the page when a focused field is under 16px; keep the
+   compact sizes on larger screens only. ("html" prefix outranks component
+   class rules, which are loaded after this file.) */
+@media (max-width: 767px) {
+  html .input-bar-textarea, html .modal-input, html .modal-textarea, html .modal-select,
+  html .history-search input, html .history-filters select, html .history-filters input,
+  html .todo-add-form input, html .todo-add-form textarea, html .todo-plan-goal,
+  html .todo-details-textarea, html .pulse-note-input, html .pulse-dialog-input,
+  html .team-objective-input, html .team-select {
+    font-size: 16px;
+  }
 }

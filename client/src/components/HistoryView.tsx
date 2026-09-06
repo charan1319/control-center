@@ -130,7 +130,7 @@ export function HistoryView({ onClose, onSelectSession }: HistoryViewProps) {
     <div className="history-view">
       <div className="history-header">
         <h2>Session History</h2>
-        <button className="history-close" onClick={onClose} title="Close history">
+        <button type="button" className="history-close" onClick={onClose} title="Close history" aria-label="Close history">
           &times;
         </button>
       </div>
@@ -138,6 +138,7 @@ export function HistoryView({ onClose, onSelectSession }: HistoryViewProps) {
       <div className="history-search">
         <input
           type="text"
+          aria-label="Search sessions"
           placeholder="Search sessions by label, project, or ID..."
           value={query}
           onChange={e => setQuery(e.target.value)}
@@ -146,7 +147,7 @@ export function HistoryView({ onClose, onSelectSession }: HistoryViewProps) {
       </div>
 
       <div className="history-filters">
-        <select value={project} onChange={e => setProject(e.target.value)}>
+        <select value={project} onChange={e => setProject(e.target.value)} aria-label="Filter by project">
           <option value="">All projects</option>
           {knownProjects.map(p => (
             <option key={p} value={p}>{p}</option>
@@ -157,6 +158,7 @@ export function HistoryView({ onClose, onSelectSession }: HistoryViewProps) {
           value={fromDate}
           onChange={e => setFromDate(e.target.value)}
           title="From date"
+          aria-label="From date"
           placeholder="From"
         />
         <input
@@ -164,6 +166,7 @@ export function HistoryView({ onClose, onSelectSession }: HistoryViewProps) {
           value={toDate}
           onChange={e => setToDate(e.target.value)}
           title="To date"
+          aria-label="To date"
           placeholder="To"
         />
         {hasFilters && (
@@ -225,8 +228,9 @@ function HistoryRow({ session, formatDate, onClick }: HistoryRowProps) {
   const color = session.project ? projectColor(session.project) : null;
 
   return (
-    <div className="history-row" onClick={onClick}>
-      <span className={`history-row-dot ${statusClass}`} />
+    <button type="button" className="history-row" onClick={onClick}>
+      <span className={`history-row-dot ${statusClass}`} aria-hidden="true" />
+      <span className="sr-only">{statusClass}</span>
       <div className="history-row-main">
         <span className="history-row-label" title={label}>{label}</span>
         <div className="history-row-meta">
@@ -250,6 +254,6 @@ function HistoryRow({ session, formatDate, onClick }: HistoryRowProps) {
           {toolCount} tool{toolCount !== 1 ? 's' : ''}
         </span>
       )}
-    </div>
+    </button>
   );
 }

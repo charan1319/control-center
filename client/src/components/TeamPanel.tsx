@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useEscape } from '../hooks/useEscape';
+import { useDialog } from '../hooks/useDialog';
 import { api } from '../api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { TeamTemplate, TeamInstance } from '../types';
@@ -35,6 +36,8 @@ const STATUS_STYLES: Record<string, { color: string; label: string }> = {
 
 export function TeamPanel({ project, onClose }: TeamPanelProps) {
   const overlayRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  useDialog(panelRef);
   const { pulseVersion } = useWebSocket();
 
   // ─── Teams state ───
@@ -124,11 +127,11 @@ export function TeamPanel({ project, onClose }: TeamPanelProps) {
 
   return (
     <div className="team-overlay" ref={overlayRef} onClick={handleOverlayClick}>
-      <div className="team-panel">
+      <div className="team-panel" ref={panelRef} role="dialog" aria-modal="true" aria-labelledby="team-panel-title" tabIndex={-1}>
         {/* ─── Header ─── */}
         <div className="team-header">
-          <h2>Teams — {project}</h2>
-          <button className="modal-close" onClick={onClose}>&times;</button>
+          <h2 id="team-panel-title">Teams — {project}</h2>
+          <button type="button" className="modal-close" onClick={onClose} aria-label="Close">&times;</button>
         </div>
 
         <div className="team-content">

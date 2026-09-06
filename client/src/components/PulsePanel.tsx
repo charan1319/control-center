@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useEscape } from '../hooks/useEscape';
+import { useDialog } from '../hooks/useDialog';
 import { api } from '../api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { Pulse, PulseEntry } from '../types';
@@ -50,6 +51,8 @@ function sourceLabel(entry: PulseEntry): string {
 
 export function PulsePanel({ project, onClose }: PulsePanelProps) {
   const overlayRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  useDialog(panelRef);
   const { pulseVersion } = useWebSocket();
 
   // ─── Pulse list state ───
@@ -240,10 +243,10 @@ export function PulsePanel({ project, onClose }: PulsePanelProps) {
 
   return (
     <div className="pulse-overlay" ref={overlayRef} onClick={handleOverlayClick}>
-      <div className="pulse-panel">
+      <div className="pulse-panel" ref={panelRef} role="dialog" aria-modal="true" aria-labelledby="pulse-panel-title" tabIndex={-1}>
         {/* ─── Header ─── */}
         <div className="pulse-header">
-          <h2>Pulse — {project}</h2>
+          <h2 id="pulse-panel-title">Pulse — {project}</h2>
           <div className="pulse-header-actions">
             <button
               className="pulse-btn pulse-btn-small"
@@ -252,15 +255,18 @@ export function PulsePanel({ project, onClose }: PulsePanelProps) {
             >
               + New Pulse
             </button>
-            <button className="modal-close" onClick={onClose}>&times;</button>
+            <button type="button" className="modal-close" onClick={onClose} aria-label="Close">&times;</button>
           </div>
         </div>
 
         {/* ─── Tabs ─── */}
         {!loading && pulses.length > 0 && (
-          <div className="pulse-tabs">
+          <div className="pulse-tabs" role="tablist" aria-label="Pulses">
             {pulses.map(p => (
               <button
+                type="button"
+                role="tab"
+                aria-selected={p.id === activeTab}
                 key={p.id}
                 className={`pulse-tab ${p.id === activeTab ? 'pulse-tab-active' : ''}`}
                 onClick={() => setActiveTab(p.id)}

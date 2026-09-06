@@ -33,22 +33,26 @@ export function ProjectGroup({
   const [teamOpen, setTeamOpen] = useState(false);
 
   return (
-    <div className="project-group">
+    <section className="project-group" aria-label={projectName || 'Ungrouped sessions'}>
       {projectName && (
         <div
           className="project-heading"
           style={color ? { color, borderLeftColor: color } : undefined}
         >
-          {projectName}
+          <h2 className="project-heading-name">{projectName}</h2>
           <button
+            type="button"
             className="btn-pulse"
             onClick={() => setPulseOpen(true)}
+            aria-label={`Pulse for ${projectName}`}
           >
             Pulse
           </button>
           <button
+            type="button"
             className="btn-pulse"
             onClick={() => setTeamOpen(true)}
+            aria-label={`Teams for ${projectName}`}
           >
             Teams
           </button>
@@ -75,6 +79,6 @@ export function ProjectGroup({
       {teamOpen && projectName && (
         <TeamPanel project={projectName} onClose={() => setTeamOpen(false)} />
       )}
-    </div>
+    </section>
   );
 }

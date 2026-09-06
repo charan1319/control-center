@@ -111,7 +111,6 @@
   border-radius: 6px;
   color: var(--ctp-text);
   font-size: 14px;
-  outline: none;
   transition: border-color 0.15s;
 }
 
@@ -278,4 +277,14 @@
     flex-direction: row;
     gap: 12px;
   }
+}
+
+@keyframes modal-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes modal-slide-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
 }

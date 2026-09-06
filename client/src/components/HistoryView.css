@@ -57,7 +57,6 @@
   border-radius: 8px;
   color: var(--ctp-text);
   font-size: 14px;
-  outline: none;
   transition: border-color 0.15s;
 }
 
@@ -87,7 +86,6 @@
   border-radius: 6px;
   color: var(--ctp-text);
   font-size: 12px;
-  outline: none;
   transition: border-color 0.15s;
 }
 
@@ -328,4 +326,12 @@
   .history-clear-btn {
     min-height: unset;
   }
+}
+
+button.history-row {
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
 }

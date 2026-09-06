@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useEscape } from '../../hooks/useEscape';
+import { useDialog } from '../../hooks/useDialog';
 import { createPortal } from 'react-dom';
 import { api } from '../../api';
 import { useToast } from '../Toast';
@@ -22,6 +23,8 @@ interface LinkTmuxModalProps {
 export function LinkTmuxModal({ isOpen, onClose, sessionId }: LinkTmuxModalProps) {
   const { showToast } = useToast();
   const overlayRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  useDialog(cardRef, isOpen);
 
   const [tmuxSessions, setTmuxSessions] = useState<TmuxSessionInfo[]>([]);
   const [loading, setLoading] = useState(false);
@@ -68,10 +71,10 @@ export function LinkTmuxModal({ isOpen, onClose, sessionId }: LinkTmuxModalProps
 
   return createPortal(
     <div className="modal-overlay" ref={overlayRef} onClick={handleOverlayClick}>
-      <div className="modal-card">
+      <div className="modal-card" ref={cardRef} role="dialog" aria-modal="true" aria-labelledby="link-tmux-title" tabIndex={-1}>
         <div className="modal-header">
-          <h2>Link tmux Session</h2>
-          <button className="modal-close" onClick={onClose}>&times;</button>
+          <h2 id="link-tmux-title">Link tmux Session</h2>
+          <button type="button" className="modal-close" onClick={onClose} aria-label="Close">&times;</button>
         </div>
 
         <div className="modal-body">
@@ -84,14 +87,16 @@ export function LinkTmuxModal({ isOpen, onClose, sessionId }: LinkTmuxModalProps
           ) : (
             <div className="link-tmux-list">
               {tmuxSessions.map(ts => (
-                <div
+                <button
+                  type="button"
                   key={ts.name}
                   className="link-tmux-item"
-                  onClick={() => !linking && handleLink(ts.name)}
+                  disabled={linking}
+                  onClick={() => handleLink(ts.name)}
                 >
                   <span className="link-tmux-name">{ts.name}</span>
                   <span className="link-tmux-cwd">{ts.cwd || 'unknown'}</span>
-                </div>
+                </button>
               ))}
             </div>
           )}

@@ -23,7 +23,6 @@
   font-size: 14px;
   line-height: 1.4;
   resize: none;
-  outline: none;
   overflow-y: auto;
   transition: border-color 0.15s;
 }

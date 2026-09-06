@@ -50,7 +50,7 @@
 }
 
 .event-row.auto-approved {
-  opacity: 0.5;
+  color: var(--ctp-subtext0);
 }
 
 .ev-time {
@@ -97,7 +97,8 @@
   }
 
   .event-row {
-    grid-template-columns: 70px 100px 120px 1fr;
+    /* flexible tracks: fixed ones exceeded the column in split view and hid the detail */
+    grid-template-columns: 62px minmax(60px, 1fr) auto minmax(0, 2fr);
   }
 
   .ev-detail {

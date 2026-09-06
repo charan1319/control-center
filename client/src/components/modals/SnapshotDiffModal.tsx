@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useEscape } from '../../hooks/useEscape';
+import { useDialog } from '../../hooks/useDialog';
 import { createPortal } from 'react-dom';
 import { api } from '../../api';
 import { useToast } from '../Toast';
@@ -21,6 +22,8 @@ interface DiffData {
 export function SnapshotDiffModal({ isOpen, onClose, sessionId }: SnapshotDiffModalProps) {
   const { showToast } = useToast();
   const overlayRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  useDialog(cardRef, isOpen);
 
   const [loading, setLoading] = useState(true);
   const [reverting, setReverting] = useState(false);
@@ -67,10 +70,10 @@ export function SnapshotDiffModal({ isOpen, onClose, sessionId }: SnapshotDiffMo
 
   return createPortal(
     <div className="modal-overlay snapshot-diff-modal" ref={overlayRef} onClick={handleOverlayClick}>
-      <div className="modal-card">
+      <div className="modal-card" ref={cardRef} role="dialog" aria-modal="true" aria-labelledby="snapshot-diff-title" tabIndex={-1}>
         <div className="modal-header">
-          <h2>Snapshot Diff</h2>
-          <button className="modal-close" onClick={onClose}>&times;</button>
+          <h2 id="snapshot-diff-title">Snapshot Diff</h2>
+          <button type="button" className="modal-close" onClick={onClose} aria-label="Close">&times;</button>
         </div>
 
         <div className="modal-body">

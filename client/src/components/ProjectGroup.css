@@ -24,6 +24,7 @@
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+  min-height: 24px;
   padding: 2px 8px;
   border: 1px solid var(--ctp-surface2);
   border-radius: 4px;
@@ -58,5 +59,21 @@
 @media (min-width: 1200px) {
   .project-sessions {
     grid-template-columns: 1fr;
+  }
+}
+
+/* The project name is a heading for screen-reader navigation; visually unchanged */
+.project-heading-name {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  display: inline;
+}
+
+@media (max-width: 767px) {
+  .btn-pulse {
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: 11px;
   }
 }

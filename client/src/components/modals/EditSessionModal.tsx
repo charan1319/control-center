@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useEscape } from '../../hooks/useEscape';
+import { useDialog } from '../../hooks/useDialog';
 import { createPortal } from 'react-dom';
 import { api } from '../../api';
 import { useToast } from '../Toast';
@@ -16,6 +17,8 @@ interface EditSessionModalProps {
 export function EditSessionModal({ isOpen, onClose, session }: EditSessionModalProps) {
   const { showToast } = useToast();
   const overlayRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  useDialog(cardRef, isOpen);
 
   const [label, setLabel] = useState(session.label || '');
   const [project, setProject] = useState(session.project || '');
@@ -67,16 +70,17 @@ export function EditSessionModal({ isOpen, onClose, session }: EditSessionModalP
 
   return createPortal(
     <div className="modal-overlay" ref={overlayRef} onClick={handleOverlayClick}>
-      <div className="modal-card">
+      <div className="modal-card" ref={cardRef} role="dialog" aria-modal="true" aria-labelledby="edit-session-title" tabIndex={-1}>
         <div className="modal-header">
-          <h2>Edit Session</h2>
-          <button className="modal-close" onClick={onClose}>&times;</button>
+          <h2 id="edit-session-title">Edit Session</h2>
+          <button type="button" className="modal-close" onClick={onClose} aria-label="Close">&times;</button>
         </div>
 
         <div className="modal-body">
           <div className="modal-field">
-            <label className="modal-label">Label</label>
+            <label className="modal-label" htmlFor="es-label">Label</label>
             <input
+              id="es-label"
               className="modal-input"
               type="text"
               placeholder="Session label"
@@ -87,8 +91,9 @@ export function EditSessionModal({ isOpen, onClose, session }: EditSessionModalP
           </div>
 
           <div className="modal-field">
-            <label className="modal-label">Project</label>
+            <label className="modal-label" htmlFor="es-project">Project</label>
             <input
+              id="es-project"
               className="modal-input"
               type="text"
               placeholder="Project name"

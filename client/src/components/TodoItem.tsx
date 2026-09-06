@@ -1,6 +1,7 @@
 import { useState, useRef, useCallback } from 'react';
 import { api } from '../api';
 import { useToast } from './Toast';
+import { useWebSocket } from '../hooks/useWebSocket';
 import type { Todo } from '../types';
 import './TodoItem.css';
 
@@ -19,7 +20,27 @@ export function TodoItem({ todo, onRefresh, sessionStopped }: TodoItemProps) {
   const [showDoneConfirm, setShowDoneConfirm] = useState(false);
   const [stoppedDismissed, setStoppedDismissed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [showSendTo, setShowSendTo] = useState(false);
   const detailsRef = useRef<HTMLTextAreaElement>(null);
+  // Sessions this task can be handed to (the drag-and-drop target set), as a
+  // keyboard- and touch-friendly alternative to dragging.
+  const { sessions } = useWebSocket();
+  const sendTargets = sessions.filter(s => s.status !== 'stopped' && s.tmux_target);
+
+  const handleSendTo = useCallback(async (sessionId: string) => {
+    if (!sessionId) return;
+    const target = sessions.find(s => s.session_id === sessionId);
+    setBusy(true);
+    try {
+      await api.sendInput(sessionId, `## Task: ${todo.title}${todo.details ? '\n' + todo.details : ''}`);
+      showToast(`Sent "${todo.title}" to ${target?.label || sessionId.slice(0, 8)}`, 'success');
+      setShowSendTo(false);
+    } catch (err) {
+      showToast(`Failed to send: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }, [sessions, todo.title, todo.details, showToast]);
 
   const handleDetailsBlur = useCallback(async () => {
     if (details === (todo.details || '')) return;
@@ -87,17 +108,32 @@ export function TodoItem({ todo, onRefresh, sessionStopped }: TodoItemProps) {
       onDragStart={handleDragStart}
     >
       <div className="todo-item-row">
-        <span className={`todo-status-dot ${todo.status}`} />
-        <span
+        <span className={`todo-status-dot ${todo.status}`} aria-hidden="true" />
+        <span className="sr-only">{todo.status.replace('_', ' ')}</span>
+        <button
+          type="button"
           className="todo-title"
           onClick={() => setExpanded(v => !v)}
           title={todo.title}
+          aria-expanded={expanded}
         >
           {todo.title}
-        </span>
+        </button>
         <div className="todo-actions">
+          {todo.status !== 'done' && sendTargets.length > 0 && (
+            <button
+              type="button"
+              className="btn-todo-launch btn-todo-send"
+              onClick={() => setShowSendTo(v => !v)}
+              disabled={busy}
+              aria-expanded={showSendTo}
+            >
+              Send to…
+            </button>
+          )}
           {todo.status === 'pending' && (
             <button
+              type="button"
               className="btn-todo-launch"
               onClick={() => setShowLaunchPopover(v => !v)}
               disabled={busy}
@@ -154,6 +190,23 @@ export function TodoItem({ todo, onRefresh, sessionStopped }: TodoItemProps) {
             onBlur={handleDetailsBlur}
             placeholder="Add details..."
           />
+        </div>
+      )}
+
+      {showSendTo && (
+        <div className="todo-launch-popover">
+          <select
+            className="todo-send-select"
+            aria-label="Send this task to a session"
+            defaultValue=""
+            onChange={e => handleSendTo(e.target.value)}
+            disabled={busy}
+          >
+            <option value="" disabled>Choose a session…</option>
+            {sendTargets.map(s => (
+              <option key={s.session_id} value={s.session_id}>{s.label || s.session_id.slice(0, 12)}</option>
+            ))}
+          </select>
         </div>
       )}
 

@@ -191,11 +191,14 @@ export function TodoSection({ project }: TodoSectionProps) {
 
   return (
     <div className="todo-section">
-      <div className="todo-header" onClick={() => setExpanded(v => !v)}>
-        <span className={`todo-chevron ${expanded ? 'open' : ''}`}>&#9654;</span>
-        <span className="todo-header-label">TODOs</span>
-        <span className="todo-header-count">({pendingCount})</span>
+      <div className="todo-header">
+        <button type="button" className="todo-header-toggle" onClick={() => setExpanded(v => !v)} aria-expanded={expanded}>
+          <span className={`todo-chevron ${expanded ? 'open' : ''}`} aria-hidden="true">&#9654;</span>
+          <span className="todo-header-label">TODOs</span>
+          <span className="todo-header-count">({pendingCount})</span>
+        </button>
         <button
+          type="button"
           className="btn-todo-plan"
           onClick={e => {
             e.stopPropagation();
@@ -206,6 +209,7 @@ export function TodoSection({ project }: TodoSectionProps) {
           Plan
         </button>
         <button
+          type="button"
           className="btn-todo-add"
           onClick={e => {
             e.stopPropagation();
@@ -226,6 +230,7 @@ export function TodoSection({ project }: TodoSectionProps) {
                 <textarea
                   ref={planGoalRef}
                   className="todo-plan-goal"
+                  aria-label="Goal to plan"
                   placeholder="Describe your goal (e.g. 'Add user authentication with OAuth')"
                   value={planGoal}
                   onChange={e => setPlanGoal(e.target.value)}
@@ -324,12 +329,14 @@ export function TodoSection({ project }: TodoSectionProps) {
             <input
               ref={titleInputRef}
               type="text"
+              aria-label="Todo title"
               placeholder="Todo title (required)"
               value={newTitle}
               onChange={e => setNewTitle(e.target.value)}
               onKeyDown={handleAddKeyDown}
             />
             <textarea
+              aria-label="Todo details"
               placeholder="Details (optional)"
               value={newDetails}
               onChange={e => setNewDetails(e.target.value)}

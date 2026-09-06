@@ -59,8 +59,8 @@ export function EventLog({ recentEvents, onSelectSession }: EventLogProps) {
   }
 
   return (
-    <div className="event-log">
-      <h2 className="event-log-title">Activity</h2>
+    <section className="event-log" aria-labelledby="activity-title">
+      <h2 className="event-log-title" id="activity-title">Activity</h2>
       <div className="events-list">
         {displayEvents.map((ev, i) => {
           const time = ev.created_at || ev.timestamp || '';
@@ -101,6 +101,6 @@ export function EventLog({ recentEvents, onSelectSession }: EventLogProps) {
           );
         })}
       </div>
-    </div>
+    </section>
   );
 }

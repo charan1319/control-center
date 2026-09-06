@@ -78,7 +78,6 @@
   color: var(--ctp-text);
   font-size: 13px;
   font-family: inherit;
-  outline: none;
   cursor: pointer;
   transition: border-color 0.15s;
   appearance: none;
@@ -107,7 +106,6 @@
   color: var(--ctp-text);
   font-size: 13px;
   font-family: inherit;
-  outline: none;
   transition: border-color 0.15s;
 }
 

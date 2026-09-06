@@ -29,9 +29,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     const id = nextId.current++;
     setToasts(prev => [...prev, { id, message, type }]);
 
+    // Errors carry the only explanation of what went wrong: keep them longer
     setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id));
-    }, 4500);
+    }, type === 'error' ? 9000 : 4500);
   }, []);
 
   const dismiss = useCallback((id: number) => {
@@ -41,15 +42,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={{ showToast }}>
       {children}
-      <div className="toast-container">
+      <div className="toast-container" role="status" aria-live="polite">
         {toasts.map(t => (
           <div
             key={t.id}
             className={`toast toast-${t.type}`}
+            role={t.type === 'error' ? 'alert' : undefined}
             onClick={() => dismiss(t.id)}
           >
-            <span className="toast-dot" />
-            {t.message}
+            <span className="toast-dot" aria-hidden="true" />
+            <span className="toast-message">{t.type === 'error' ? 'Error: ' : ''}{t.message}</span>
+            <button type="button" className="toast-dismiss" aria-label="Dismiss" onClick={(e) => { e.stopPropagation(); dismiss(t.id); }}>&times;</button>
           </div>
         ))}
       </div>

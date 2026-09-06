@@ -93,6 +93,7 @@
 /* ─── Tab bar ─── */
 .sd-tabs {
   display: flex;
+  flex-wrap: wrap; /* Chat, Terminal, the mode select and the context meter exceed narrow phones */
   border-bottom: 1px solid var(--ctp-surface0);
   background: var(--ctp-mantle);
   flex-shrink: 0;
@@ -127,7 +128,6 @@
   color: var(--ctp-subtext0);
   cursor: pointer;
   margin-left: 4px;
-  outline: none;
   align-self: center;
 }
 
@@ -205,5 +205,15 @@
   .sd-close {
     min-width: unset;
     min-height: unset;
+  }
+}
+
+.sd-auto-approve {
+  min-height: 28px;
+}
+
+@media (max-width: 480px) {
+  .sd-context-bar {
+    display: none;
   }
 }
