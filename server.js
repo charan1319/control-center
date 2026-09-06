@@ -1510,7 +1510,7 @@ export async function buildServer(opts = {}) {
         ? reply.status(200).send({ auto_approve: autoApproved })
         : reply.status(204).send();
     }
-    db.insertEvent({
+    const inserted = db.insertEvent({
       session_id,
       event,
       tool_name: payload.tool_name,
@@ -1518,9 +1518,10 @@ export async function buildServer(opts = {}) {
       raw: JSON.stringify(payload),
     });
 
-    // 5. Broadcast to dashboard
+    // 5. Broadcast to dashboard (with the row id, so live rows key like stored ones)
     const session = db.getSession(session_id);
     broadcastEvent({
+      id: Number(inserted.lastInsertRowid),
       event, session_id,
       tool_name: payload.tool_name,
       tool_input: payload.tool_input,
@@ -2913,7 +2914,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       if (key && key !== seen) {
         codexPrompts.set(s.session_id, key);
         const autoApproved = shouldAutoApprove({ tool_name: prompt.tool_name, tool_input: prompt.tool_input, cli_type: 'codex' }, s);
-        db.insertEvent({
+        const inserted = db.insertEvent({
           session_id: s.session_id, event: 'PermissionRequest',
           tool_name: prompt.tool_name, tool_input: prompt.tool_input,
           raw: JSON.stringify({ source: 'codex-tui', auto_approved: autoApproved }),
@@ -2934,6 +2935,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
           ).catch(() => {});
         }
         broadcastEvent({
+          id: Number(inserted.lastInsertRowid),
           event: 'PermissionRequest', session_id: s.session_id,
           tool_name: prompt.tool_name, tool_input: prompt.tool_input,
           timestamp: new Date().toISOString(), label: s.label,

@@ -4,6 +4,7 @@ import type { Session, SessionEvent, TranscriptEntry, ContextUsage, PulseMembers
 import { api } from '../api';
 
 export interface TodoStopEvent {
+  seq: number; // monotonically increasing, so each consumer can track what it has seen
   todo_id: number;
   session_id: string;
 }
@@ -12,6 +13,7 @@ interface WebSocketState {
   sessions: Session[];
   recentEvents: SessionEvent[];
   connectionStatus: 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+  initialized: boolean; // the first 'init' snapshot has arrived
   sendMessage: (msg: WSOutgoing) => void;
   transcriptVersion: number;
   getTranscriptUpdates: (sessionId: string) => TranscriptEntry[][];
@@ -43,6 +45,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [recentEvents, setRecentEvents] = useState<SessionEvent[]>([]);
   const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'connected' | 'reconnecting' | 'disconnected'>('connecting');
+  const [initialized, setInitialized] = useState(false);
   const [transcriptVersion, setTranscriptVersion] = useState(0);
   const [transcriptRefetchVersion, setTranscriptRefetchVersion] = useState(0);
   const [todoStopVersion, setTodoStopVersion] = useState(0);
@@ -56,6 +59,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const contextUsageMap = useRef(new Map<string, ContextUsage>());
   const turnCompleteMap = useRef(new Map<string, boolean>());
   const todoStopEvents = useRef<TodoStopEvent[]>([]);
+  const todoStopSeq = useRef(0);
   const refetchMarks = useRef(new Map<string, number>()); // session_id (or '*') → time of request
   const hadInit = useRef(false);
 
@@ -79,11 +83,9 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     return val ?? null;
   }, []);
 
-  const getTodoStopEvents = useCallback((): TodoStopEvent[] => {
-    const events = todoStopEvents.current;
-    todoStopEvents.current = [];
-    return events;
-  }, []);
+  // Not consuming: one TodoSection is mounted per project, and each must see
+  // every event (the first consumer used to drain the queue for all others).
+  const getTodoStopEvents = useCallback((): TodoStopEvent[] => todoStopEvents.current, []);
 
   const sendMessage = useCallback((msg: WSOutgoing) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -148,6 +150,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
               setTranscriptRefetchVersion(v => v + 1);
             }
             hadInit.current = true;
+            setInitialized(true);
             break;
 
           case 'transcript_ready':
@@ -202,7 +205,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
           }
 
           case 'todo_session_stopped':
-            todoStopEvents.current.push({ todo_id: msg.todo_id, session_id: msg.session_id });
+            todoStopEvents.current.push({ seq: ++todoStopSeq.current, todo_id: msg.todo_id, session_id: msg.session_id });
+            if (todoStopEvents.current.length > 200) todoStopEvents.current.splice(0, todoStopEvents.current.length - 200);
             setTodoStopVersion(v => v + 1);
             break;
 
@@ -282,6 +286,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     sessions,
     recentEvents,
     connectionStatus,
+    initialized,
     sendMessage,
     transcriptVersion,
     getTranscriptUpdates,

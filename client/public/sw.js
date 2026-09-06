@@ -21,14 +21,21 @@ self.addEventListener('push', e => {
   );
 });
 
-// Focus or open the app when notification is clicked
+// Open the session the notification is about: focus an existing window and
+// tell it which session, or open a new window on the deep link.
 self.addEventListener('notificationclick', e => {
   e.notification.close();
+  const url = e.notification.data?.url || '/';
+  let sessionId = null;
+  try { sessionId = new URL(url, self.location.origin).searchParams.get('session'); } catch {}
   e.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then(list => {
       const existing = list.find(c => c.url.includes(self.location.origin));
-      if (existing) return existing.focus();
-      return clients.openWindow('/');
+      if (existing) {
+        if (sessionId) existing.postMessage({ type: 'open-session', id: sessionId });
+        return existing.focus();
+      }
+      return clients.openWindow(url);
     })
   );
 });

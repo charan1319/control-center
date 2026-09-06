@@ -1,6 +1,7 @@
 import { useRef, useEffect, useLayoutEffect, useState, useCallback, useMemo } from 'react';
 import { useTranscript } from '../hooks/useTranscript';
 import { api } from '../api';
+import { useToast } from './Toast';
 import { formatToolDetail, getStatusClass } from '../utils';
 import type { TranscriptEntry, Session } from '../types';
 import './TranscriptView.css';
@@ -557,14 +558,17 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
 function LiveStatus({ session, entries, turnComplete }: { session: Session; entries: TranscriptEntry[]; turnComplete: boolean }) {
   const statusClass = getStatusClass(session);
   const [granting, setGranting] = useState(false);
+  const { showToast } = useToast();
 
   const handleGrant = useCallback(async () => {
     setGranting(true);
     try {
       await api.grantPermission(session.session_id);
-    } catch { /* handled by WS */ }
+    } catch (err) {
+      showToast(`Failed to grant permission: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
     setGranting(false);
-  }, [session.session_id]);
+  }, [session.session_id, showToast]);
 
   // Permission request
   if (statusClass === 'waiting') {

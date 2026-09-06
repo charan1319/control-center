@@ -1,6 +1,8 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import { useApi } from '../hooks/useApi';
 import { useWebSocket } from '../hooks/useWebSocket';
+import { useEscape } from '../hooks/useEscape';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 import { api } from '../api';
 import { Header } from './Header';
 import { SessionList } from './SessionList';
@@ -44,26 +46,19 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
     [sessions, selectedRight]
   );
 
-  const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 1200;
+  // Same breakpoint as Layout.css, and it follows window resizes
+  const isDesktop = useMediaQuery('(min-width: 1200px)');
   const hasAnySelection = !!(selectedLeft || selectedRight);
   const hasSplit = !!(selectedSessionLeft && selectedSessionRight && isDesktop);
 
-  // Escape closes right panel first, then left
-  useEffect(() => {
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !newSessionOpen) {
-        if (selectedRight) {
-          onCloseRight();
-        } else if (selectedLeft) {
-          onCloseLeft();
-        } else if (historyOpen) {
-          setHistoryOpen(false);
-        }
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedLeft, selectedRight, onCloseLeft, onCloseRight, newSessionOpen, historyOpen]);
+  // Escape closes right panel first, then left, then history. This is the
+  // bottom layer: any open modal or panel registers above it and takes the key.
+  const closeTopPanel = useCallback(() => {
+    if (selectedRight) onCloseRight();
+    else if (selectedLeft) onCloseLeft();
+    else if (historyOpen) setHistoryOpen(false);
+  }, [selectedLeft, selectedRight, onCloseLeft, onCloseRight, historyOpen]);
+  useEscape(closeTopPanel, hasAnySelection || historyOpen);
 
   const handleNewSession = useCallback(() => {
     setNewSessionOpen(true);

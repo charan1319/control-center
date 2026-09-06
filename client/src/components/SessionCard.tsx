@@ -5,7 +5,7 @@ import { useWebSocket } from '../hooks/useWebSocket';
 import { useToast } from './Toast';
 import {
   getStatusClass, getStatusText, getDetailText,
-  formatToolDetail, timeAgo, escapeHtml,
+  formatToolDetail, timeAgo,
 } from '../utils';
 import type { Session, SessionEvent, ServerInfo } from '../types';
 import { EditSessionModal } from './modals/EditSessionModal';
@@ -51,11 +51,11 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
     [session.session_id]
   );
 
-  const { data: previewData } = useApi(fetchPreview, {
+  const { data: previewData, settled: previewSettled } = useApi(fetchPreview, {
     refreshInterval: 20000,
     enabled: !isStopped,
   });
-  const { data: summaryData } = useApi(fetchSummary, {
+  const { data: summaryData, settled: summarySettled } = useApi(fetchSummary, {
     refreshInterval: 90000,
     enabled: serverInfo.aiSummaryEnabled && !isStopped,
   });
@@ -63,8 +63,9 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   const preview = previewData?.text || '';
   const summary = summaryData?.summary || '';
   const isActive = !isStopped;
-  const showPreviewShimmer = isActive && !preview && !!session.transcript;
-  const showSummaryShimmer = isActive && !summary && serverInfo.aiSummaryEnabled;
+  // Shimmer only while the first request is in flight; a null answer is a real answer
+  const showPreviewShimmer = isActive && !preview && !previewSettled && !!session.transcript;
+  const showSummaryShimmer = isActive && !summary && !summarySettled && serverInfo.aiSummaryEnabled;
 
   const pendingDetail = statusClass === 'waiting' && session.pending_tool
     ? formatToolDetail(session.pending_tool, session.pending_tool_input)
@@ -95,10 +96,10 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
     if (!window.confirm(msg)) return;
     try {
       await api.killSession(session.session_id);
-    } catch {
-      // handled by WS update
+    } catch (err) {
+      showToast(`Failed to kill session: ${err instanceof Error ? err.message : String(err)}`, 'error');
     }
-  }, [session.session_id, session.label, isServerSession]);
+  }, [session.session_id, session.label, isServerSession, showToast]);
 
   const handleEdit = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
@@ -190,7 +191,19 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
     >
       <div className="card-header">
         <span className={`indicator ${statusClass}`} />
-        <span className="card-label" title={label}>{escapeHtml(label)}</span>
+        <button
+          type="button"
+          className="card-label"
+          title={label}
+          aria-label={`Open session ${label}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (e.shiftKey && onSelectRight) onSelectRight();
+            else onSelect();
+          }}
+        >
+          {label}
+        </button>
         {session.cli_type === 'gemini' && (
           <span className="cli-badge cli-badge-gemini" title="Gemini CLI">G</span>
         )}
@@ -211,27 +224,27 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
 
       {pendingDetail && (
         <div className="card-pending-detail" title={pendingDetail}>
-          {escapeHtml(pendingDetail)}
+          {pendingDetail}
         </div>
       )}
 
       {!pendingDetail && detail && (
         <div className="card-detail" title={detail}>
-          {escapeHtml(detail)}
+          {detail}
         </div>
       )}
 
       {preview ? (
         <div className="card-preview">
           <span className="card-preview-label">Claude</span>
-          {escapeHtml(preview)}
+          {preview}
         </div>
       ) : showPreviewShimmer ? (
         <div className="card-preview-loading" />
       ) : null}
 
       {summary ? (
-        <div className="card-summary">{escapeHtml(summary)}</div>
+        <div className="card-summary">{summary}</div>
       ) : showSummaryShimmer ? (
         <div className="card-summary-loading" />
       ) : null}
@@ -247,7 +260,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
       {sessionPulses.length > 0 && (
         <div className="card-pulse-badges">
           {mainPulse && (
-            <span className="pulse-badge pulse-badge-main" title={`Main pulse: ${mainPulse.pulse_name || 'main'}`} />
+            <span className="pulse-badge pulse-badge-main" role="img" aria-label={`Main pulse: ${mainPulse.pulse_name || 'main'}`} title={`Main pulse: ${mainPulse.pulse_name || 'main'}`} />
           )}
           {topicPulses.slice(0, 3).map(p => (
             <span key={p.pulse_id} className="pulse-badge pulse-badge-topic" title={p.pulse_name}>
@@ -273,6 +286,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
             onChange={handleAutoApproveChange}
             onClick={e => e.stopPropagation()}
             title="Permission auto-approve level"
+            aria-label="Permission auto-approve level"
           >
             <option value={0}>Manual</option>
             <option value={2}>Read-only</option>
@@ -347,6 +361,7 @@ export const SessionCard = React.memo(SessionCardInner, (prev, next) => {
     prev.session.pending_tool === next.session.pending_tool &&
     prev.session.auto_approve === next.session.auto_approve &&
     prev.isSelected === next.isSelected &&
-    prev.isSelectedRight === next.isSelectedRight
+    prev.isSelectedRight === next.isSelectedRight &&
+    prev.serverInfo === next.serverInfo // memoized in Layout; changes once /api/info resolves
   );
 });

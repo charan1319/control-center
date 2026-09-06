@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useEscape } from '../hooks/useEscape';
 import { api } from '../api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { TeamTemplate, TeamInstance } from '../types';
@@ -111,13 +112,7 @@ export function TeamPanel({ project, onClose }: TeamPanelProps) {
   }, [loadTeams]);
 
   // ─── Keyboard & overlay ───
-  useEffect(() => {
-    function handleKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose();
-    }
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [onClose]);
+  useEscape(onClose);
 
   const handleOverlayClick = useCallback((e: React.MouseEvent) => {
     if (e.target === overlayRef.current) onClose();

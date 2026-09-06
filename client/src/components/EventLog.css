@@ -125,3 +125,14 @@
     max-height: 160px;
   }
 }
+
+/* Rows are buttons (keyboard-operable); keep the grid layout and text styling */
+button.event-row {
+  width: 100%;
+  background: none;
+  border: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}

@@ -3,6 +3,7 @@ import { useWebSocket } from '../hooks/useWebSocket';
 import { useSessions } from '../hooks/useSessions';
 import { useApi } from '../hooks/useApi';
 import { api } from '../api';
+import { useToast } from './Toast';
 import type { Stats, VersionInfo } from '../types';
 import './Header.css';
 
@@ -17,6 +18,7 @@ const fetchVersion = () => api.getVersion();
 export function Header({ onNewSession, onHistoryOpen }: HeaderProps) {
   const { connectionStatus } = useWebSocket();
   const { sessions, activeCount, waitingCount, idleCount } = useSessions();
+  const { showToast } = useToast();
 
   const { data: stats } = useApi<Stats>(fetchStats, { refreshInterval: 60000 });
   const { data: version } = useApi<VersionInfo>(fetchVersion);
@@ -32,10 +34,11 @@ export function Header({ onNewSession, onHistoryOpen }: HeaderProps) {
   const handleUpdate = useCallback(async () => {
     try {
       await api.triggerUpdate();
-    } catch {
-      // update.sh handles restart
+      showToast('Update started — the server will pick it up shortly', 'success');
+    } catch (err) {
+      showToast(`Update failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
     }
-  }, []);
+  }, [showToast]);
 
   const hasSessions = sessions.length > 0;
 
@@ -63,13 +66,15 @@ export function Header({ onNewSession, onHistoryOpen }: HeaderProps) {
         <span
           className={`status-dot ${statusClass}`}
           title={statusTitle}
+          role="img"
+          aria-label={statusTitle}
         />
       </div>
       <div className="header-right">
-        <button className="btn-history" onClick={onHistoryOpen}>
+        <button type="button" className="btn-history" onClick={onHistoryOpen}>
           History
         </button>
-        <button className="btn-new-session" onClick={onNewSession}>
+        <button type="button" className="btn-new-session" onClick={onNewSession}>
           + New Session
         </button>
       </div>
@@ -111,8 +116,8 @@ export function Header({ onNewSession, onHistoryOpen }: HeaderProps) {
 
       {/* Connection banner */}
       {(connectionStatus === 'reconnecting' || connectionStatus === 'disconnected') && (
-        <div className="connection-banner">
-          <div className="banner-spinner" />
+        <div className="connection-banner" role="status" aria-live="polite">
+          <div className="banner-spinner" aria-hidden="true" />
           <span>Reconnecting to server...</span>
         </div>
       )}

@@ -62,3 +62,41 @@
     min-height: 0;
   }
 }
+
+.terminal-view {
+  position: relative;
+}
+
+.terminal-history-btn {
+  position: absolute;
+  top: 6px;
+  right: 14px;
+  z-index: 5;
+  padding: 4px 10px;
+  min-height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--ctp-surface1);
+  background: var(--ctp-surface0);
+  color: var(--ctp-subtext0);
+  font-size: 12px;
+  opacity: 0.85;
+}
+.terminal-history-btn:hover { color: var(--ctp-text); opacity: 1; }
+
+.terminal-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  color: var(--ctp-subtext0);
+  font-size: 13px;
+  background: var(--ctp-mantle);
+  border-bottom: 1px solid var(--ctp-surface0);
+}
+.terminal-notice button {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ctp-surface1);
+  background: var(--ctp-surface0);
+  color: var(--ctp-text);
+}

@@ -7,23 +7,39 @@ import type {
 
 const BASE = '';
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(BASE + url, {
-    ...init,
-    signal: init?.signal ?? AbortSignal.timeout(15000),
-  });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(BASE + url, {
+      ...init,
+      signal: init?.signal ?? AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'TimeoutError') throw new Error('Request timed out');
+    throw err;
+  }
+  if (!res.ok) {
+    // Surface the server's reason ({ error }) rather than a bare status line
+    let message = `${res.status} ${res.statusText}`;
+    try {
+      const body = await res.json();
+      if (body && typeof body.error === 'string') message = body.error;
+    } catch { /* not JSON */ }
+    throw new Error(message);
+  }
   if (res.status === 204) return undefined as T;
   return res.json();
 }
 
-function post<T>(url: string, body?: unknown): Promise<T> {
+function post<T>(url: string, body?: unknown, timeoutMs?: number): Promise<T> {
   const init: RequestInit = { method: 'POST' };
   if (body) {
     init.headers = { 'Content-Type': 'application/json' };
     init.body = JSON.stringify(body);
   }
-  return fetchJson<T>(url, init);
+  return fetchJson<T>(url, init, timeoutMs);
 }
 
 function put<T>(url: string, body: unknown): Promise<T> {
@@ -185,8 +201,9 @@ export const api = {
     del<{ ok: boolean }>(`/api/todos/${id}`),
   launchTodo: (id: number) =>
     post<{ success: boolean; tmux_target: string; todo_id: number }>(`/api/todos/${id}/launch`, {}),
+  // The server runs a Claude CLI call for this (up to 60s): allow well beyond the default timeout
   decomposeTasks: (project: string, goal: string) =>
-    post<{ tasks: Array<{ title: string; details: string; priority: number }> }>('/api/todos/decompose', { project, goal }),
+    post<{ tasks: Array<{ title: string; details: string; priority: number }> }>('/api/todos/decompose', { project, goal }, 90_000),
 
   // Push notifications
   getVapidKey: () => fetchJson<{ publicKey: string; enabled: boolean }>('/api/push/vapid-public-key'),

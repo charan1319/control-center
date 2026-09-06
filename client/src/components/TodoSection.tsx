@@ -53,10 +53,12 @@ export function TodoSection({ project }: TodoSectionProps) {
     fetchTodos();
   }, [fetchTodos]);
 
-  // Listen for todo_session_stopped WS messages
+  // Listen for todo_session_stopped WS messages (only the ones not seen yet)
+  const lastTodoStopSeq = useRef(0);
   useEffect(() => {
-    const events = getTodoStopEvents();
+    const events = getTodoStopEvents().filter(e => e.seq > lastTodoStopSeq.current);
     if (events.length === 0) return;
+    lastTodoStopSeq.current = events[events.length - 1].seq;
 
     const projectTodoIds = new Set(todos.map(t => t.id));
     const relevantIds = events
@@ -113,6 +115,7 @@ export function TodoSection({ project }: TodoSectionProps) {
       handleAdd();
     }
     if (e.key === 'Escape') {
+      e.stopPropagation(); // this field's own cancel — the panel behind must not close too
       setShowAddForm(false);
       setNewTitle('');
       setNewDetails('');
@@ -231,7 +234,7 @@ export function TodoSection({ project }: TodoSectionProps) {
                       e.preventDefault();
                       handleDecompose();
                     }
-                    if (e.key === 'Escape') handleCancelPlan();
+                    if (e.key === 'Escape') { e.stopPropagation(); handleCancelPlan(); }
                   }}
                   rows={2}
                   disabled={planLoading}
@@ -332,6 +335,7 @@ export function TodoSection({ project }: TodoSectionProps) {
               onChange={e => setNewDetails(e.target.value)}
               onKeyDown={e => {
                 if (e.key === 'Escape') {
+                  e.stopPropagation();
                   setShowAddForm(false);
                   setNewTitle('');
                   setNewDetails('');

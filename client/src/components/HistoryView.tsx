@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { api } from '../api';
 import { getStatusClass, projectColor, timeAgo } from '../utils';
 import type { Session } from '../types';

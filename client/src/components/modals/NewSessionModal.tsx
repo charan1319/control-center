@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useEscape } from '../../hooks/useEscape';
 import { api } from '../../api';
 import { useToast } from '../Toast';
 import type { ProjectPreset, SessionTemplate } from '../../types';
@@ -42,15 +43,8 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
     }
   }, [projects, cwdPreset]);
 
-  // Escape to close
-  useEffect(() => {
-    if (!isOpen) return;
-    function handleKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose();
-    }
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, onClose]);
+  // Escape closes this layer only (see useEscape)
+  useEscape(onClose, isOpen);
 
   const handleOverlayClick = useCallback((e: React.MouseEvent) => {
     if (e.target === overlayRef.current) onClose();

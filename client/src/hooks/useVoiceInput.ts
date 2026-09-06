@@ -84,7 +84,7 @@ export function useVoiceInput({ onSend }: UseVoiceInputOptions) {
   const onSendRef = useRef(onSend);
   onSendRef.current = onSend;
   // Self-reference so onend can call startRecognition without closure issues
-  const startRef = useRef<() => void>();
+  const startRef = useRef<(() => void) | undefined>(undefined);
 
   const isSupported = getSpeechRecognition() !== null;
 

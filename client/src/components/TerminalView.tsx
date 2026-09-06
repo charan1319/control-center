@@ -3,6 +3,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import '@xterm/xterm/css/xterm.css';
+import { useEscape } from '../hooks/useEscape';
 import './TerminalView.css';
 
 // Standard xterm-256color palette — matches what Claude Code expects.
@@ -69,7 +70,13 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
   const fitRef = useRef<FitAddon | null>(null);
   const scrollbackFitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const [status, setStatus] = useState<'connecting' | 'connected' | 'error'>('connecting');
+  const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected' | 'error'>('connecting');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Bumping this re-runs the connection effect (automatic retry with backoff,
+  // or the user's Reconnect button). The terminal is rebuilt and the server
+  // replays its scrollback on attach, so nothing visible is lost.
+  const [connectAttempt, setConnectAttempt] = useState(0);
+  const reconnectDelay = useRef(1000);
   const [showScrollback, setShowScrollback] = useState(false);
   const scrollbackFetching = useRef(false);
   const scrollbackLastFail = useRef(0);
@@ -169,12 +176,15 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
     }
   }, [sessionId, showScrollback]);
 
-  // Dismiss scrollback on any keypress
+  // Escape leaves scrollback (topmost layer while it is shown); typing anything
+  // else does too, except keys used to move around or to reach other controls.
+  useEscape(exitScrollback, showScrollback);
   useEffect(() => {
     if (!showScrollback) return;
+    const passThrough = new Set(['Shift', 'Control', 'Alt', 'Meta', 'Escape', 'Tab',
+      'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End']);
     const handler = (e: KeyboardEvent) => {
-      // Don't dismiss on modifier keys alone
-      if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+      if (passThrough.has(e.key)) return;
       exitScrollback();
     };
     window.addEventListener('keydown', handler);
@@ -184,6 +194,10 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
   useEffect(() => {
     const container = liveContainerRef.current;
     if (!container) return;
+    let closedByUs = false; // unmount or a fatal server message: do not reconnect
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    setStatus('connecting');
+    setErrorMessage(null);
 
     const term = new Terminal({
       fontFamily: TERM_FONT,
@@ -208,11 +222,17 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
     wsRef.current = ws;
 
     ws.onopen = () => {
+      reconnectDelay.current = 1000;
       setStatus('connected');
       onWsReady?.(ws);
       try {
-        fitAddon.fit();
-        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        // Only report a size the container could actually be measured for;
+        // a fit while unmeasurable would send xterm's 80x24 default and shrink
+        // the shared tmux client for everyone attached.
+        if (fitAddon.proposeDimensions()) {
+          fitAddon.fit();
+          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        }
         // Force-set default foreground via OSC 10 — overrides any color state from scrollback replay
         term.write('\x1b]10;rgb:ff/ff/ff\x1b\\');
         term.focus();
@@ -222,10 +242,23 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === 'output' && msg.data) batchWrite(msg.data);
+        else if (msg.type === 'error') {
+          // The server refused the attach (no tmux, session stopped): retrying
+          // automatically would only repeat the refusal.
+          closedByUs = true;
+          setErrorMessage(String(msg.message || 'Terminal unavailable'));
+          setStatus('error');
+        }
       } catch { batchWrite(event.data); }
     };
-    ws.onerror = () => setStatus('error');
-    ws.onclose = () => onWsReady?.(null);
+    ws.onerror = () => { /* onclose follows and decides */ };
+    ws.onclose = () => {
+      onWsReady?.(null);
+      if (closedByUs) return;
+      setStatus('disconnected');
+      reconnectTimer = setTimeout(() => setConnectAttempt(a => a + 1), reconnectDelay.current);
+      reconnectDelay.current = Math.min(reconnectDelay.current * 2, 15_000);
+    };
 
     const inputDisposable = term.onData((data) => {
       const w = wsRef.current;
@@ -281,6 +314,8 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
     resizeObserver.observe(container);
 
     return () => {
+      closedByUs = true;
+      clearTimeout(reconnectTimer);
       clearTimeout(resizeTimer);
       cancelAnimationFrame(writeRaf.current);
       writeBuf.current = '';
@@ -297,13 +332,20 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
       if (scrollbackTermRef.current) { scrollbackTermRef.current.dispose(); scrollbackTermRef.current = null; }
       onWsReady?.(null);
     };
-  }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [sessionId, connectAttempt]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const retry = useCallback(() => {
+    reconnectDelay.current = 1000;
+    setConnectAttempt(a => a + 1);
+  }, []);
 
   if (status === 'error') {
     return (
       <div className="terminal-view">
-        <div className="terminal-error">
-          Failed to connect to terminal for {tmuxTarget}. Is the tmux session still running?
+        <div className="terminal-error" role="alert">
+          {errorMessage || `Failed to connect to terminal for ${tmuxTarget}. Is the tmux session still running?`}
+          {' '}
+          <button type="button" onClick={retry}>Retry</button>
         </div>
       </div>
     );
@@ -312,10 +354,21 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
   return (
     <div className="terminal-view">
       {status === 'connecting' && (
-        <div className="terminal-connecting">
-          <div className="terminal-connecting-spinner" />
+        <div className="terminal-connecting" role="status">
+          <div className="terminal-connecting-spinner" aria-hidden="true" />
           Connecting to terminal...
         </div>
+      )}
+      {status === 'disconnected' && (
+        <div className="terminal-notice" role="status">
+          Terminal disconnected — reconnecting…
+          <button type="button" onClick={retry}>Reconnect now</button>
+        </div>
+      )}
+      {status === 'connected' && !showScrollback && (
+        <button type="button" className="terminal-history-btn" onClick={enterScrollback} aria-label="View terminal history">
+          History
+        </button>
       )}
 
       {/* Scrollback — second xterm.js instance, renders raw PTY output identically */}
@@ -325,12 +378,16 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
         style={{ display: showScrollback ? undefined : 'none' }}
       />
 
-      {/* Live terminal */}
+      {/* Live terminal. Kept in the layout (only invisible) while connecting so
+          xterm can measure the real size before the first resize is sent. */}
       <div
         className="terminal-container"
         ref={liveContainerRef}
         onClick={() => termRef.current?.focus()}
-        style={{ display: (status === 'connecting' || showScrollback) ? 'none' : undefined }}
+        style={{
+          display: showScrollback ? 'none' : undefined,
+          visibility: status === 'connected' ? undefined : 'hidden',
+        }}
       />
     </div>
   );

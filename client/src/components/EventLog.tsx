@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { formatTime, escapeHtml } from '../utils';
+import { formatTime } from '../utils';
 import type { SessionEvent } from '../types';
 import './EventLog.css';
 
@@ -62,7 +62,7 @@ export function EventLog({ recentEvents, onSelectSession }: EventLogProps) {
     <div className="event-log">
       <h2 className="event-log-title">Activity</h2>
       <div className="events-list">
-        {displayEvents.map(ev => {
+        {displayEvents.map((ev, i) => {
           const time = ev.created_at || ev.timestamp || '';
           const timeStr = time ? formatTime(time) : '--:--';
           const label = ev.label || ev.session_cwd || ev.cwd || ev.session_id?.slice(0, 8) || '?';
@@ -86,16 +86,18 @@ export function EventLog({ recentEvents, onSelectSession }: EventLogProps) {
           ].join(' ');
 
           return (
-            <div
-              key={ev.id}
+            <button
+              type="button"
+              key={ev.id ?? `${ev.session_id}-${time}-${i}`}
               className={rowClasses}
               onClick={() => ev.session_id && onSelectSession(ev.session_id)}
+              aria-label={`${eventLabel} ${label} ${detail}`.trim()}
             >
               <span className="ev-time">{timeStr}</span>
-              <span className="ev-label" title={label}>{escapeHtml(label)}</span>
+              <span className="ev-label" title={label}>{label}</span>
               <span className={eventClasses}>{eventLabel}</span>
-              <span className="ev-detail" title={detail}>{escapeHtml(detail)}</span>
-            </div>
+              <span className="ev-detail" title={detail}>{detail}</span>
+            </button>
           );
         })}
       </div>

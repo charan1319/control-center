@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { WebSocketProvider } from './hooks/useWebSocket';
 import { ToastProvider } from './components/Toast';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -7,6 +7,21 @@ import { Layout } from './components/Layout';
 export default function App() {
   const [selectedLeft, setSelectedLeft] = useState<string | null>(null);
   const [selectedRight, setSelectedRight] = useState<string | null>(null);
+
+  // Deep links: a push notification opens "/?session=<id>" (new window) or,
+  // when the app is already open, the service worker posts the id to it.
+  useEffect(() => {
+    const id = new URLSearchParams(location.search).get('session');
+    if (id) {
+      setSelectedLeft(id);
+      history.replaceState(null, '', location.pathname);
+    }
+    const onMessage = (e: MessageEvent) => {
+      if (e.data?.type === 'open-session' && typeof e.data.id === 'string') setSelectedLeft(e.data.id);
+    };
+    navigator.serviceWorker?.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker?.removeEventListener('message', onMessage);
+  }, []);
 
   const handleSelectSession = useCallback((id: string) => {
     // A session shown on the right moves to the left rather than appearing twice

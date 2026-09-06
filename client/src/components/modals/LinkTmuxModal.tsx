@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useEscape } from '../../hooks/useEscape';
 import { createPortal } from 'react-dom';
 import { api } from '../../api';
 import { useToast } from '../Toast';
@@ -43,15 +44,7 @@ export function LinkTmuxModal({ isOpen, onClose, sessionId }: LinkTmuxModalProps
       });
   }, [isOpen, showToast]);
 
-  // Escape to close
-  useEffect(() => {
-    if (!isOpen) return;
-    function handleKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose();
-    }
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, onClose]);
+  useEscape(onClose, isOpen);
 
   const handleOverlayClick = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();

@@ -4,6 +4,9 @@ interface UseApiResult<T> {
   data: T | null;
   loading: boolean;
   error: string | null;
+  // true once the first request for the current fetcher has completed
+  // (successfully or not) — the difference between "loading" and "empty"
+  settled: boolean;
   refresh: () => void;
 }
 
@@ -17,31 +20,31 @@ export function useApi<T>(
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const hasFetched = useRef(false);
+  const [settled, setSettled] = useState(false);
+  const mounted = useRef(true);
   const enabled = options?.enabled ?? true;
 
   const doFetch = useCallback(async () => {
     if (!fetcher || !enabled) return;
-
-    // Only show loading on first fetch
-    if (!hasFetched.current) setLoading(true);
-
+    setLoading(true);
     try {
       const result = await fetcher();
+      if (!mounted.current) return;
       setData(result);
       setError(null);
-      hasFetched.current = true;
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (!mounted.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (mounted.current) {
+        setLoading(false);
+        setSettled(true);
+      }
     }
   }, [fetcher, enabled]);
 
   useEffect(() => {
-    hasFetched.current = false;
+    setSettled(false);
     doFetch();
 
     const interval = options?.refreshInterval;
@@ -57,10 +60,9 @@ export function useApi<T>(
   }, [doFetch, options?.refreshInterval, enabled]);
 
   useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
+    mounted.current = true;
+    return () => { mounted.current = false; };
   }, []);
 
-  return { data, loading, error, refresh: doFetch };
+  return { data, loading, error, settled, refresh: doFetch };
 }

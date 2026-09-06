@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useEscape } from '../hooks/useEscape';
 import { api } from '../api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { Pulse, PulseEntry } from '../types';
@@ -108,15 +109,25 @@ export function PulsePanel({ project, onClose }: PulsePanelProps) {
   }, [project, pulseVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ─── Load entries for active tab ───
+  // Entries belong to one tab: clear them when the tab changes (so the previous
+  // tab's list is never shown under the new one) and ignore responses that
+  // arrive out of order after quick tab switches.
+  const entriesReq = useRef(0);
+  const entriesFor = useRef<string | null>(null);
   const loadEntries = useCallback(async (pulseId: string) => {
+    const req = ++entriesReq.current;
+    if (entriesFor.current !== pulseId) {
+      entriesFor.current = pulseId;
+      setEntries([]);
+    }
     setEntriesLoading(true);
     try {
       const data = await api.getPulseEntries(pulseId, 100);
-      setEntries(data);
+      if (req === entriesReq.current) setEntries(data);
     } catch {
-      setEntries([]);
+      if (req === entriesReq.current) setEntries([]);
     } finally {
-      setEntriesLoading(false);
+      if (req === entriesReq.current) setEntriesLoading(false);
     }
   }, []);
 
@@ -221,13 +232,7 @@ export function PulsePanel({ project, onClose }: PulsePanelProps) {
   }, [activeTab]);
 
   // ─── Keyboard & overlay ───
-  useEffect(() => {
-    function handleKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose();
-    }
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [onClose]);
+  useEscape(onClose);
 
   const handleOverlayClick = useCallback((e: React.MouseEvent) => {
     if (e.target === overlayRef.current) onClose();

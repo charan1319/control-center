@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useSessions } from '../hooks/useSessions';
+import { useWebSocket } from '../hooks/useWebSocket';
 import { ProjectGroup } from './ProjectGroup';
 import { SessionCard } from './SessionCard';
 import type { ServerInfo } from '../types';
@@ -15,6 +16,7 @@ interface SessionListProps {
 
 export function SessionList({ selectedSessionId, selectedRightId, onSelectSession, onSelectRight, serverInfo }: SessionListProps) {
   const { sessions, recentEvents, byProject, pendingSessions, stoppedSessions } = useSessions();
+  const { initialized, connectionStatus } = useWebSocket();
 
   // 15s tick for age refresh
   const [, setTick] = useState(0);
@@ -22,6 +24,19 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
     const t = setInterval(() => setTick(v => v + 1), 15000);
     return () => clearInterval(t);
   }, []);
+
+  // Until the first snapshot arrives (or while the server is unreachable) the
+  // list is unknown, not empty — the onboarding copy would be misleading.
+  if (!initialized || (sessions.length === 0 && connectionStatus !== 'connected')) {
+    return (
+      <div className="session-list">
+        <div className="empty-state" role="status">
+          <div className="empty-state-icon" aria-hidden="true">&gt;_</div>
+          <h3>{initialized ? 'Reconnecting to server…' : 'Connecting…'}</h3>
+        </div>
+      </div>
+    );
+  }
 
   if (sessions.length === 0) {
     return (

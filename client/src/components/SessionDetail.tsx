@@ -3,6 +3,7 @@ import { getStatusClass } from '../utils';
 import { api } from '../api';
 import { useToast } from './Toast';
 import { useWebSocket } from '../hooks/useWebSocket';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 import { TranscriptView } from './TranscriptView';
 import type { QueuedMessage } from './TranscriptView';
 import { TerminalView } from './TerminalView';
@@ -103,22 +104,25 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
   }, [session.session_id, showToast]);
 
   // On desktop, hide InputBar for terminal tab (xterm captures keyboard).
-  // On mobile, show it always.
-  const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+  // On mobile, show it always. Same breakpoint as the CSS, follows rotation.
+  const isMobile = useMediaQuery('(max-width: 767px)');
   const showInputBar = activeTab === 'transcript' || isMobile;
 
   return (
-    <div className="session-detail" onDragOver={handleDragOver} onDrop={handleDrop}>
+    <section className="session-detail" aria-label={`Session ${label}`} onDragOver={handleDragOver} onDrop={handleDrop}>
       {/* Header */}
       <div className="sd-header">
-        <span className="sd-label" title={session.session_id}>{label}</span>
+        <h2 className="sd-label" title={session.session_id}>{label}</h2>
         <span className={`sd-status-badge ${statusClass}`}>{statusClass}</span>
-        <button className="sd-close" onClick={onClose}>&times;</button>
+        <button type="button" className="sd-close" onClick={onClose} aria-label="Close session panel">&times;</button>
       </div>
 
       {/* Tab bar */}
-      <div className="sd-tabs">
+      <div className="sd-tabs" role="tablist" aria-label="Session view">
         <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'transcript'}
           className={`sd-tab${activeTab === 'transcript' ? ' active' : ''}`}
           onClick={() => setActiveTab('transcript')}
         >
@@ -126,6 +130,9 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
         </button>
         {hasTmux && (
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'terminal'}
             className={`sd-tab${activeTab === 'terminal' ? ' active' : ''}`}
             onClick={() => setActiveTab('terminal')}
           >
@@ -138,6 +145,7 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
             value={session.auto_approve}
             onChange={e => handleAutoApproveChange(Number(e.target.value))}
             title="Permission auto-approve level"
+            aria-label="Permission auto-approve level"
           >
             <option value={0}>Manual</option>
             <option value={2}>Read-only</option>
@@ -151,7 +159,7 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
 
       {/* Content — TranscriptView stays mounted (hidden when terminal active)
            to preserve entries, scroll position, and WS subscription across tab switches */}
-      <div className="sd-content">
+      <div className="sd-content" role="tabpanel">
         <TranscriptView
           sessionId={session.session_id}
           session={session}
@@ -176,7 +184,7 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
           onSendMessage={handleSendMessage}
         />
       )}
-    </div>
+    </section>
   );
 }
 
