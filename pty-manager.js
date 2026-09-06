@@ -295,13 +295,15 @@ export function getCleanScrollback(tmuxTarget) {
 
 /**
  * List tmux sessions with their pane working directories.
- * Returns array of { name, cwd }.
+ * Returns an array of { name, cwd }; an empty array when no tmux server is
+ * running (or tmux is not installed); null when tmux could not be queried
+ * (timeout, unexpected error), so callers never mistake "unknown" for "none".
  */
 export function listTmuxSessions() {
   try {
     const output = execFileSync(
       'tmux', ['list-sessions', '-F', '#{session_name}|#{pane_current_path}'],
-      { encoding: 'utf-8', timeout: TMUX_TIMEOUT_MS, stdio: ['pipe', 'pipe', 'ignore'] }
+      { encoding: 'utf-8', timeout: TMUX_TIMEOUT_MS, stdio: ['pipe', 'pipe', 'pipe'] }
     );
     return output.trim().split('\n').filter(Boolean).map(line => {
       const idx = line.indexOf('|');
@@ -309,8 +311,10 @@ export function listTmuxSessions() {
       return { name: line.slice(0, idx), cwd: line.slice(idx + 1) };
     });
   } catch (err) {
-    console.error(`[pty-manager] Failed to list tmux sessions: ${err.message}`);
-    return [];
+    const stderr = String(err.stderr || '');
+    if (err.code === 'ENOENT' || /no server running|error connecting to/.test(stderr)) return [];
+    console.error(`[pty-manager] Failed to list tmux sessions: ${(stderr || err.message).trim()}`);
+    return null;
   }
 }
 
@@ -364,7 +368,7 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
   // non-stopped DB sessions (reservedNames) — after a reboot wipes the tmux
   // server, numbering would otherwise restart at 0 and reuse a dead session's
   // name, pointing that session's dashboard card at the new terminal.
-  const taken = new Set([...listTmuxSessions().map(s => s.name), ...reservedNames]);
+  const taken = new Set([...(listTmuxSessions() || []).map(s => s.name), ...reservedNames]);
   let n = 0;
   while (taken.has(`${config.tmuxSessionPrefix}${n}`)) n++;
   const sessionName = `${config.tmuxSessionPrefix}${n}`;

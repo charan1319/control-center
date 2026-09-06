@@ -3,7 +3,7 @@ import fastifyStatic from '@fastify/static';
 import fastifyWebSocket from '@fastify/websocket';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, basename } from 'node:path';
-import { hostname, uptime } from 'node:os';
+import { hostname } from 'node:os';
 import { execFileSync, execFile, execSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, watch, openSync, readSync, fstatSync, closeSync, readdirSync, statSync } from 'node:fs';
@@ -355,29 +355,32 @@ function hookRateLimited(ip) {
 // and their last heartbeat is more than 4 hours ago.
 // ──────────────────────────────────────────────
 
+const ZOMBIE_TMUX_GRACE_MS = 2 * 60 * 1000;
+const ZOMBIE_SILENCE_MS = 4 * 60 * 60 * 1000;
+
 // Returns array of session_ids that were marked stopped.
 function cleanupZombies() {
-  const liveTmuxNames = new Set(ptyManager.listTmuxSessions().map(s => s.name));
-  const bootTimeMs = Date.now() - uptime() * 1000;
-  const active = db.getActiveSessions();
+  const live = ptyManager.listTmuxSessions();
+  if (live === null) return []; // tmux could not be queried: decide nothing this round
+  const liveTmuxNames = new Set(live.map(s => s.name));
+  const now = Date.now();
   const stopped = [];
 
-  for (const s of active) {
-    const hasLiveTmux = s.tmux_target && liveTmuxNames.has(s.tmux_target);
-    if (hasLiveTmux) continue;
+  for (const s of db.getActiveSessions()) {
+    if (s.tmux_target && liveTmuxNames.has(s.tmux_target)) continue;
 
-    const heartbeatMs = s.last_heartbeat
-      ? new Date(s.last_heartbeat.replace(' ', 'T') + 'Z').getTime()
-      : null;
-    // A tmux-managed session cannot survive a host reboot: pane gone + last
-    // heartbeat predating boot means it died with the host, regardless of
-    // status or heartbeat age. Sessions without a tmux_target (registered
-    // from outside Control Center) keep the conservative 4-hour rule.
-    const diedWithHost = s.tmux_target && (heartbeatMs === null || heartbeatMs < bootTimeMs);
-    if (!diedWithHost) {
+    if (s.tmux_target) {
+      // Launched or linked through tmux: once the pane is gone, so is the
+      // agent (exit, Ctrl-C, host reboot). A short grace after creation covers
+      // a pane that is still being set up.
+      const createdMs = s.created_at ? new Date(s.created_at.replace(' ', 'T') + 'Z').getTime() : 0;
+      if (now - createdMs < ZOMBIE_TMUX_GRACE_MS) continue;
+    } else {
+      // Registered from outside Control Center: only a long silence is proof.
       if (s.status === 'waiting_permission') continue;
-      const msAgo = heartbeatMs === null ? Infinity : Date.now() - heartbeatMs;
-      if (msAgo <= 4 * 60 * 60 * 1000) continue;
+      const heartbeatMs = s.last_heartbeat ? new Date(s.last_heartbeat.replace(' ', 'T') + 'Z').getTime() : null;
+      const msAgo = heartbeatMs === null ? Infinity : now - heartbeatMs;
+      if (msAgo <= ZOMBIE_SILENCE_MS) continue;
     }
 
     db.updateStatus(s.session_id, 'stopped');
@@ -790,14 +793,7 @@ export async function buildServer(opts = {}) {
         armCodexWatcher(sessionId, path);
         const updated = db.getSession(sessionId);
         if (updated) broadcastSessionUpdate(updated);
-        // Fulfill any pending transcript subscriptions now that the path is known
-        const pending = pendingTranscriptSubs.get(sessionId);
-        if (pending) {
-          for (const sock of pending) {
-            if (sock.readyState === 1) subscribeTranscript(sock, sessionId);
-          }
-          pendingTranscriptSubs.delete(sessionId);
-        }
+        fulfilPendingSubs(sessionId);
       } catch (err) {
         // Database closed or similar: stop polling.
         fastify.log.debug({ err, session_id: sessionId }, 'codex discovery stopped');
@@ -918,14 +914,42 @@ export async function buildServer(opts = {}) {
           } finally { closeSync(fd); }
         } catch { /* read error */ }
       });
-    } catch { /* watch failed — file may not exist */ }
+    } catch {
+      // The file is not there yet (a fresh session before its first turn).
+      // Caching a watcher-less entry would leave every later subscriber blind,
+      // so keep the socket pending; the activity poller retries once it exists.
+      if (!pendingTranscriptSubs.has(sessionId)) pendingTranscriptSubs.set(sessionId, new Set());
+      pendingTranscriptSubs.get(sessionId).add(socket);
+      return;
+    }
 
     entry = { watcher, subscribers: new Set([socket]), lastSize, filePath };
     transcriptWatchers.set(sessionId, entry);
   }
 
+  // Attach the sockets that asked for a transcript before it was available
+  // and tell them to refetch: whatever was written before the watcher started
+  // is not streamed, so the client's earlier (empty) fetch must be repeated.
+  function fulfilPendingSubs(sessionId) {
+    const pending = pendingTranscriptSubs.get(sessionId);
+    if (!pending) return;
+    pendingTranscriptSubs.delete(sessionId);
+    const ready = JSON.stringify({ type: 'transcript_ready', session_id: sessionId });
+    for (const sock of pending) {
+      if (sock.readyState !== 1) continue;
+      subscribeTranscript(sock, sessionId);
+      if (pendingTranscriptSubs.get(sessionId)?.has(sock)) continue; // still not available
+      try { sock.send(ready); } catch { /* gone */ }
+    }
+  }
+
   function unsubscribeTranscript(socket, sessionId) {
     if (!sessionId) return;
+    const pending = pendingTranscriptSubs.get(sessionId);
+    if (pending) {
+      pending.delete(socket);
+      if (pending.size === 0) pendingTranscriptSubs.delete(sessionId);
+    }
     const entry = transcriptWatchers.get(sessionId);
     if (!entry) return;
     entry.subscribers.delete(socket);
@@ -1197,7 +1221,7 @@ export async function buildServer(opts = {}) {
       // fall back to CWD matching when Claude Code is not running inside tmux.
       // For CWD-match: skip targets already claimed by another active session —
       // prevents headless/batch Claude Code runs from hijacking the interactive terminal.
-      const tmuxSessions = ptyManager.listTmuxSessions();
+      const tmuxSessions = ptyManager.listTmuxSessions() || [];
       let match;
       if (payload.tmux_session) {
         match = tmuxSessions.find(ts => ts.name === payload.tmux_session);
@@ -1231,13 +1255,7 @@ export async function buildServer(opts = {}) {
       }
 
       // Fulfill pending transcript subscriptions now that path is known
-      const pendingSubs = pendingTranscriptSubs.get(session_id);
-      if (pendingSubs && payload.transcript_path) {
-        for (const sock of pendingSubs) {
-          if (sock.readyState === 1) subscribeTranscript(sock, session_id);
-        }
-        pendingTranscriptSubs.delete(session_id);
-      }
+      if (payload.transcript_path) fulfilPendingSubs(session_id);
 
       // Capture initial snapshot (fire and forget — don't block hook response)
       const snapshotCwd = payload.cwd;
@@ -1936,14 +1954,25 @@ export async function buildServer(opts = {}) {
     return { status: 'updating' };
   });
 
-  fastify.post('/api/sessions/cleanup-zombies', async () => {
+  // Mark dead sessions stopped and run the same end-of-session handling a kill does.
+  function reapZombies() {
     const stoppedIds = cleanupZombies();
     for (const id of stoppedIds) {
       const updated = db.getSession(id);
       if (updated) broadcastSessionUpdate(updated);
+      handleSessionEnded(id);
     }
-    return { cleaned: stoppedIds.length };
-  });
+    return stoppedIds;
+  }
+
+  fastify.post('/api/sessions/cleanup-zombies', async () => ({ cleaned: reapZombies().length }));
+
+  // Sessions whose pane disappeared (exit, Ctrl-C) used to stay 'active'
+  // until the next server start.
+  const zombieTimer = setInterval(() => {
+    try { reapZombies(); } catch (err) { fastify.log.warn({ err }, 'zombie cleanup failed'); }
+  }, 60_000);
+  zombieTimer.unref();
 
   // ──────────────────────────────────────────────
   // REST: File edits per session
@@ -2002,7 +2031,7 @@ export async function buildServer(opts = {}) {
   // REST: tmux discovery
   // ──────────────────────────────────────────────
 
-  fastify.get('/api/tmux-sessions', async () => ptyManager.listTmuxSessions());
+  fastify.get('/api/tmux-sessions', async () => ptyManager.listTmuxSessions() || []);
 
   // ──────────────────────────────────────────────
   // REST: Project presets (machine-local, stored in data/projects.json)
@@ -2737,6 +2766,9 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       if (!session.transcript) continue;
       let mtimeMs;
       try { mtimeMs = statSync(session.transcript).mtimeMs; } catch { continue; }
+
+      // Viewers that subscribed before the file existed can be attached now
+      if (pendingTranscriptSubs.has(session.session_id)) fulfilPendingSubs(session.session_id);
 
       const prevMtime = transcriptMtimes.get(session.session_id);
       transcriptMtimes.set(session.session_id, mtimeMs);
