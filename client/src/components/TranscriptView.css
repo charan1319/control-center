@@ -130,7 +130,7 @@
 
 /* ─── Thinking (compact — matches Claude Code behavior) ─── */
 .tx-thinking-compact {
-  color: var(--ctp-overlay1); /* was surface2: 2.5:1 */
+  color: var(--color-muted);
   font-style: italic;
   font-size: 12px;
   padding: 2px 0;
@@ -151,7 +151,7 @@
   min-height: 44px;
   display: flex;
   align-items: center;
-  color: var(--ctp-overlay1); /* was surface2: 2.5:1 */
+  color: var(--color-muted);
 }
 
 .tx-thinking > summary::-webkit-details-marker {
@@ -273,7 +273,7 @@
 }
 
 .tx-tool-summary {
-  color: var(--ctp-overlay1);
+  color: var(--color-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -350,12 +350,12 @@
 }
 
 .tx-diff-context .tx-diff-prefix {
-  color: var(--ctp-overlay0);
+  color: var(--color-muted);
 }
 
 .tx-diff-separator {
   text-align: center;
-  color: var(--ctp-overlay1); /* was surface2: 2.5:1 */
+  color: var(--color-muted);
   padding: 2px 0;
   font-size: 11px;
 }
@@ -366,7 +366,7 @@
   font-size: 12px;
   line-height: 1.5;
   font-family: 'Fira Code', 'Cascadia Code', 'JetBrains Mono', 'SF Mono', 'Consolas', monospace;
-  color: var(--ctp-overlay1);
+  color: var(--color-muted);
   border-top: 1px solid var(--ctp-surface0);
   border-left: 3px solid var(--color-success);
   white-space: pre-wrap;
@@ -403,7 +403,7 @@
 
 /* ─── System ─── */
 .tx-system {
-  color: var(--ctp-overlay1); /* was surface2: 2.5:1 */
+  color: var(--color-muted);
   font-style: italic;
   text-align: center;
   font-size: 11px;

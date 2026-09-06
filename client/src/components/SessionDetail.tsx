@@ -118,27 +118,30 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
       </div>
 
       {/* Tab bar */}
-      <div className="sd-tabs" role="tablist" aria-label="Session view">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'transcript'}
-          className={`sd-tab${activeTab === 'transcript' ? ' active' : ''}`}
-          onClick={() => setActiveTab('transcript')}
-        >
-          Chat
-        </button>
-        {hasTmux && (
+      <div className="sd-tabs">
+        {/* Only the tabs live inside the tablist: a tablist may not contain other controls */}
+        <div className="sd-tablist" role="tablist" aria-label="Session view">
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === 'terminal'}
-            className={`sd-tab${activeTab === 'terminal' ? ' active' : ''}`}
-            onClick={() => setActiveTab('terminal')}
+            aria-selected={activeTab === 'transcript'}
+            className={`sd-tab${activeTab === 'transcript' ? ' active' : ''}`}
+            onClick={() => setActiveTab('transcript')}
           >
-            Terminal
+            Chat
           </button>
-        )}
+          {hasTmux && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'terminal'}
+              className={`sd-tab${activeTab === 'terminal' ? ' active' : ''}`}
+              onClick={() => setActiveTab('terminal')}
+            >
+              Terminal
+            </button>
+          )}
+        </div>
         {session.status !== 'stopped' && (
           <select
             className="sd-auto-approve"

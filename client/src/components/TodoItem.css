@@ -102,7 +102,7 @@
 }
 
 .todo-actions .btn-todo-delete {
-  color: var(--ctp-overlay1);
+  color: var(--color-muted);
   border-color: var(--ctp-surface2);
 }
 

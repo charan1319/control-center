@@ -368,7 +368,7 @@
 
 /* Kill button — low prominence, tucked away */
 .session-card .btn-kill {
-  color: var(--ctp-overlay1);
+  color: var(--color-muted);
   border-color: var(--ctp-surface2);
   font-size: 11px;
 }

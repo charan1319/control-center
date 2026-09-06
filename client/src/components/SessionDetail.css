@@ -99,6 +99,10 @@
   flex-shrink: 0;
 }
 
+.sd-tablist {
+  display: flex;
+}
+
 .sd-tab {
   padding: 10px 16px;
   min-height: 44px;
@@ -154,7 +158,7 @@
 }
 
 .sd-context-sep {
-  color: var(--ctp-overlay0);
+  color: var(--color-muted);
   margin: 0 2px;
 }
 

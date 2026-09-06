@@ -7,13 +7,13 @@
 }
 
 .link-tmux-empty {
-  color: var(--ctp-overlay1);
+  color: var(--color-muted);
   font-size: 13px;
   padding: 12px 0;
 }
 
 .link-tmux-loading {
-  color: var(--ctp-overlay1);
+  color: var(--color-muted);
   font-size: 13px;
   padding: 12px 0;
   text-align: center;

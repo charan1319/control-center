@@ -44,7 +44,7 @@
 .modal-close {
   background: none;
   border: none;
-  color: var(--ctp-overlay1);
+  color: var(--color-muted);
   font-size: 22px;
   line-height: 1;
   padding: 4px;

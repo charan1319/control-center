@@ -72,7 +72,7 @@
   justify-content: center;
   background: transparent;
   border: none;
-  color: var(--ctp-overlay0);
+  color: var(--color-muted);
   cursor: pointer;
 }
 
@@ -86,7 +86,7 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  color: var(--ctp-overlay0);
+  color: var(--color-muted);
   font-size: 14px;
 }
 

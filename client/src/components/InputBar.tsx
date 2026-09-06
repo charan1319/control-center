@@ -1,6 +1,7 @@
 import { useRef, useEffect, useCallback, useState } from 'react';
 import { api } from '../api';
 import { useVoiceInput } from '../hooks/useVoiceInput';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 import { useToast } from './Toast';
 import './InputBar.css';
 
@@ -165,11 +166,14 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBa
   const handleUp = useCallback(() => sendRaw('\x1b[A'), [sendRaw]);
   const handleDown = useCallback(() => sendRaw('\x1b[B'), [sendRaw]);
 
+  // Phones: the 16px field is one line wide (~28 characters); the Space hint
+  // would wrap and clip, and the mic button is the discoverable path there.
+  const isPhone = useMediaQuery('(max-width: 767px)');
   const placeholder = isListening
-    ? 'Listening\u2026 say "send message" to send'
+    ? (isPhone ? 'Listening\u2026' : 'Listening\u2026 say "send message" to send')
     : mode === 'terminal'
-      ? 'Type or hold Space to dictate\u2026'
-      : 'Send input or hold Space to dictate\u2026';
+      ? (isPhone ? 'Type here\u2026' : 'Type or hold Space to dictate\u2026')
+      : (isPhone ? 'Send input\u2026' : 'Send input or hold Space to dictate\u2026');
 
   return (
     <>

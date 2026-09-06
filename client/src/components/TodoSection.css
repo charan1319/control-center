@@ -21,7 +21,7 @@
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--ctp-overlay1);
+  color: var(--color-muted);
 }
 
 .todo-header-count {
@@ -268,7 +268,7 @@
 .todo-plan-results-label {
   font-size: 11px;
   font-weight: 600;
-  color: var(--ctp-overlay1);
+  color: var(--color-muted);
 }
 
 .todo-plan-results {
@@ -321,7 +321,7 @@
 
 .todo-plan-task-details {
   font-size: 11px;
-  color: var(--ctp-overlay0);
+  color: var(--color-muted);
   line-height: 1.4;
   padding: 2px 4px;
 }
