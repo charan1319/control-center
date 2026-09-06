@@ -94,3 +94,11 @@ export function stopWatching(sessionId) {
   clearInterval(entry.interval);
   activeWatchers.delete(sessionId);
 }
+
+export function isWatching(sessionId) {
+  return activeWatchers.has(sessionId);
+}
+
+export function stopAll() {
+  for (const sessionId of [...activeWatchers.keys()]) stopWatching(sessionId);
+}

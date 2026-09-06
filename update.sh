@@ -19,9 +19,25 @@ cp hooks/cc-report.sh "$HOOKS_DIR/cc-report.sh"
 cp hooks/cc-heartbeat.sh "$HOOKS_DIR/cc-heartbeat.sh"
 chmod +x "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh"
 
+# A tmux server that was started from inside control-center.service lives in
+# the service's cgroup, so restarting the service would kill it and every agent
+# session it hosts. (Newer Control Center starts tmux in its own scope, so this
+# only applies until that older tmux server exits.)
+tmux_server_in_service_cgroup() {
+  local pid
+  pid=$(tmux display-message -p '#{pid}' 2>/dev/null) || return 1   # no tmux server: safe
+  grep -q 'control-center.service' "/proc/$pid/cgroup" 2>/dev/null
+}
+
 echo "Restarting server..."
+if tmux_server_in_service_cgroup; then
+  echo "NOT restarting: the running tmux server (and every agent session inside it) belongs to"
+  echo "control-center.service's cgroup, so a restart would kill those sessions."
+  echo "If the service runs with --watch the new code is already live; otherwise run"
+  echo "  systemctl --user restart control-center.service"
+  echo "once no agent sessions are running."
 # Try systemd first, then launchd, then just inform
-if systemctl --user restart control-center.service 2>/dev/null; then
+elif systemctl --user restart control-center.service 2>/dev/null; then
   echo "Server restarted via systemd"
 elif launchctl kickstart -k gui/$(id -u)/com.control-center 2>/dev/null; then
   echo "Server restarted via launchd"

@@ -315,6 +315,43 @@ export function listTmuxSessions() {
 }
 
 /**
+ * Whether tmux sessions can be started inside a transient systemd scope.
+ * Resolved once, on first use.
+ */
+let scopeAvailable;
+function canRunInScope() {
+  if (scopeAvailable === undefined) {
+    try {
+      execFileSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', 'true'],
+        { timeout: TMUX_TIMEOUT_MS, stdio: 'ignore' });
+      scopeAvailable = true;
+    } catch {
+      scopeAvailable = false;
+      console.warn('[pty-manager] systemd-run --user --scope unavailable; a tmux server started by Control Center will share its service cgroup and die with it');
+    }
+  }
+  return scopeAvailable;
+}
+
+/**
+ * Run "tmux new-session ARGS". When this call is the one that creates the tmux
+ * server, the server — and every agent it will ever host — inherits the
+ * caller's cgroup. Under systemd that is Control Center's own service, so a
+ * service restart or update would kill every agent session. Starting the
+ * client in its own transient scope keeps the tmux server outside the service.
+ */
+function tmuxNewSession(args, { quiet = false } = {}) {
+  const stdio = quiet ? 'ignore' : 'pipe';
+  if (canRunInScope()) {
+    execFileSync('systemd-run',
+      ['--user', '--scope', '--quiet', '--collect', '--description=Control Center tmux', 'tmux', ...args],
+      { timeout: TMUX_TIMEOUT_MS, stdio });
+  } else {
+    execFileSync('tmux', args, { timeout: TMUX_TIMEOUT_MS, stdio });
+  }
+}
+
+/**
  * Create a new tmux session and start Claude Code in it.
  * Returns the tmux session name.
  *
@@ -345,10 +382,10 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
   const hookHost = ['0.0.0.0', '::', ''].includes(config.host) ? '127.0.0.1' : config.host;
   const envArgs = ['-e', `CC_SERVER_URL=http://${hookHost}:${config.port}`];
   try {
-    execFileSync('tmux', [...args, ...envArgs], { timeout: TMUX_TIMEOUT_MS, stdio: 'ignore' });
+    tmuxNewSession([...args, ...envArgs], { quiet: true });
   } catch {
     // tmux < 3.2 has no -e: fall back to the inherited environment.
-    execFileSync('tmux', args, { timeout: TMUX_TIMEOUT_MS });
+    tmuxNewSession(args);
   }
 
   // Build CLI command based on cli_type

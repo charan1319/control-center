@@ -518,6 +518,7 @@ export async function buildServer(opts = {}) {
     // Idempotency: only process each session once per server lifetime
     if (sessionsEnded.has(sessionId)) return;
     sessionsEnded.add(sessionId);
+    codexWatcher.stopWatching(sessionId);
 
     // Fire and forget — don't block callers
     setImmediate(() => {
@@ -623,103 +624,177 @@ export async function buildServer(opts = {}) {
   }
 
   // ──────────────────────────────────────────────
-  // Codex transcript discovery
-  // Polls ~/.codex/sessions/ for new transcript files after launching a Codex session.
+  // Codex transcript discovery and watching
+  // Codex has no hooks. After a Codex launch we look for the rollout file it
+  // writes under ~/.codex/sessions/<local Y>/<M>/<D>/. Its first line is a
+  // session_meta whose payload.timestamp is the session start (UTC) and whose
+  // payload.cwd is the working directory. The file can appear minutes after
+  // launch, so polling continues until the session is stopped.
   // ──────────────────────────────────────────────
 
-  function discoverCodexTranscript(sessionId, cwd) {
-    const sessionsDir = join(process.env.HOME || '/tmp', '.codex', 'sessions');
-    const startTime = Date.now();
-    const poll = setInterval(() => {
-      if (Date.now() - startTime > 30_000) {
-        clearInterval(poll);
-        return;
-      }
-      try {
-        const now = new Date();
-        const dateDir = join(sessionsDir, String(now.getFullYear()),
-          String(now.getMonth() + 1).padStart(2, '0'),
-          String(now.getDate()).padStart(2, '0'));
-        if (!existsSync(dateDir)) return;
-        const files = readdirSync(dateDir)
-          .filter(f => f.endsWith('.jsonl'))
-          .map(f => ({ path: join(dateDir, f), mtime: statSync(join(dateDir, f)).mtimeMs }))
-          .sort((a, b) => b.mtime - a.mtime);
-        for (const file of files) {
-          if (file.mtime < startTime - 5000) continue;
-          try {
-            // Read enough to capture the full first line — Codex session_meta
-            // lines can be 15KB+ because they embed system instructions.
-            const fd = openSync(file.path, 'r');
-            const headBuf = Buffer.alloc(32_768);
-            const bytesRead = readSync(fd, headBuf, 0, 32_768, 0);
-            closeSync(fd);
-            const firstLine = headBuf.toString('utf8', 0, bytesRead).split('\n')[0];
-            const meta = JSON.parse(firstLine);
-            if (meta.type === 'session_meta' && meta.payload?.cwd === cwd) {
-              db.upsertSession({ session_id: sessionId, cwd, transcript: file.path, cli_type: 'codex' });
-              // Start watching for heartbeats and permission escalations
-              codexWatcher.startWatching(sessionId, file.path, (hb) => {
-                db.upsertHeartbeat({ session_id: sessionId, tool_name: hb.tool_name });
-                if (hb.file_path) db.insertFileEdit(sessionId, hb.file_path, hb.tool_name);
-                const cur = db.getSession(sessionId);
-                if (cur?.status !== 'stopped') {
-                  db.updateStatus(sessionId, 'active');
-                  broadcastSessionUpdate(db.getSession(sessionId));
-                }
-              }, (perm) => {
-                if (perm.waiting) {
-                  const sess = db.getSession(sessionId);
-                  const willAutoApprove = shouldAutoApprove(
-                    { tool_name: perm.tool_name, tool_input: perm.tool_input, cli_type: 'codex' },
-                    sess
-                  );
-                  if (willAutoApprove && sess?.tmux_target && /^[a-zA-Z0-9_-]+$/.test(sess.tmux_target)) {
-                    // Auto-approve: send Enter to the Codex TUI permission prompt after a short delay
-                    const target = ptyManager.exactTarget(sess.tmux_target);
-                    setTimeout(() => {
-                      try {
-                        execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 5_000 });
-                      } catch { /* tmux pane may be gone */ }
-                    }, 800);
-                    // Don't set waiting_permission — it was auto-approved
-                  } else if (!willAutoApprove) {
-                    db.updateStatus(sessionId, 'waiting_permission');
-                    db.setPendingPermission(sessionId, perm.tool_name || null, perm.tool_input || null);
-                    const updated = db.getSession(sessionId);
-                    if (updated) {
-                      broadcastSessionUpdate(updated);
-                      broadcastEvent({ session_id: sessionId, event: 'PermissionRequest', tool_name: perm.tool_name });
-                    }
-                  }
-                } else {
-                  // Escalation resolved (approved or denied in TUI)
-                  const cur = db.getSession(sessionId);
-                  if (cur?.status === 'waiting_permission') {
-                    db.updateStatus(sessionId, 'active');
-                    db.clearPendingPermission(sessionId);
-                    broadcastSessionUpdate(db.getSession(sessionId));
-                  }
-                }
-              });
-              const updated = db.getSession(sessionId);
-              if (updated) broadcastSessionUpdate(updated);
-              // Fulfill any pending transcript subscriptions now that path is known
-              const pending = pendingTranscriptSubs.get(sessionId);
-              if (pending) {
-                for (const sock of pending) {
-                  if (sock.readyState === 1) subscribeTranscript(sock, sessionId);
-                }
-                pendingTranscriptSubs.delete(sessionId);
-              }
-              clearInterval(poll);
-              return;
-            }
-          } catch { /* skip */ }
+  // First line of a file, read in chunks: session_meta lines can exceed 32KB
+  // because they embed the base instructions. Null if no newline within max.
+  function readFirstLine(path, max = 1_048_576) {
+    const fd = openSync(path, 'r');
+    try {
+      const chunks = [];
+      let total = 0;
+      while (total < max) {
+        const buf = Buffer.alloc(65_536);
+        const n = readSync(fd, buf, 0, buf.length, total);
+        if (n === 0) break;
+        const nl = buf.subarray(0, n).indexOf(0x0a);
+        if (nl !== -1) {
+          chunks.push(buf.subarray(0, nl));
+          return Buffer.concat(chunks).toString('utf8');
         }
-      } catch { /* directory may not exist yet */ }
-    }, 2000);
+        chunks.push(buf.subarray(0, n));
+        total += n;
+      }
+      return null;
+    } finally {
+      closeSync(fd);
+    }
   }
+
+  function codexDateDir(sessionsDir, ms) {
+    const d = new Date(ms);
+    return join(sessionsDir, String(d.getFullYear()),
+      String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
+  }
+
+  // The rollout of a Codex session started at startedAtMs in cwd: the earliest
+  // session_meta at or after the start (5s skew allowed) with a matching cwd,
+  // skipping files already bound to another live session. Choosing the earliest
+  // start rather than the most recently modified file keeps a busy sibling
+  // session in the same project from being attached to the new card.
+  function findCodexRollout(cwd, startedAtMs, excludePaths) {
+    const sessionsDir = join(process.env.HOME || '/tmp', '.codex', 'sessions');
+    const dirs = new Set([codexDateDir(sessionsDir, startedAtMs), codexDateDir(sessionsDir, Date.now())]);
+    let best = null;
+    for (const dir of dirs) {
+      if (!existsSync(dir)) continue;
+      for (const name of readdirSync(dir)) {
+        if (!name.endsWith('.jsonl')) continue;
+        const path = join(dir, name);
+        if (excludePaths.has(path)) continue;
+        try {
+          const meta = JSON.parse(readFirstLine(path));
+          if (meta.type !== 'session_meta' || meta.payload?.cwd !== cwd) continue;
+          const ts = Date.parse(meta.payload.timestamp);
+          if (!Number.isFinite(ts) || ts < startedAtMs - 5000) continue;
+          if (!best || ts < best.ts) best = { path, ts };
+        } catch { /* partial, foreign or unreadable file */ }
+      }
+    }
+    return best ? best.path : null;
+  }
+
+  // Watch a Codex session's rollout for tool calls (heartbeats, file edits) and
+  // escalation requests (permission prompts).
+  function armCodexWatcher(sessionId, transcriptPath) {
+    codexWatcher.startWatching(sessionId, transcriptPath, (hb) => {
+      db.upsertHeartbeat({ session_id: sessionId, tool_name: hb.tool_name });
+      if (hb.file_path) db.insertFileEdit(sessionId, hb.file_path, hb.tool_name);
+      const cur = db.getSession(sessionId);
+      // The heartbeat for an escalation's own function_call arrives right after
+      // the permission signal and must not downgrade waiting_permission.
+      if (cur && cur.status !== 'stopped' && cur.status !== 'waiting_permission') {
+        db.updateStatus(sessionId, 'active');
+        broadcastSessionUpdate(db.getSession(sessionId));
+      }
+    }, (perm) => {
+      if (perm.waiting) {
+        const sess = db.getSession(sessionId);
+        const willAutoApprove = shouldAutoApprove(
+          { tool_name: perm.tool_name, tool_input: perm.tool_input, cli_type: 'codex' },
+          sess
+        );
+        if (willAutoApprove && sess?.tmux_target && /^[a-zA-Z0-9_-]+$/.test(sess.tmux_target)) {
+          // Auto-approve: send Enter to the Codex TUI permission prompt after a short delay
+          const target = ptyManager.exactTarget(sess.tmux_target);
+          setTimeout(() => {
+            try {
+              execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 5_000 });
+            } catch { /* tmux pane may be gone */ }
+          }, 800);
+          // Don't set waiting_permission — it was auto-approved
+        } else if (!willAutoApprove) {
+          db.updateStatus(sessionId, 'waiting_permission');
+          db.setPendingPermission(sessionId, perm.tool_name || null, perm.tool_input || null);
+          const updated = db.getSession(sessionId);
+          if (updated) {
+            broadcastSessionUpdate(updated);
+            broadcastEvent({ session_id: sessionId, event: 'PermissionRequest', tool_name: perm.tool_name });
+          }
+        }
+      } else {
+        // Escalation resolved (approved or denied in TUI)
+        const cur = db.getSession(sessionId);
+        if (cur?.status === 'waiting_permission') {
+          db.updateStatus(sessionId, 'active');
+          db.clearPendingPermission(sessionId);
+          broadcastSessionUpdate(db.getSession(sessionId));
+        }
+      }
+    });
+  }
+
+  // Poll for a Codex session's rollout until it is found or the session stops:
+  // every 2s for the first minute, then every 10s.
+  function discoverCodexTranscript(sessionId, cwd, startedAtMs = Date.now()) {
+    let ticks = 0;
+    const tick = () => {
+      try {
+        const session = db.getSession(sessionId);
+        if (!session || session.status === 'stopped' || session.transcript) return;
+        const bound = new Set(db.getActiveSessions().map(s => s.transcript).filter(Boolean));
+        const path = findCodexRollout(cwd, startedAtMs, bound);
+        if (!path) {
+          ticks++;
+          setTimeout(tick, ticks < 30 ? 2000 : 10_000).unref();
+          return;
+        }
+        db.upsertSession({ session_id: sessionId, cwd, transcript: path, cli_type: 'codex' });
+        armCodexWatcher(sessionId, path);
+        const updated = db.getSession(sessionId);
+        if (updated) broadcastSessionUpdate(updated);
+        // Fulfill any pending transcript subscriptions now that the path is known
+        const pending = pendingTranscriptSubs.get(sessionId);
+        if (pending) {
+          for (const sock of pending) {
+            if (sock.readyState === 1) subscribeTranscript(sock, sessionId);
+          }
+          pendingTranscriptSubs.delete(sessionId);
+        }
+      } catch (err) {
+        // Database closed or similar: stop polling.
+        fastify.log.debug({ err, session_id: sessionId }, 'codex discovery stopped');
+      }
+    };
+    setTimeout(tick, 2000).unref();
+  }
+
+  // After a server restart, Codex sessions that survived (their tmux is still
+  // alive) have no watcher: re-arm the ones whose rollout is known and resume
+  // discovery for the ones whose rollout had not appeared yet.
+  function rearmCodexSessions() {
+    let armed = 0, searching = 0;
+    for (const s of db.getActiveSessions()) {
+      if (s.cli_type !== 'codex') continue;
+      if (s.transcript) {
+        armCodexWatcher(s.session_id, s.transcript);
+        armed++;
+      } else {
+        const startedAt = s.created_at ? new Date(s.created_at.replace(' ', 'T') + 'Z').getTime() : Date.now();
+        discoverCodexTranscript(s.session_id, s.cwd, startedAt);
+        searching++;
+      }
+    }
+    return { armed, searching };
+  }
+  fastify.decorate('rearmCodexSessions', rearmCodexSessions);
+  fastify.addHook('onClose', async () => codexWatcher.stopAll());
 
   // ──────────────────────────────────────────────
   // Transcript watcher helpers
@@ -2696,6 +2771,12 @@ if (isMainModule) {
   {
     const stopped = cleanupZombies();
     if (stopped.length > 0) console.log(`[startup] Marked ${stopped.length} zombie session(s) as stopped`);
+  }
+
+  // Codex sessions that survived a restart need their transcript watchers back
+  {
+    const { armed, searching } = server.rearmCodexSessions();
+    if (armed || searching) console.log(`[startup] Codex: re-armed ${armed} watcher(s), resuming discovery for ${searching} session(s)`);
   }
 
   // Auto-cleanup: delete stopped sessions older than configured days
