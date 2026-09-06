@@ -252,8 +252,6 @@ EOF
 # Session cleanup: auto-delete stopped sessions older than N days (0 = disabled)
 CC_SESSION_CLEANUP_DAYS=7
 
-# Auto-approve Claude Code tool permissions (comma-separated)
-CC_AUTO_APPROVE_TOOLS=Read,Glob,Grep,WebFetch,WebSearch,LS
 
 # Web push notifications (generate keys with: npx web-push generate-vapid-keys)
 # VAPID_PUBLIC_KEY=

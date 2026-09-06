@@ -100,7 +100,6 @@ Edit `.env` with your settings. The key variables:
 | `CC_DB_PATH` | `./data/control-center.sqlite` | SQLite database path |
 | `DEEPSEEK_API_KEY` | _(empty)_ | DeepSeek API key for AI session summaries |
 | `CC_AI_SUMMARY` | `true` | Set `false` to disable AI summaries |
-| `CC_AUTO_APPROVE_TOOLS` | `Read,Glob,Grep,WebFetch,WebSearch,LS` | Tools auto-approved without prompting |
 | `CC_SESSION_CLEANUP_DAYS` | `7` | Auto-delete stopped sessions after N days (0 = disabled) |
 
 For web push notifications (requires HTTPS via Tailscale Serve):

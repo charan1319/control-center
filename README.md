@@ -61,8 +61,6 @@ Copy `.env.example` to `.env` and edit as needed. Key variables:
 | `CC_PORT` | `7700` | Server port |
 | `DEEPSEEK_API_KEY` | _(empty)_ | API key for AI summaries (any OpenAI-compatible endpoint) |
 | `CC_AI_SUMMARY` | `true` | Set `false` to disable AI summaries |
-| `CC_AUTO_APPROVE_TOOLS` | `Read,Glob,Grep,WebFetch,WebSearch,LS` | Tools auto-approved without prompting |
-| `CC_AUTO_APPROVE_BASH_PATTERN` | _(safe commands)_ | Regex for auto-approving Bash commands |
 
 Collects basic usage statistics (session count, uptime) to help improve the tool. Disable with `CC_TELEMETRY=false` in `.env`.
 

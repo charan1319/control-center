@@ -30,9 +30,6 @@ const config = {
   anthropicApiKey: process.env.ANTHROPIC_API_KEY || '',
   anthropicModel: process.env.CC_ANTHROPIC_MODEL || 'claude-sonnet-4-6',
 
-  // Auto-approve permissions: tool names that get silently approved
-  autoApproveTools: (process.env.CC_AUTO_APPROVE_TOOLS || 'Read,Glob,Grep,WebFetch,WebSearch,LS').split(',').map(t => t.trim()).filter(Boolean),
-
   // Session cleanup: auto-delete stopped sessions older than N days (0 = disabled)
   sessionCleanupDays: parseInt(process.env.CC_SESSION_CLEANUP_DAYS || '7', 10),
 
@@ -41,8 +38,6 @@ const config = {
   vapidPrivateKey: process.env.VAPID_PRIVATE_KEY || '',
   vapidEmail: process.env.VAPID_EMAIL || '',
   pushEnabled: !!(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY),
-  // Auto-approve Bash: commands matching this prefix pattern are silently approved
-  autoApproveBashPattern: '^(ls|ll|find|tree|cat|head|tail|wc|grep|rg|python[0-9.]*|git\\s+(status|log|diff|show|branch|stash\\s+list|remote\\s+-v)|ps|df|du|free|uname|hostname|echo|pwd|which|date|printenv|env)(\\s|$)',
 
   // Project Pulse — write pulse document into project directory
   pulseWriteToProject: process.env.CC_PULSE_WRITE_TO_PROJECT === 'true',
