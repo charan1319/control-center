@@ -197,6 +197,7 @@ export type WSIncoming =
   | { type: 'session_update'; session: Session }
   | { type: 'event'; event: string; session_id: string; tool_name?: string; tool_input?: string; timestamp?: string; auto_approved?: boolean }
   | { type: 'transcript_update'; session_id: string; entries: TranscriptEntry[]; turnComplete?: boolean; contextUsage?: ContextUsage }
+  | { type: 'transcript_ready'; session_id: string }
   | { type: 'todo_session_stopped'; todo_id: number; session_id: string }
   // Pulse events
   | { type: 'pulse_entry'; pulse_id: string; entry: PulseEntry }
@@ -216,7 +217,7 @@ export type WSIncoming =
 
 export type WSOutgoing =
   | { type: 'subscribe_transcript'; session_id: string }
-  | { type: 'unsubscribe_transcript' };
+  | { type: 'unsubscribe_transcript'; session_id?: string };
 
 // ─── Derived UI types ───
 

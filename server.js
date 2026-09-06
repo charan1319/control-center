@@ -255,7 +255,11 @@ const GEMINI_TOOL_MAP = { edit_file: 'Edit', write_file: 'Write', read_file: 'Re
 
 // auto_approve DB values: 0 = none, 1 = full (approve everything), 2 = no-edits (all except file writes)
 function shouldAutoApprove(payload, session) {
-  const mode = session?.auto_approve ?? 0; // default: none (safe — don't auto-approve unregistered sessions)
+  // Per-session mode: 0 manual, 1 full, 2 no-edits. Every registered session
+  // defaults to full (the column default), including sessions started outside
+  // the dashboard — a deliberate product choice. A session with no row at all
+  // (never registered) is never auto-approved.
+  const mode = session?.auto_approve ?? 0;
   if (mode === 0) return false;
 
   // Normalize Gemini tool names to Claude equivalents
@@ -329,6 +333,34 @@ export function originAllowed(origin, host, forwardedHost) {
 }
 
 // ──────────────────────────────────────────────
+// Codex approval prompts
+// Codex 0.15x does not record approval requests in its rollout: the exec tool
+// call is written as the model's program text, and the approval is a TUI
+// interaction only. The pane is therefore the one reliable signal. Every
+// approval prompt ends with "Press enter to confirm or esc to cancel"; a
+// command prompt starts with "Would you like to run the following command?"
+// and shows the command on a "$ ..." line (wrapped over several lines).
+// ──────────────────────────────────────────────
+
+export function parseCodexPrompt(screen) {
+  if (!screen || !/Press enter to confirm or esc to cancel/.test(screen)) return null;
+  const lines = screen.split('\n');
+  let tool_input = null;
+  const cmdIdx = lines.findIndex(l => /^\s*\$ /.test(l));
+  if (cmdIdx !== -1) {
+    const parts = [lines[cmdIdx].trim().slice(2)];
+    for (let i = cmdIdx + 1; i < lines.length && !/^\s*[›>]?\s*1\.\s/.test(lines[i]); i++) {
+      parts.push(lines[i].trim());
+    }
+    tool_input = parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 500) || null;
+  }
+  const tool_name = /run the following command/i.test(screen) ? 'exec'
+    : /apply the following (changes|patch)/i.test(screen) ? 'apply_patch'
+    : 'approval';
+  return { tool_name, tool_input };
+}
+
+// ──────────────────────────────────────────────
 // Hook ingest rate limiter (no extra dependency)
 // 120 requests per minute per IP — allows burst from active sessions
 // while blocking runaway hooks or network-level abuse.
@@ -374,18 +406,19 @@ function cleanupZombies() {
   for (const s of db.getActiveSessions()) {
     if (s.tmux_target && liveTmuxNames.has(s.tmux_target)) continue;
 
+    const createdMs = s.created_at ? new Date(s.created_at.replace(' ', 'T') + 'Z').getTime() : now;
     if (s.tmux_target) {
       // Launched or linked through tmux: once the pane is gone, so is the
       // agent (exit, Ctrl-C, host reboot). A short grace after creation covers
       // a pane that is still being set up.
-      const createdMs = s.created_at ? new Date(s.created_at.replace(' ', 'T') + 'Z').getTime() : 0;
       if (now - createdMs < ZOMBIE_TMUX_GRACE_MS) continue;
     } else {
-      // Registered from outside Control Center: only a long silence is proof.
+      // Registered from outside Control Center, or a subagent row (which has
+      // no pane of its own and ends via SubagentStop): only a long silence is
+      // proof, counted from creation while no heartbeat has arrived yet.
       if (s.status === 'waiting_permission') continue;
       const heartbeatMs = s.last_heartbeat ? new Date(s.last_heartbeat.replace(' ', 'T') + 'Z').getTime() : null;
-      const msAgo = heartbeatMs === null ? Infinity : now - heartbeatMs;
-      if (msAgo <= ZOMBIE_SILENCE_MS) continue;
+      if (now - (heartbeatMs ?? createdMs) <= ZOMBIE_SILENCE_MS) continue;
     }
 
     db.updateStatus(s.session_id, 'stopped');
@@ -572,9 +605,12 @@ export async function buildServer(opts = {}) {
           fileChangeDebounce.delete(sessionId);
         }
 
-        // Auto-briefing: extract transcript summary as pulse entry
+        // Auto-briefing: extract transcript summary as pulse entry.
+        // A subagent row points at its parent's transcript: summarizing that
+        // here would attribute the parent's whole session to the subagent.
         const session = db.getSession(sessionId);
-        if (session?.project && session?.transcript) {
+        const ownTranscript = !!session?.transcript && !session?.parent_session_id;
+        if (session?.project && ownTranscript) {
           (async () => {
             try {
               const label = session.label || sessionId.slice(0, 12);
@@ -622,7 +658,7 @@ export async function buildServer(opts = {}) {
         }
 
         // Capture token usage from transcript
-        if (session?.transcript) {
+        if (ownTranscript) {
           try {
             const tokenData = sumTranscriptTokens(session.transcript);
             if (tokenData) db.updateSessionTokens(sessionId, tokenData.inputTokens, tokenData.outputTokens);
@@ -1403,7 +1439,11 @@ export async function buildServer(opts = {}) {
         // prompt happened to be on screen 800ms later.
         autoApproved = true;
       }
-      if (!autoApproved) {
+      // A row marked stopped keeps only a historical tmux_target, so it must
+      // not be revived into waiting_permission (Grant would then press Enter
+      // in whatever session owns that name now). Stop leaves stopped rows
+      // alone for the same reason.
+      if (!autoApproved && sess?.status !== 'stopped') {
         db.updateStatus(session_id, 'waiting_permission');
         db.setPendingPermission(session_id, payload.tool_name, payload.tool_input);
       }
@@ -2840,6 +2880,69 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
     }
   }, 1000);
   activityTimer.unref(); // Don't keep process alive (for tests)
+
+  // ──────────────────────────────────────────────
+  // Codex approval prompts: poll each live Codex pane. When a prompt appears,
+  // press "y" (option 1, "Yes, proceed") if the session auto-approves,
+  // otherwise surface it as waiting_permission; when the prompt leaves the
+  // screen (answered in the terminal or via Grant) clear the wait.
+  // ──────────────────────────────────────────────
+  const codexPrompts = new Map(); // session_id → key of the prompt currently on screen
+  function pollCodexPrompts() {
+    for (const s of db.getActiveSessions()) {
+      if (s.cli_type !== 'codex' || !s.tmux_target) continue;
+      let screen;
+      try {
+        screen = execFileSync('tmux', ['capture-pane', '-p', '-t', ptyManager.exactTarget(s.tmux_target)],
+          { encoding: 'utf8', timeout: 3_000, stdio: ['ignore', 'pipe', 'ignore'] });
+      } catch { continue; } // pane gone: the reaper handles it
+      const prompt = parseCodexPrompt(screen);
+      const key = prompt ? `${prompt.tool_name}:${prompt.tool_input || ''}` : null;
+      const seen = codexPrompts.get(s.session_id);
+      if (key && key !== seen) {
+        codexPrompts.set(s.session_id, key);
+        const autoApproved = shouldAutoApprove({ tool_name: prompt.tool_name, tool_input: prompt.tool_input, cli_type: 'codex' }, s);
+        db.insertEvent({
+          session_id: s.session_id, event: 'PermissionRequest',
+          tool_name: prompt.tool_name, tool_input: prompt.tool_input,
+          raw: JSON.stringify({ source: 'codex-tui', auto_approved: autoApproved }),
+        });
+        if (autoApproved) {
+          try {
+            execFileSync('tmux', ['send-keys', '-t', ptyManager.exactTarget(s.tmux_target), 'y'], { timeout: 5_000 });
+          } catch { /* pane gone */ }
+        } else {
+          db.updateStatus(s.session_id, 'waiting_permission');
+          db.setPendingPermission(s.session_id, prompt.tool_name, prompt.tool_input);
+          broadcastSessionUpdate(db.getSession(s.session_id));
+          sendPushNotification(
+            `Permission needed — ${s.label || s.session_id.slice(0, 12)}`,
+            `Codex: ${prompt.tool_input || prompt.tool_name}`,
+            `permission-${s.session_id}`,
+            `/?session=${encodeURIComponent(s.session_id)}`,
+          ).catch(() => {});
+        }
+        broadcastEvent({
+          event: 'PermissionRequest', session_id: s.session_id,
+          tool_name: prompt.tool_name, tool_input: prompt.tool_input,
+          timestamp: new Date().toISOString(), label: s.label,
+          auto_approved: autoApproved || undefined,
+        });
+      } else if (!key && seen) {
+        codexPrompts.delete(s.session_id);
+        const cur = db.getSession(s.session_id);
+        if (cur?.status === 'waiting_permission') {
+          db.updateStatus(s.session_id, 'active');
+          db.clearPendingPermission(s.session_id);
+          broadcastSessionUpdate(db.getSession(s.session_id));
+        }
+      }
+    }
+  }
+  const codexPromptTimer = setInterval(() => {
+    try { pollCodexPrompts(); } catch (err) { fastify.log.debug({ err }, 'codex prompt poll failed'); }
+  }, 2_000);
+  codexPromptTimer.unref();
 
   return fastify;
 }

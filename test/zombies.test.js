@@ -47,6 +47,8 @@ describe('Zombie cleanup', () => {
     seed('z-notmux-quiet', { heartbeatAgo: '5 hours' });
     seed('z-notmux-fresh', { heartbeatAgo: '1 minutes' });
     seed('z-notmux-waiting', { heartbeatAgo: '5 hours', status: 'waiting_permission' });
+    seed('z-notmux-young', { createdAgo: '1 minutes' });          // no heartbeat yet (e.g. a subagent row)
+    seed('z-notmux-old-silent', { createdAgo: '5 hours' });       // never heard from at all
   });
 
   it('stops a tmux-linked session whose pane is gone, even with a recent heartbeat', async () => {
@@ -63,6 +65,11 @@ describe('Zombie cleanup', () => {
     assert.equal(await status('z-notmux-quiet'), 'stopped');
     assert.equal(await status('z-notmux-fresh'), 'active');
     assert.equal(await status('z-notmux-waiting'), 'waiting_permission');
+  });
+
+  it('counts silence from creation for rows that never had a heartbeat', async () => {
+    assert.equal(await status('z-notmux-young'), 'active');
+    assert.equal(await status('z-notmux-old-silent'), 'stopped');
   });
 
   it('is idempotent', async () => {

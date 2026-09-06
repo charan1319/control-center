@@ -1018,3 +1018,23 @@ describe('Integration: events for unknown sessions', () => {
     assert.equal(get.statusCode, 404);
   });
 });
+
+// ──────────────────────────────────────────────
+// Integration: a stopped row is never revived into waiting_permission
+// (its tmux name may already belong to a newer session)
+// ──────────────────────────────────────────────
+describe('Integration: stopped rows stay stopped', () => {
+  it('PermissionRequest for a stopped session does not make it wait', async () => {
+    const sid = 'stopped-no-revive';
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: TEST_CWD });
+    const { updateSession } = await import('../db.js');
+    updateSession(sid, { auto_approve: 0 });
+    await app.inject({ method: 'POST', url: `/api/sessions/${sid}/kill` });
+
+    const res = await injectHook({ event: 'PermissionRequest', session_id: sid, tool_name: 'Bash', tool_input: { command: 'rm -rf build' } });
+    assert.equal(res.statusCode, 200);
+    const s = (await app.inject({ method: 'GET', url: `/api/sessions/${sid}` })).json();
+    assert.equal(s.status, 'stopped');
+    assert.equal(s.pending_tool, null);
+  });
+});

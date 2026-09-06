@@ -23,7 +23,12 @@ for h in cc-report.sh cc-heartbeat.sh; do
   chmod +x "$HOOKS_DIR/$h"
 done
 # Register any lifecycle events added since the last install (idempotent)
-python3 hooks/register-claude-hooks.py "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh" "$HOME/.claude/settings.json"
+if command -v python3 >/dev/null 2>&1; then
+  python3 hooks/register-claude-hooks.py "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh" "$HOME/.claude/settings.json" \
+    || echo "Could not update hook registration in ~/.claude/settings.json (continuing)"
+else
+  echo "python3 not found: hook events were not re-registered (run install.sh once python3 is available)"
+fi
 
 # A tmux server that was started from inside control-center.service lives in
 # the service's cgroup, so restarting the service would kill it and every agent

@@ -88,3 +88,23 @@ describe('Snapshot capture, diff and revert', () => {
     assert.equal(existsSync(join(proj, 'b.txt')), false);
   });
 });
+
+describe('Snapshot capture under concurrency', () => {
+  it('two sessions starting in the same directory at once both get a snapshot', async () => {
+    const proj2 = join(tmpDir, 'proj2');
+    mkdirSync(join(proj2, '.git'), { recursive: true });
+    writeFileSync(join(proj2, 'x.txt'), 'x\n');
+    await Promise.all([
+      injectHook({ event: 'SessionStart', session_id: 'snap-c1', cwd: proj2 }),
+      injectHook({ event: 'SessionStart', session_id: 'snap-c2', cwd: proj2 }),
+    ]);
+    let a, b;
+    for (let i = 0; i < 60; i++) {
+      a = await getSession('snap-c1'); b = await getSession('snap-c2');
+      if (a.snapshot_hash && b.snapshot_hash) break;
+      await sleep(100);
+    }
+    assert.ok(a.snapshot_hash && b.snapshot_hash, 'both captures must succeed (no index.lock collision)');
+    assert.equal(a.snapshot_hash, b.snapshot_hash);
+  });
+});

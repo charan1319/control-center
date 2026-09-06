@@ -17,6 +17,13 @@ interface WebSocketState {
   getTranscriptUpdates: (sessionId: string) => TranscriptEntry[][];
   getLatestContextUsage: (sessionId: string) => ContextUsage | null;
   getServerTurnComplete: (sessionId: string) => boolean | null;
+  // Bumped when a transcript view should refetch from the API: the server
+  // announced the transcript became available (it was not there when we
+  // subscribed), or the socket reconnected (entries written meanwhile were
+  // never streamed). getTranscriptRefetchMark returns the time of the latest
+  // such request for a session, so each view refetches once per request.
+  transcriptRefetchVersion: number;
+  getTranscriptRefetchMark: (sessionId: string) => number;
   todoStopVersion: number;
   getTodoStopEvents: () => TodoStopEvent[];
   refreshSession: (sessionId: string) => void;
@@ -37,6 +44,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const [recentEvents, setRecentEvents] = useState<SessionEvent[]>([]);
   const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'connected' | 'reconnecting' | 'disconnected'>('connecting');
   const [transcriptVersion, setTranscriptVersion] = useState(0);
+  const [transcriptRefetchVersion, setTranscriptRefetchVersion] = useState(0);
   const [todoStopVersion, setTodoStopVersion] = useState(0);
   const [pulseMemberships, setPulseMemberships] = useState<PulseMembership[]>([]);
   const [pulseVersion, setPulseVersion] = useState(0);
@@ -48,6 +56,12 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const contextUsageMap = useRef(new Map<string, ContextUsage>());
   const turnCompleteMap = useRef(new Map<string, boolean>());
   const todoStopEvents = useRef<TodoStopEvent[]>([]);
+  const refetchMarks = useRef(new Map<string, number>()); // session_id (or '*') → time of request
+  const hadInit = useRef(false);
+
+  const getTranscriptRefetchMark = useCallback((sessionId: string): number => {
+    return Math.max(refetchMarks.current.get(sessionId) ?? 0, refetchMarks.current.get('*') ?? 0);
+  }, []);
 
   const getTranscriptUpdates = useCallback((sessionId: string): TranscriptEntry[][] => {
     const updates = transcriptUpdates.current.get(sessionId) || [];
@@ -127,6 +141,18 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             setSessions(msg.sessions);
             setRecentEvents(msg.recentEvents);
             if (msg.pulseMemberships) setPulseMemberships(msg.pulseMemberships);
+            if (hadInit.current) {
+              // Reconnected: open transcript views must catch up on what was
+              // written while the socket was down.
+              refetchMarks.current.set('*', Date.now());
+              setTranscriptRefetchVersion(v => v + 1);
+            }
+            hadInit.current = true;
+            break;
+
+          case 'transcript_ready':
+            refetchMarks.current.set(msg.session_id, Date.now());
+            setTranscriptRefetchVersion(v => v + 1);
             break;
 
           case 'session_update':
@@ -261,6 +287,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     getTranscriptUpdates,
     getLatestContextUsage,
     getServerTurnComplete,
+    transcriptRefetchVersion,
+    getTranscriptRefetchMark,
     todoStopVersion,
     getTodoStopEvents,
     refreshSession,

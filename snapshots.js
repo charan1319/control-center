@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdirSync, existsSync, writeFileSync, unlinkSync, rmdirSync, statSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync, unlinkSync, rmdirSync, statSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, dirname, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
@@ -30,11 +30,26 @@ const EXCLUDES = [
  */
 export function isSnapshottable(cwd, presetCwds = []) {
   if (!cwd) return false;
-  const path = resolve(cwd);
-  const home = resolve(homedir());
+  let path;
+  try { path = realpathSync(cwd); } catch { return false; } // missing directory
+  let home;
+  try { home = realpathSync(homedir()); } catch { home = resolve(homedir()); }
   if (path === '/' || path === home || home.startsWith(path + sep)) return false;
   try { if (!statSync(path).isDirectory()) return false; } catch { return false; }
-  return existsSync(join(path, '.git')) || presetCwds.some(p => p && resolve(p) === path);
+  const real = (p) => { try { return realpathSync(p); } catch { return null; } };
+  return existsSync(join(path, '.git')) || presetCwds.some(p => p && real(p) === path);
+}
+
+// One git operation at a time per snapshot repo: concurrent captures (team
+// launches in one project, a diff requested mid-capture) would otherwise
+// collide on the repo's index.lock.
+const queues = new Map(); // cwd → tail of the promise chain
+function serialized(cwd, fn) {
+  const prev = queues.get(cwd) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  queues.set(cwd, next);
+  next.finally(() => { if (queues.get(cwd) === next) queues.delete(cwd); }).catch(() => {});
+  return next;
 }
 
 function repoDir(cwd) {
@@ -66,14 +81,14 @@ export async function initRepo(cwd) {
   writeFileSync(join(excludeDir, 'exclude'), EXCLUDES.join('\n') + '\n');
 }
 
-export async function capture(cwd) {
+async function captureNow(cwd) {
   await git(cwd, ['add', '-A'], 30_000);
   const { stdout } = await git(cwd, ['write-tree'], 10_000);
   return stdout.trim() || null;
 }
 
-export async function diff(cwd, treeHash) {
-  const currentHash = await capture(cwd);
+async function diffNow(cwd, treeHash) {
+  const currentHash = await captureNow(cwd);
   if (!currentHash) return { added: [], modified: [], deleted: [] };
   const { stdout } = await git(cwd, ['diff-tree', '-r', '--name-status', treeHash, currentHash], 10_000);
   const result = { added: [], modified: [], deleted: [] };
@@ -86,25 +101,36 @@ export async function diff(cwd, treeHash) {
   return result;
 }
 
+export function capture(cwd) {
+  return serialized(cwd, () => captureNow(cwd));
+}
+
+export function diff(cwd, treeHash) {
+  return serialized(cwd, () => diffNow(cwd, treeHash));
+}
+
 /**
  * Put the working tree back to the snapshot: rewrite only the files the diff
  * reports as modified or deleted, and remove the ones added since. Files the
  * session never touched are left alone.
  */
-export async function restore(cwd, treeHash) {
-  const changes = await diff(cwd, treeHash);
-  await git(cwd, ['read-tree', treeHash], 10_000);
-  const toRestore = [...changes.modified, ...changes.deleted];
-  if (toRestore.length > 0) {
-    await git(cwd, ['checkout-index', '-f', '--', ...toRestore], 30_000);
-  }
-  for (const f of changes.added) {
-    const fullPath = join(cwd, f);
-    try { unlinkSync(fullPath); } catch {}
-    const parentDir = dirname(fullPath);
-    if (parentDir !== cwd) {
-      try { rmdirSync(parentDir); } catch {}
+export function restore(cwd, treeHash) {
+  return serialized(cwd, async () => {
+    const changes = await diffNow(cwd, treeHash);
+    await git(cwd, ['read-tree', treeHash], 10_000);
+    const toRestore = [...changes.modified, ...changes.deleted];
+    // Batched so a very large diff cannot exceed the argument-length limit
+    for (let i = 0; i < toRestore.length; i += 500) {
+      await git(cwd, ['checkout-index', '-f', '--', ...toRestore.slice(i, i + 500)], 30_000);
     }
-  }
-  return [...changes.added, ...changes.modified, ...changes.deleted];
+    for (const f of changes.added) {
+      const fullPath = join(cwd, f);
+      try { unlinkSync(fullPath); } catch {}
+      const parentDir = dirname(fullPath);
+      if (parentDir !== cwd) {
+        try { rmdirSync(parentDir); } catch {}
+      }
+    }
+    return [...changes.added, ...changes.modified, ...changes.deleted];
+  });
 }

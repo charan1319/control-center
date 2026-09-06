@@ -11,11 +11,16 @@ export function useTranscript(sessionId: string | null) {
   const [turnComplete, setTurnComplete] = useState(true);
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
   const [prependVersion, setPrependVersion] = useState(0);
-  const { sendMessage, connectionStatus, transcriptVersion, getTranscriptUpdates, getLatestContextUsage, getServerTurnComplete, refreshSession } = useWebSocket();
+  const {
+    sendMessage, connectionStatus, transcriptVersion, getTranscriptUpdates, getLatestContextUsage,
+    getServerTurnComplete, refreshSession, transcriptRefetchVersion, getTranscriptRefetchMark,
+  } = useWebSocket();
 
   // Ref for entries so loadOlder doesn't depend on the full entries array
   const entriesRef = useRef<TranscriptEntry[]>(entries);
   entriesRef.current = entries;
+  // Refetch requests older than the initial fetch are already covered by it
+  const lastRefetchMark = useRef(0);
 
   // Fetch transcript via HTTP — independent of WebSocket status
   useEffect(() => {
@@ -32,6 +37,7 @@ export function useTranscript(sessionId: string | null) {
     setLoading(true);
     setTurnComplete(true);
     setContextUsage(null);
+    lastRefetchMark.current = Date.now();
 
     let cancelled = false;
 
@@ -54,6 +60,29 @@ export function useTranscript(sessionId: string | null) {
 
     return () => { cancelled = true; };
   }, [sessionId]);
+
+  // Refetch when the server says the transcript became available after we
+  // subscribed, or after a reconnect. The API response is authoritative, so
+  // it replaces the entries; queued live chunks from before it are dropped
+  // because the response already contains them.
+  useEffect(() => {
+    if (!sessionId) return;
+    const mark = getTranscriptRefetchMark(sessionId);
+    if (mark <= lastRefetchMark.current) return;
+    lastRefetchMark.current = mark;
+    let cancelled = false;
+    api.getTranscript(sessionId, 100)
+      .then(data => {
+        if (cancelled) return;
+        getTranscriptUpdates(sessionId);
+        setEntries(data.entries);
+        setHasMore(data.hasMore);
+        if (data.turnComplete !== undefined) setTurnComplete(data.turnComplete);
+        if (data.contextUsage) setContextUsage(data.contextUsage);
+      })
+      .catch(() => { /* the next update or refetch will catch up */ });
+    return () => { cancelled = true; };
+  }, [sessionId, transcriptRefetchVersion, getTranscriptRefetchMark, getTranscriptUpdates]);
 
   // Subscribe to live transcript updates via WebSocket (separate from fetch)
   useEffect(() => {
