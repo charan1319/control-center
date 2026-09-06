@@ -276,6 +276,11 @@ function shouldAutoApprove(payload, session) {
   return true;
 }
 
+// Working directories of the configured project presets (for snapshot eligibility)
+function presetCwds() {
+  try { return readProjects().map(p => p.cwd).filter(Boolean); } catch { return []; }
+}
+
 function readProjects() {
   try { return JSON.parse(readFileSync(PROJECTS_PATH, 'utf8')); } catch { return []; }
 }
@@ -1257,18 +1262,17 @@ export async function buildServer(opts = {}) {
       // Fulfill pending transcript subscriptions now that path is known
       if (payload.transcript_path) fulfilPendingSubs(session_id);
 
-      // Capture initial snapshot (fire and forget — don't block hook response)
+      // Capture the initial snapshot (async, never blocks the hook response).
+      // Only real project directories are snapshotted — never $HOME, a root
+      // or an arbitrary directory (see snapshots.isSnapshottable).
       const snapshotCwd = payload.cwd;
       const snapshotSid = session_id;
-      setImmediate(() => {
-        try {
-          snapshots.initRepo(snapshotCwd);
-          const hash = snapshots.capture(snapshotCwd);
-          if (hash) db.updateSnapshotHash(snapshotSid, hash);
-        } catch (err) {
-          fastify.log.warn({ err, session_id: snapshotSid }, 'Snapshot capture failed');
-        }
-      });
+      if (snapshots.isSnapshottable(snapshotCwd, presetCwds())) {
+        snapshots.initRepo(snapshotCwd)
+          .then(() => snapshots.capture(snapshotCwd))
+          .then((hash) => { if (hash) db.updateSnapshotHash(snapshotSid, hash); })
+          .catch((err) => fastify.log.warn({ err, session_id: snapshotSid }, 'Snapshot capture failed'));
+      }
 
       // Auto-subscribe to main pulse
       const startedSession = db.getSession(session_id);
@@ -1451,7 +1455,13 @@ export async function buildServer(opts = {}) {
       return reply.status(204).send();
     }
 
-    // 4. Log full event
+    // 4. Log full event. A session whose SessionStart was never seen (headless
+    // run, or the server was down when it started) has no row to attach to.
+    if (!db.getSession(session_id)) {
+      return event === 'PermissionRequest'
+        ? reply.status(200).send({ auto_approve: autoApproved })
+        : reply.status(204).send();
+    }
     db.insertEvent({
       session_id,
       event,
@@ -1992,8 +2002,7 @@ export async function buildServer(opts = {}) {
     if (!session) return reply.status(404).send({ error: 'Session not found' });
     if (!session.snapshot_hash || !session.cwd) return reply.status(404).send({ error: 'No snapshot available' });
     try {
-      const changes = snapshots.diff(session.cwd, session.snapshot_hash);
-      return changes;
+      return await snapshots.diff(session.cwd, session.snapshot_hash);
     } catch (err) {
       return reply.status(500).send({ error: `Snapshot diff failed: ${err.message}` });
     }
@@ -2004,8 +2013,19 @@ export async function buildServer(opts = {}) {
     if (!session) return reply.status(404).send({ error: 'Session not found' });
     if (session.status !== 'stopped') return reply.status(400).send({ error: 'Session must be stopped before reverting' });
     if (!session.snapshot_hash) return reply.status(400).send({ error: 'No snapshot available' });
+    if (!snapshots.isSnapshottable(session.cwd, presetCwds())) {
+      return reply.status(400).send({ error: 'This directory cannot be reverted' });
+    }
+    // Reverting rewrites files on disk: refuse while another live session works
+    // in the same directory tree, or its in-progress edits would be destroyed.
+    const dir = session.cwd.replace(/\/+$/, '');
+    const inTree = (p) => p === dir || p.startsWith(dir + '/') || dir.startsWith(p + '/');
+    const other = db.getActiveSessions().find(s => s.session_id !== session.session_id && s.cwd && inTree(s.cwd.replace(/\/+$/, '')));
+    if (other) {
+      return reply.status(409).send({ error: `Another live session (${other.label || other.session_id.slice(0, 8)}) is working in this directory` });
+    }
     try {
-      const files = snapshots.restore(session.cwd, session.snapshot_hash);
+      const files = await snapshots.restore(session.cwd, session.snapshot_hash);
       return { reverted: true, files };
     } catch (err) {
       return reply.status(500).send({ error: `Revert failed: ${err.message}` });

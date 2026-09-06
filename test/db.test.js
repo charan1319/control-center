@@ -39,17 +39,17 @@ describe('db: sessions', () => {
   });
 
   it('updateSession sets label and tmux_target', () => {
-    db.updateSession('s1', { label: 'my-session', tmux_target: 'cc-0' });
+    db.updateSession('s1', { label: 'my-session', tmux_target: 'cctest-a' });
     const s = db.getSession('s1');
     assert.equal(s.label, 'my-session');
-    assert.equal(s.tmux_target, 'cc-0');
+    assert.equal(s.tmux_target, 'cctest-a');
   });
 
   it('updateSession partial update preserves other fields', () => {
     db.updateSession('s1', { label: 'renamed' });
     const s = db.getSession('s1');
     assert.equal(s.label, 'renamed');
-    assert.equal(s.tmux_target, 'cc-0'); // preserved
+    assert.equal(s.tmux_target, 'cctest-a'); // preserved
   });
 
   it('getAllSessions returns sessions with heartbeat join', () => {

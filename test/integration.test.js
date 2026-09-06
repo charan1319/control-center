@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 // ──────────────────────────────────────────────
 const tmpDir = mkdtempSync(join(tmpdir(), 'cc-integration-'));
 process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
+const TEST_CWD = join(tmpDir, 'proj'); // never exists: nothing to snapshot
 process.env.CC_PORT = '0';
 const { buildServer } = await import('../server.js');
 
@@ -31,7 +32,7 @@ async function injectHook(payload) {
   const p = { ...payload };
   // Tests don't run inside tmux, so supply a fake tmux_session for SessionStart
   // to satisfy the server's tmux-only card creation requirement.
-  if (p.event === 'SessionStart' && !p.tmux_session) p.tmux_session = 'cc-test';
+  if (p.event === 'SessionStart' && !p.tmux_session) p.tmux_session = 'cctest-none';
   return app.inject({ method: 'POST', url: '/api/hooks', payload: p });
 }
 
@@ -196,7 +197,7 @@ describe('Integration: Session management', () => {
     await app.inject({
       method: 'PATCH',
       url: `/api/sessions/${sessionId}`,
-      payload: { tmux_target: 'cc-0' },
+      payload: { tmux_target: 'cctest-a' },
     });
 
     // Now rename without specifying tmux_target
@@ -206,17 +207,17 @@ describe('Integration: Session management', () => {
       payload: { label: 'Renamed Again' },
     });
     assert.equal(res.json().label, 'Renamed Again');
-    assert.equal(res.json().tmux_target, 'cc-0'); // preserved
+    assert.equal(res.json().tmux_target, 'cctest-a'); // preserved
   });
 
   it('link tmux session via PATCH', async () => {
     const res = await app.inject({
       method: 'PATCH',
       url: `/api/sessions/${sessionId}`,
-      payload: { tmux_target: 'cc-5' },
+      payload: { tmux_target: 'cctest-b' },
     });
     assert.equal(res.statusCode, 200);
-    assert.equal(res.json().tmux_target, 'cc-5');
+    assert.equal(res.json().tmux_target, 'cctest-b');
   });
 
   it('list sessions includes all sessions with heartbeat data', async () => {
@@ -262,12 +263,12 @@ describe('Integration: Input validation', () => {
 
   it('rejects PATCH with invalid tmux_target characters', async () => {
     // Create a session first
-    await injectHook({ event: 'SessionStart', session_id: 'val-test-1', cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: 'val-test-1', cwd: TEST_CWD });
 
     const res = await app.inject({
       method: 'PATCH',
       url: '/api/sessions/val-test-1',
-      payload: { tmux_target: 'cc-0; rm -rf /' },
+      payload: { tmux_target: 'cctest-a; rm -rf /' },
     });
     assert.equal(res.statusCode, 400);
     assert.ok(res.json().error.includes('Invalid tmux target'));
@@ -286,7 +287,7 @@ describe('Integration: Input validation', () => {
     const res = await app.inject({
       method: 'POST',
       url: '/api/sessions/launch',
-      payload: { label: 'test', cwd: '/tmp', initialPrompt: 'x'.repeat(20000) },
+      payload: { label: 'test', cwd: TEST_CWD, initialPrompt: 'x'.repeat(20000) },
     });
     assert.equal(res.statusCode, 400);
     assert.ok(res.json().error.includes('Initial prompt too long'));
@@ -302,11 +303,11 @@ describe('Integration: Input validation', () => {
   });
 
   it('rejects input with missing text', async () => {
-    await injectHook({ event: 'SessionStart', session_id: 'input-test-1', cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: 'input-test-1', cwd: TEST_CWD });
     await app.inject({
       method: 'PATCH',
       url: '/api/sessions/input-test-1',
-      payload: { tmux_target: 'cc-0' },
+      payload: { tmux_target: 'cctest-a' },
     });
 
     const res = await app.inject({
@@ -319,7 +320,7 @@ describe('Integration: Input validation', () => {
   });
 
   it('rejects input to session without tmux_target', async () => {
-    await injectHook({ event: 'SessionStart', session_id: 'no-tmux-1', cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: 'no-tmux-1', cwd: TEST_CWD });
 
     const res = await app.inject({
       method: 'POST',
@@ -447,7 +448,7 @@ describe('Integration: Event pagination', () => {
   const sessionId = 'pagination-test';
 
   before(async () => {
-    await injectHook({ event: 'SessionStart', session_id: sessionId, cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: sessionId, cwd: TEST_CWD });
     // Create 10 events
     for (let i = 0; i < 10; i++) {
       await injectHook({
@@ -537,7 +538,7 @@ describe('Integration: tmux discovery', () => {
 describe('Integration: Rapid-fire events', () => {
   it('handles 50 rapid heartbeats without errors', async () => {
     const sid = 'rapid-test';
-    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: TEST_CWD });
 
     const promises = [];
     for (let i = 0; i < 50; i++) {
@@ -560,7 +561,7 @@ describe('Integration: Rapid-fire events', () => {
 
   it('handles 20 rapid events without data loss', async () => {
     const sid = 'rapid-events-test';
-    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: TEST_CWD });
 
     const promises = [];
     for (let i = 0; i < 20; i++) {
@@ -586,7 +587,7 @@ describe('Integration: Rapid-fire events', () => {
 describe('Integration: tool_input serialization', () => {
   it('stores object tool_input as JSON string', async () => {
     const sid = 'tool-input-test';
-    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: TEST_CWD });
     await injectHook({
       event: 'PermissionRequest',
       session_id: sid,
@@ -607,7 +608,7 @@ describe('Integration: tool_input serialization', () => {
 
   it('stores string tool_input as-is', async () => {
     const sid = 'tool-input-str-test';
-    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: TEST_CWD });
     await injectHook({
       event: 'PermissionRequest',
       session_id: sid,
@@ -673,7 +674,7 @@ describe('Integration: Query parameter validation', () => {
 
   it('NaN offset defaults to 0', async () => {
     const sid = 'qp-test';
-    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: TEST_CWD });
     const res = await app.inject({ method: 'GET', url: `/api/sessions/${sid}/events?offset=xyz` });
     assert.equal(res.statusCode, 200);
   });
@@ -751,7 +752,7 @@ describe('Integration: Heartbeat status transitions', () => {
 describe('Integration: Grant permission', () => {
   // Put a session into waiting_permission the way a real prompt does.
   async function startWaiting(sid, command = 'rm -rf build') {
-    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: TEST_CWD });
     const { updateSession } = await import('../db.js');
     updateSession(sid, { auto_approve: 0 });
     await injectHook({ event: 'PermissionRequest', session_id: sid, tool_name: 'Bash', tool_input: { command } });
@@ -765,7 +766,7 @@ describe('Integration: Grant permission', () => {
   });
 
   it('grant-permission is refused unless the session is waiting for permission', async () => {
-    await injectHook({ event: 'SessionStart', session_id: 'grant-nowait', cwd: '/tmp' });
+    await injectHook({ event: 'SessionStart', session_id: 'grant-nowait', cwd: TEST_CWD });
     const res = await app.inject({ method: 'POST', url: '/api/sessions/grant-nowait/grant-permission', payload: {} });
     assert.equal(res.statusCode, 409);
   });
@@ -847,14 +848,14 @@ describe('Integration: stopped session tmux safety', () => {
 
   before(async () => {
     await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp/stale' });
-    await app.inject({ method: 'PATCH', url: `/api/sessions/${sid}`, payload: { tmux_target: 'cc-stale-test' } });
+    await app.inject({ method: 'PATCH', url: `/api/sessions/${sid}`, payload: { tmux_target: 'cctest-stale' } });
     await app.inject({ method: 'POST', url: `/api/sessions/${sid}/kill` });
   });
 
   it('is stopped and keeps its historical tmux_target', async () => {
     const s = (await app.inject({ method: 'GET', url: `/api/sessions/${sid}` })).json();
     assert.equal(s.status, 'stopped');
-    assert.equal(s.tmux_target, 'cc-stale-test');
+    assert.equal(s.tmux_target, 'cctest-stale');
   });
 
   it('rejects input', async () => {
@@ -1000,5 +1001,20 @@ describe('Integration: Per-session auto-approve toggle', () => {
     });
     assert.equal(res.statusCode, 400);
     assert.match(res.json().error, /autoApprove must be/);
+  });
+});
+
+// ──────────────────────────────────────────────
+// Integration: events for sessions that were never registered
+// ──────────────────────────────────────────────
+describe('Integration: events for unknown sessions', () => {
+  it('are ignored instead of failing on the events foreign key', async () => {
+    const stop = await injectHook({ event: 'Stop', session_id: 'never-started', cwd: TEST_CWD });
+    assert.equal(stop.statusCode, 204);
+    const perm = await injectHook({ event: 'PermissionRequest', session_id: 'never-started', tool_name: 'Bash', tool_input: { command: 'ls' } });
+    assert.equal(perm.statusCode, 200);
+    assert.equal(perm.json().auto_approve, false);
+    const get = await app.inject({ method: 'GET', url: '/api/sessions/never-started' });
+    assert.equal(get.statusCode, 404);
   });
 });

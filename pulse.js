@@ -1,9 +1,11 @@
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import crypto from 'node:crypto';
 import * as db from './db.js';
+import config from './config.js';
 
-const PULSE_DIR = join(process.cwd(), 'data', 'pulse');
+// Next to the database, so an isolated CC_DB_PATH never reads another instance's notes.
+const PULSE_DIR = join(dirname(config.dbPath), 'pulse');
 
 function sanitizeProject(project) {
   return project.replace(/[^a-zA-Z0-9_-]/g, '_');

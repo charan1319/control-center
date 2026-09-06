@@ -51,7 +51,7 @@ describe('POST /api/hooks', () => {
         cwd: '/tmp/proj',
         model: 'claude-sonnet-4-6',
         transcript_path: '/tmp/t.jsonl',
-        tmux_session: 'cc-test',
+        tmux_session: 'cctest-none',
       },
     });
     assert.equal(res.statusCode, 204);
@@ -73,7 +73,7 @@ describe('POST /api/hooks', () => {
     await app.inject({
       method: 'POST',
       url: '/api/hooks',
-      payload: { event: 'SessionStart', session_id: 'test-1', cwd: '/tmp/proj', tmux_session: 'cc-test' },
+      payload: { event: 'SessionStart', session_id: 'test-1', cwd: '/tmp/proj', tmux_session: 'cctest-none' },
     });
 
     // Disable auto-approve so PermissionRequest actually sets waiting_permission
@@ -149,9 +149,9 @@ describe('PATCH /api/sessions/:id', () => {
     const res = await app.inject({
       method: 'PATCH',
       url: '/api/sessions/test-1',
-      payload: { tmux_target: 'cc-5' },
+      payload: { tmux_target: 'cctest-b' },
     });
-    assert.equal(res.json().tmux_target, 'cc-5');
+    assert.equal(res.json().tmux_target, 'cctest-b');
   });
 
   it('returns 404 for missing session', async () => {
@@ -319,7 +319,7 @@ describe('Snapshot diff & revert', () => {
         event: 'SessionStart',
         session_id: 'revert-test-1',
         cwd: '/tmp/revert-proj',
-        tmux_session: 'cc-revert-test',
+        tmux_session: 'cctest-revert',
       },
     });
     // Kill it to make it stopped
