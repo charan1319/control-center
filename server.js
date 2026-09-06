@@ -301,6 +301,29 @@ function clampInt(raw, defaultVal, min, max) {
 }
 
 // ──────────────────────────────────────────────
+// Same-origin guard
+// The API has no authentication, and browsers apply neither CORS nor a
+// preflight to WebSocket upgrades or body-less POSTs, so any web page the user
+// visits could otherwise open /ws/terminal and type into a live agent, or
+// trigger /api/update. A request that carries an Origin must therefore match
+// the host it was sent to. Requests without an Origin (curl, the hook scripts,
+// same-origin navigations) are unaffected.
+// ──────────────────────────────────────────────
+
+function normalizeHost(h) {
+  return String(h || '').toLowerCase().replace(/:(80|443)$/, '');
+}
+
+export function originAllowed(origin, host, forwardedHost) {
+  if (origin === undefined) return true;
+  let originHost;
+  try { originHost = new URL(origin).host; } catch { return false; } // covers "null"
+  originHost = normalizeHost(originHost);
+  if (!originHost) return false;
+  return originHost === normalizeHost(host) || (!!forwardedHost && originHost === normalizeHost(forwardedHost));
+}
+
+// ──────────────────────────────────────────────
 // Hook ingest rate limiter (no extra dependency)
 // 120 requests per minute per IP — allows burst from active sessions
 // while blocking runaway hooks or network-level abuse.
@@ -384,6 +407,14 @@ export async function buildServer(opts = {}) {
   // ──────────────────────────────────────────────
 
   await fastify.register(fastifyWebSocket);
+
+  // Runs for WebSocket upgrades too, so a cross-site page cannot open the
+  // terminal or event sockets either.
+  fastify.addHook('onRequest', async (request, reply) => {
+    if (!originAllowed(request.headers.origin, request.headers.host, request.headers['x-forwarded-host'])) {
+      return reply.status(403).send({ error: 'Cross-origin request rejected' });
+    }
+  });
 
   const distDir = join(__dirname, 'dist');
   const publicDir = join(__dirname, 'public');
@@ -1101,7 +1132,7 @@ export async function buildServer(opts = {}) {
     socket.on('message', (rawData) => {
       try {
         const msg = JSON.parse(rawData.toString());
-        if (msg.type === 'input') {
+        if (msg.type === 'input' && typeof msg.data === 'string') {
           ptyProcess.write(msg.data);
           // If the user typed anything into the terminal, they responded to the
           // permission prompt — clear waiting_permission immediately so the Grant
@@ -1114,7 +1145,10 @@ export async function buildServer(opts = {}) {
             if (updated) broadcastSessionUpdate(updated);
           }
         } else if (msg.type === 'resize') {
-          ptyManager.resize(session.tmux_target, msg.cols, msg.rows);
+          // Bound the geometry: an absurd size would be applied to the shared tmux client.
+          const cols = clampInt(msg.cols, 0, 20, 500);
+          const rows = clampInt(msg.rows, 0, 5, 200);
+          if (cols && rows) ptyManager.resize(session.tmux_target, cols, rows);
         }
       } catch { /* malformed message */ }
     });
