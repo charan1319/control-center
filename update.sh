@@ -15,9 +15,15 @@ cd "$(dirname "$0")" && npm run build
 echo "Deploying hook scripts..."
 HOOKS_DIR="$HOME/.claude/hooks"
 mkdir -p "$HOOKS_DIR"
-cp hooks/cc-report.sh "$HOOKS_DIR/cc-report.sh"
-cp hooks/cc-heartbeat.sh "$HOOKS_DIR/cc-heartbeat.sh"
-chmod +x "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh"
+for h in cc-report.sh cc-heartbeat.sh; do
+  # A symlink into this checkout is already live; copying onto it would only
+  # rewrite the source file through the link.
+  if [[ -L "$HOOKS_DIR/$h" ]]; then continue; fi
+  cp "hooks/$h" "$HOOKS_DIR/$h"
+  chmod +x "$HOOKS_DIR/$h"
+done
+# Register any lifecycle events added since the last install (idempotent)
+python3 hooks/register-claude-hooks.py "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh" "$HOME/.claude/settings.json"
 
 # A tmux server that was started from inside control-center.service lives in
 # the service's cgroup, so restarting the service would kill it and every agent

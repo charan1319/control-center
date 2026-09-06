@@ -3,6 +3,17 @@
 # Supports: Linux (native), WSL2, macOS
 set -euo pipefail
 
+# When run as "curl ... | bash", stdin is the script itself and every prompt
+# would consume the next lines of this file as its answer. Read the terminal.
+if [[ ! -t 0 ]]; then
+  if [[ -r /dev/tty ]]; then
+    exec </dev/tty
+  else
+    echo "install.sh needs a terminal for its prompts (no /dev/tty available)" >&2
+    exit 1
+  fi
+fi
+
 REPO_URL="https://github.com/charan1319/control-center.git"
 DEFAULT_INSTALL_DIR="$HOME/control-center"
 
@@ -316,37 +327,7 @@ fi
 info "Registering hooks in $SETTINGS..."
 [[ -f "$SETTINGS" ]] || echo '{}' > "$SETTINGS"
 
-python3 - "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh" "$SETTINGS" <<'PYEOF'
-import json, sys
-report, heartbeat, path = sys.argv[1], sys.argv[2], sys.argv[3]
-
-with open(path) as f:
-    cfg = json.load(f)
-
-new_hooks = {
-    'SessionStart':      [{'hooks': [{'type':'command','command':report}]}],
-    'Stop':              [{'hooks': [{'type':'command','command':report}]}],
-    'PermissionRequest': [{'hooks': [{'type':'command','command':report}]}],
-    'Notification':      [{'hooks': [{'type':'command','command':report}]}],
-    'PostToolUse': [{'matcher':'Bash|Write|Edit|MultiEdit',
-                     'hooks':[{'type':'command','command':heartbeat,'timeout':5}]}],
-}
-
-cfg.setdefault('hooks', {})
-for event, handlers in new_hooks.items():
-    if event not in cfg['hooks']:
-        cfg['hooks'][event] = handlers
-    else:
-        existing = {h.get('command','') for g in cfg['hooks'][event] for h in g.get('hooks',[])}
-        for g in handlers:
-            for h in g.get('hooks', []):
-                if h.get('command','') not in existing:
-                    cfg['hooks'][event].append({'hooks': [h]})
-
-with open(path, 'w') as f:
-    json.dump(cfg, f, indent=2)
-    f.write('\n')
-PYEOF
+python3 "$INSTALL_DIR/hooks/register-claude-hooks.py" "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh" "$SETTINGS"
 success "Hooks registered in $SETTINGS"
 
 # ── System service ────────────────────────────────
@@ -368,6 +349,9 @@ ExecStart=$NODE_BIN --env-file-if-exists=.env server.js
 Restart=on-failure
 RestartSec=5s
 Environment=HOME=$HOME
+# The service spawns tmux, claude, codex and git: give it the node install's bin dir
+# (nvm/fnm are not on a service's PATH) plus the usual system directories.
+Environment=PATH=$(dirname "$NODE_BIN"):$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 [Install]
 WantedBy=default.target

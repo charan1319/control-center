@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code hook — reports lifecycle events to the control center.
-# Used for: SessionStart, Stop, PermissionRequest, Notification
+# Used for: SessionStart, SessionEnd, Stop, PermissionRequest, Notification,
+#           SubagentStart, SubagentStop, TeammateIdle
 set -euo pipefail
 
 # Skip reporting for headless/batch runs that shouldn't appear in the dashboard
@@ -30,6 +31,11 @@ PAYLOAD=$(echo "$INPUT" | jq -c \
   source: (.source // null),
   model: (.model // null),
   stop_hook_active: (.stop_hook_active // false),
+  agent_id: (.agent_id // null),
+  parent_session_id: (.parent_session_id // null),
+  reason: (.reason // null),
+  task_description: (.task_description // null),
+  last_assistant_message: ((.last_assistant_message // null) | if . == null then null else .[0:4000] end),
   timestamp: (now | todate),
   tmux_session: (if $tmux_session != "" then $tmux_session else null end)
 }' 2>/dev/null) || { echo "cc-report: jq parse failed" >&2; exit 0; }
