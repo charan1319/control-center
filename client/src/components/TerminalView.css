@@ -9,8 +9,12 @@
 
 .terminal-container {
   flex: 1;
-  min-height: 55dvh;
+  /* No min-height: the panel is already full-height; a floor taller than the
+     visible area made xterm size rows that were then clipped (prompt hidden
+     behind the keyboard on short viewports) */
+  min-height: 0;
   overflow: hidden;
+  overscroll-behavior: contain;
   padding: 4px;
   touch-action: none;
 }

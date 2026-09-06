@@ -3,6 +3,35 @@ import { useWebSocket } from './useWebSocket';
 import { api } from '../api';
 import type { TranscriptEntry, ContextUsage } from '../types';
 
+// Append live chunks to a freshly fetched tail, keeping only chunk entries
+// newer than the last fetched one (the rest is already in the fetch).
+function mergeNewer(fetched: TranscriptEntry[], live: TranscriptEntry[]): TranscriptEntry[] {
+  if (live.length === 0) return fetched;
+  const lastTs = fetched.length > 0 ? fetched[fetched.length - 1].timestamp : undefined;
+  const newer = lastTs ? live.filter(e => e.timestamp && e.timestamp > lastTs) : live;
+  return newer.length > 0 ? [...fetched, ...newer] : fetched;
+}
+
+// Codex writes a user prompt twice (event_msg and response_item), in separate
+// file writes that reach the client as separate chunks. A repeat of the same
+// prompt within a few seconds of the previous copy is that duplicate; the same
+// text sent again later is a real new message and must stay.
+function isCodexDuplicate(entry: TranscriptEntry, prev: TranscriptEntry[]): boolean {
+  if (entry.type !== 'user') return false;
+  const needle = typeof entry.content === 'string' ? entry.content.trim().slice(0, 200) : '';
+  if (!needle) return false;
+  const newTs = entry.timestamp ? Date.parse(entry.timestamp) : NaN;
+  for (let i = prev.length - 1; i >= Math.max(0, prev.length - 3); i--) {
+    const p = prev[i];
+    if (p.type !== 'user') continue;
+    const existing = typeof p.content === 'string' ? p.content.trim().slice(0, 200) : '';
+    if (existing !== needle) continue;
+    const prevTs = p.timestamp ? Date.parse(p.timestamp) : NaN;
+    if (Number.isNaN(newTs) || Number.isNaN(prevTs) || Math.abs(newTs - prevTs) < 5000) return true;
+  }
+  return false;
+}
+
 export function useTranscript(sessionId: string | null) {
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -44,7 +73,9 @@ export function useTranscript(sessionId: string | null) {
     api.getTranscript(sessionId, 100)
       .then(data => {
         if (cancelled) return;
-        setEntries(data.entries);
+        // Live chunks that arrived while the fetch was in flight: keep only what
+        // is newer than the fetched tail (the rest is already in the response).
+        setEntries(mergeNewer(data.entries, getTranscriptUpdates(sessionId).flat()));
         setHasMore(data.hasMore);
         // Server computes this from the full file tail, not the entries window
         if (data.turnComplete !== undefined) setTurnComplete(data.turnComplete);
@@ -74,8 +105,7 @@ export function useTranscript(sessionId: string | null) {
     api.getTranscript(sessionId, 100)
       .then(data => {
         if (cancelled) return;
-        getTranscriptUpdates(sessionId);
-        setEntries(data.entries);
+        setEntries(mergeNewer(data.entries, getTranscriptUpdates(sessionId).flat()));
         setHasMore(data.hasMore);
         if (data.turnComplete !== undefined) setTurnComplete(data.turnComplete);
         if (data.contextUsage) setContextUsage(data.contextUsage);
@@ -102,22 +132,7 @@ export function useTranscript(sessionId: string | null) {
     if (updates.length > 0) {
       const newEntries = updates.flat();
       setEntries(prev => {
-        // Deduplicate user entries: Codex writes user_message via event_msg AND
-        // response_item in separate file writes, so the watcher parses them in
-        // different chunks with separate dedup Sets. Filter out new user entries
-        // that match a recent existing user entry.
-        const deduped = newEntries.filter(ne => {
-          if (ne.type !== 'user') return true;
-          const needle = typeof ne.content === 'string' ? ne.content.trim().slice(0, 200) : '';
-          if (!needle) return true;
-          for (let i = prev.length - 1; i >= Math.max(0, prev.length - 10); i--) {
-            if (prev[i].type === 'user') {
-              const existing = typeof prev[i].content === 'string' ? prev[i].content.trim().slice(0, 200) : '';
-              if (existing === needle) return false;
-            }
-          }
-          return true;
-        });
+        const deduped = newEntries.filter(ne => !isCodexDuplicate(ne, prev));
         return deduped.length > 0 ? [...prev, ...deduped] : prev;
       });
     }
@@ -152,9 +167,13 @@ export function useTranscript(sessionId: string | null) {
   const loadOlder = useCallback(async (): Promise<number> => {
     const currentEntries = entriesRef.current;
     if (!sessionId || !currentEntries.length) return 0;
-    const oldest = currentEntries[0];
+    // Cursor: the oldest visible timestamp, plus how many visible entries share
+    // it (timestamps are not unique). Without any timestamp there is no cursor.
+    const oldest = currentEntries.find(e => e.timestamp);
+    if (!oldest) { setHasMore(false); return 0; }
+    const skip = currentEntries.filter(e => e.timestamp === oldest.timestamp).length;
     try {
-      const older = await api.getTranscript(sessionId, 100, oldest.timestamp);
+      const older = await api.getTranscript(sessionId, 100, oldest.timestamp, skip);
       if (older.entries.length) {
         setEntries(prev => [...older.entries, ...prev]);
         setPrependVersion(v => v + 1);

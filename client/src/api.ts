@@ -69,10 +69,11 @@ export const api = {
     fetchJson<{ text: string | null }>(`/api/sessions/${id}/preview`),
   getSummary: (id: string) =>
     fetchJson<{ summary: string | null }>(`/api/sessions/${id}/summary`),
-  getTranscript: (id: string, limit?: number, before?: string) => {
+  getTranscript: (id: string, limit?: number, before?: string, skip?: number) => {
     const params = new URLSearchParams();
     if (limit) params.set('limit', String(limit));
     if (before) params.set('before', before);
+    if (skip) params.set('skip', String(skip));
     const qs = params.toString();
     return fetchJson<{ entries: TranscriptEntry[]; hasMore: boolean; turnComplete?: boolean; contextUsage?: ContextUsage }>(`/api/sessions/${id}/transcript${qs ? '?' + qs : ''}`);
   },

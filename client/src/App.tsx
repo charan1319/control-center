@@ -9,8 +9,11 @@ export default function App() {
   const [selectedRight, setSelectedRight] = useState<string | null>(null);
 
   const handleSelectSession = useCallback((id: string) => {
+    // A session shown on the right moves to the left rather than appearing twice
+    // (two views of one session would split its live update stream).
+    if (id === selectedRight) setSelectedRight(null);
     setSelectedLeft(id);
-  }, []);
+  }, [selectedRight]);
 
   const handleSelectRight = useCallback((id: string) => {
     // If already showing in left panel, move to right instead

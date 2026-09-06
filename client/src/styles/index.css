@@ -51,7 +51,38 @@ html, body {
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  /* clip, not hidden: hidden turns body into a scroll container, which stops
+     position: sticky (the header) from working against the viewport */
+  overflow-x: clip;
+}
+
+/* Keyboard focus must be visible everywhere; components may add their own cue
+   but must not remove this one. */
+:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+/* Text for assistive technology only */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 #root {
@@ -93,23 +124,10 @@ input, textarea, select {
   background: var(--ctp-surface2);
 }
 
-/* Force portrait on mobile: rotate content back when phone is held landscape.
-   orientation.lock() only works for installed PWAs — this CSS handles browsers. */
-@media (max-width: 900px) and (orientation: landscape) {
-  html {
-    transform: rotate(-90deg);
-    transform-origin: left top;
-    width: 100vh;
-    height: 100vw;
-    overflow-x: hidden;
-    position: absolute;
-    top: 100%;
-    left: 0;
-  }
-}
-
-/* PWA standalone: avoid content being hidden behind notches/home indicator */
-@supports (padding: env(safe-area-inset-top)) {
-  .header { padding-top: max(8px, env(safe-area-inset-top)); }
-  .input-bar { padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+/* PWA standalone on phones: keep content clear of notches/home indicator.
+   Additive, so the normal padding is kept and desktop layouts are untouched. */
+@media (max-width: 767px) {
+  .header { padding-top: calc(10px + env(safe-area-inset-top, 0px)); }
+  .input-bar { padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px)); }
+  .sd-header { padding-top: calc(10px + env(safe-area-inset-top, 0px)); }
 }

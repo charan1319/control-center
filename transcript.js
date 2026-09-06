@@ -516,8 +516,10 @@ export function isLastTurnComplete(filePath, maxBytes = 262144) {
         } else if (obj.type === 'user') {
           const content = obj.message?.content;
           if (typeof content === 'string') {
+            // An interrupt (Esc) ends the turn: nothing is coming until the next prompt
+            if (/^\[Request interrupted by user/.test(content.trim())) lastDone = idx;
             // Skip system-injected entries (local commands, context tags, etc.)
-            if (!classifySystemInjection(content, null)) lastInput = idx;
+            else if (!classifySystemInjection(content, null)) lastInput = idx;
           } else if (Array.isArray(content)) {
             if (content.some(b => b.type === 'tool_result')) lastInput = idx;
             else if (content.some(b => b.type === 'text')) {

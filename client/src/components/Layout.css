@@ -189,3 +189,8 @@
   from { opacity: 0; }
   to { opacity: 1; }
 }
+
+/* Overlay panels must not scroll the session list behind them */
+.layout-right {
+  overscroll-behavior: contain;
+}

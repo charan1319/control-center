@@ -1917,6 +1917,11 @@ export async function buildServer(opts = {}) {
 
     const limit = clampInt(request.query.limit, 100, 1, 1000);
     const before = request.query.before || null;
+    // Entries stamped exactly `before` that the caller already shows. Timestamps
+    // are not unique (Codex writes bursts sharing one), so the cursor is the
+    // oldest visible timestamp plus how many entries at that timestamp are
+    // visible; those are the newest of the "older" set and are dropped.
+    const skip = clampInt(request.query.skip, 0, 0, 1000);
     const fileSize = getTranscriptSize(session.transcript);
     const baseBytes = limit * 1024;
 
@@ -1924,6 +1929,13 @@ export async function buildServer(opts = {}) {
     let hasMore;
 
     if (before) {
+      const olderThanCursor = (all) => {
+        const older = all.filter(e => e.timestamp && e.timestamp <= before);
+        let end = older.length;
+        for (let drop = skip; drop > 0 && end > 0 && older[end - 1].timestamp === before; drop--) end--;
+        return older.slice(0, end);
+      };
+
       // Progressive read: double the byte window until we find enough older entries
       // or read the entire file. Fixes pagination for long transcripts where a fixed
       // tail window can't reach far enough back.
@@ -1935,12 +1947,11 @@ export async function buildServer(opts = {}) {
         allEntries = readTranscriptStructured(session.transcript, readBytes);
         readFull = readBytes >= fileSize;
         if (readFull) break;
-        const olderCount = allEntries.filter(e => e.timestamp && e.timestamp < before).length;
-        if (olderCount >= limit) break;
+        if (olderThanCursor(allEntries).length >= limit) break;
         readBytes = Math.min(readBytes * 2, fileSize);
       } while (true);
 
-      const filtered = allEntries.filter(e => e.timestamp && e.timestamp < before);
+      const filtered = olderThanCursor(allEntries);
       entries = filtered.slice(-limit);
       hasMore = !readFull || filtered.length > limit;
     } else {

@@ -354,6 +354,7 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
   const prevScrollHeightRef = useRef(0); // scrollHeight captured before loadOlder
   const prevEntriesLenRef = useRef(0);
   const prevHiddenRef = useRef(hidden);
+  const followingRef = useRef(false); // our own smooth scroll to the bottom is in progress
   // Track entries count when each queued message was first seen (set via effect, read in useMemo)
   const queuedBaselinesRef = useRef<Map<number, number>>(new Map());
 
@@ -405,6 +406,15 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
     if (!el) return;
 
     const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 50;
+    // While our own smooth scroll animates, intermediate positions are not the
+    // user scrolling up — reacting to them would stop following the chat.
+    if (followingRef.current) {
+      if (atBottom) {
+        followingRef.current = false;
+        setIsScrolledUp(false);
+      }
+      return;
+    }
     setIsScrolledUp(!atBottom);
 
     // Scroll-up pagination — use ref for synchronous guard to prevent concurrent loads
@@ -412,12 +422,16 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
       loadingOlderRef.current = true;
       setLoadingOlder(true);
       prevScrollHeightRef.current = el.scrollHeight;
-      loadOlder().catch(() => {
-        // On error, clear guards so user can retry
+      const clearGuards = () => {
         prevScrollHeightRef.current = 0;
         loadingOlderRef.current = false;
         setLoadingOlder(false);
-      });
+      };
+      loadOlder()
+        // Nothing prepended (end of file, or older entries hidden by the
+        // cursor): the layout effect never runs, so release the guards here.
+        .then(n => { if (n === 0) clearGuards(); })
+        .catch(clearGuards);
     }
   }, [hasMore, loadOlder]);
 
@@ -444,7 +458,9 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
     if (!el) return;
 
     if (entries.length > prevEntriesLenRef.current && !isScrolledUp && !loadingOlderRef.current) {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      // Instant, not smooth: during a smooth animation the scroll events fire
+      // above the bottom and, with entries streaming in, following would stop.
+      el.scrollTop = el.scrollHeight;
     }
     prevEntriesLenRef.current = entries.length;
   }, [entries.length, isScrolledUp]);
@@ -472,10 +488,11 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
 
   const jumpToLatest = useCallback(() => {
     const el = containerRef.current;
-    if (el) {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-      setIsScrolledUp(false);
-    }
+    if (!el) return;
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    followingRef.current = !reduceMotion;
+    el.scrollTo({ top: el.scrollHeight, behavior: reduceMotion ? 'auto' : 'smooth' });
+    setIsScrolledUp(false);
   }, []);
 
   const paired = entries.length > 0 ? pairEntries(entries) : [];
@@ -523,11 +540,11 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
         ))}
 
         {/* Live status indicators */}
-        {session && <LiveStatus session={session} entries={entries} hasQueuedInput={visibleQueued.length > 0} turnComplete={turnComplete} />}
+        {session && <LiveStatus session={session} entries={entries} turnComplete={turnComplete} />}
       </div>
 
       {isScrolledUp && !hidden && (
-        <button className="transcript-jump" onClick={jumpToLatest}>
+        <button type="button" className="transcript-jump" onClick={jumpToLatest}>
           {'\u2193'} Jump to latest
         </button>
       )}
@@ -537,7 +554,7 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
 
 // ─── Live status: thinking indicator + permission request ───
 
-function LiveStatus({ session, entries, hasQueuedInput, turnComplete }: { session: Session; entries: TranscriptEntry[]; hasQueuedInput: boolean; turnComplete: boolean }) {
+function LiveStatus({ session, entries, turnComplete }: { session: Session; entries: TranscriptEntry[]; turnComplete: boolean }) {
   const statusClass = getStatusClass(session);
   const [granting, setGranting] = useState(false);
 
@@ -556,8 +573,8 @@ function LiveStatus({ session, entries, hasQueuedInput, turnComplete }: { sessio
       : 'a tool';
 
     return (
-      <div className="tx-live-permission">
-        <div className="tx-live-permission-icon">⏸</div>
+      <div className="tx-live-permission" role="alert">
+        <div className="tx-live-permission-icon" aria-hidden="true">⏸</div>
         <div className="tx-live-permission-body">
           <div className="tx-live-permission-title">Permission requested</div>
           <div className="tx-live-permission-detail">{toolDetail}</div>
@@ -586,25 +603,13 @@ function LiveStatus({ session, entries, hasQueuedInput, turnComplete }: { sessio
 
     // Model is working — check last entry for "Working" vs "Thinking" display
     const last = entries.length > 0 ? entries[entries.length - 1] : null;
-    if (last?.type === 'tool_use') {
-      return (
-        <div className="tx-live-thinking">
-          <div className="tx-live-thinking-dots">
-            <span /><span /><span />
-          </div>
-          <span className="tx-live-thinking-text">
-            Working — {last.tool_name || 'tool'}
-          </span>
-        </div>
-      );
-    }
-
+    const label = last?.type === 'tool_use' ? `Working — ${last.tool_name || 'tool'}` : 'Thinking...';
     return (
-      <div className="tx-live-thinking">
-        <div className="tx-live-thinking-dots">
+      <div className="tx-live-thinking" role="status" aria-live="polite">
+        <div className="tx-live-thinking-dots" aria-hidden="true">
           <span /><span /><span />
         </div>
-        <span className="tx-live-thinking-text">Thinking...</span>
+        <span className="tx-live-thinking-text">{label}</span>
       </div>
     );
   }

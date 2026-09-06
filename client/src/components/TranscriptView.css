@@ -10,6 +10,9 @@
   gap: 0;
   position: relative;
   scroll-behavior: auto;
+  /* Reaching the top/bottom must not scroll the page behind the panel or
+     trigger the browser's pull-to-refresh (which reloads the dashboard) */
+  overscroll-behavior: contain;
   background: var(--ctp-base);
   font-size: 14px;
   line-height: 1.6;
@@ -63,9 +66,12 @@
 
 /* ─── Jump-to-latest button ─── */
 .transcript-jump {
-  position: sticky;
-  bottom: 8px;
-  align-self: center;
+  /* Floats over the scroller (whose parent .sd-content is positioned) instead
+     of taking a row of its own, which shifted the chat every time it appeared */
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
   padding: 8px 16px;
   min-height: 44px;
   border-radius: 16px;
