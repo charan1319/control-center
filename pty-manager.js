@@ -1,5 +1,7 @@
 import pty from 'node-pty';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import config from './config.js';
 
 // Map of tmux_target → { ptyProcess, clients: Set<WebSocket>, graceTimer, scrollback }
@@ -344,14 +346,37 @@ function canRunInScope() {
  * service restart or update would kill every agent session. Starting the
  * client in its own transient scope keeps the tmux server outside the service.
  */
+// The server process carries the dashboard's own configuration — API keys,
+// VAPID keys — and a tmux server started from it inherits that environment,
+// so every agent shell would see those secrets. Drop what the server's .env
+// defines (its CC_* settings excepted) plus the known secret names. Agents
+// keep the user's own variables: tmux starts a login shell.
+const SERVER_SECRET_VARS = ['DEEPSEEK_API_KEY', 'VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY', 'VAPID_EMAIL'];
+
+export function agentEnvironment(base = process.env, envFile = join(process.cwd(), '.env')) {
+  const drop = new Set(SERVER_SECRET_VARS);
+  try {
+    for (const line of readFileSync(envFile, 'utf8').split('\n')) {
+      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
+      if (m && !m[1].startsWith('CC_')) drop.add(m[1]);
+    }
+  } catch { /* no .env: the fixed list applies */ }
+  const env = {};
+  for (const [k, v] of Object.entries(base)) if (!drop.has(k)) env[k] = v;
+  return env;
+}
+
 function tmuxNewSession(args, { quiet = false } = {}) {
   const stdio = quiet ? 'ignore' : 'pipe';
+  // Only matters when this call creates the tmux server (an existing server
+  // keeps the environment it was born with).
+  const env = agentEnvironment();
   if (canRunInScope()) {
     execFileSync('systemd-run',
       ['--user', '--scope', '--quiet', '--collect', '--description=Control Center tmux', 'tmux', ...args],
-      { timeout: TMUX_TIMEOUT_MS, stdio });
+      { timeout: TMUX_TIMEOUT_MS, stdio, env });
   } else {
-    execFileSync('tmux', args, { timeout: TMUX_TIMEOUT_MS, stdio });
+    execFileSync('tmux', args, { timeout: TMUX_TIMEOUT_MS, stdio, env });
   }
 }
 
