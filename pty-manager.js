@@ -356,12 +356,14 @@ function tmuxNewSession(args, { quiet = false } = {}) {
 }
 
 /**
- * Create a new tmux session and start Claude Code in it.
+ * Create a new tmux session and start the CLI in it.
  * Returns the tmux session name.
  *
- * NOTE: initialPrompt is best-effort — it fires after a 5s delay to give
- * the Claude Code TUI time to initialize. It may fail silently if the TUI
- * isn't ready. The session is still created and usable either way.
+ * initialPrompt is passed on the command line for Codex. For Claude/Gemini the
+ * caller keeps it and delivers it from the SessionStart hook handler (via
+ * sendPrompt) — the point where the CLI is provably running. Pasting on a
+ * timer instead could land the prompt in a bare shell if the CLI had failed to
+ * start, where every line would run as a command.
  */
 export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [] }) {
   // Skip names claimed by live tmux sessions AND names still registered to
@@ -395,7 +397,6 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
   // Build CLI command based on cli_type
   // Permission bypass flags removed — use Claude Code's built-in auto mode (Shift+Tab) instead.
   let cliCmd;
-  let promptIncludedInCmd = false;
   switch (cli_type) {
     case 'gemini':
       cliCmd = 'gemini';
@@ -407,7 +408,6 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
       if (initialPrompt) {
         const escaped = initialPrompt.replace(/'/g, "'\\''");
         cliCmd = `codex '${escaped}'`;
-        promptIncludedInCmd = true;
       } else {
         cliCmd = 'codex';
       }
@@ -418,21 +418,13 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
   }
   execFileSync('tmux', ['send-keys', '-t', exactTarget(sessionName), cliCmd, 'Enter'], { timeout: TMUX_TIMEOUT_MS });
 
-  // If there's an initial prompt and it wasn't already passed as a CLI argument,
-  // wait for the TUI to initialize then paste it in.
-  if (initialPrompt && !promptIncludedInCmd) {
-    // 8s delay: Claude Code TUI typically needs 5-8s to initialize after launch.
-    // sendPrompt adds its own internal delays for paste processing + Enter.
-    setTimeout(() => sendPrompt(sessionName, initialPrompt), 8000);
-  }
-
   return sessionName;
 }
 
 /**
  * Send a prompt to a tmux pane via paste-buffer, then submit with Enter.
- * Called from the SessionStart hook handler so Claude is guaranteed to be running.
- * Uses a short delay between paste and Enter to let the TUI process the paste.
+ * Called from the SessionStart hook handler, so the CLI is known to be
+ * running; the delays let its TUI finish rendering and process the paste.
  */
 export function sendPrompt(tmuxTarget, text) {
   const exact = exactTarget(tmuxTarget);

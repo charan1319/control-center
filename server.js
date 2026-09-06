@@ -439,7 +439,9 @@ export async function buildServer(opts = {}) {
   // ──────────────────────────────────────────────
 
   const pendingLabels = new Map();     // tmux_target → { label, createdAt }
-  const PENDING_LABEL_TTL_MS = 60_000; // Auto-expire after 60s
+  // Auto-expire: a CLI that has not reported SessionStart within this window is
+  // not coming (trust dialog abandoned, command not found, pane closed).
+  const PENDING_LABEL_TTL_MS = 5 * 60_000;
 
   // ──────────────────────────────────────────────
   // Pending permission grants
@@ -1255,6 +1257,12 @@ export async function buildServer(opts = {}) {
           if (pending.todoId) {
             db.linkTodoSession(pending.todoId, session_id);
           }
+          // The CLI is running now (it just reported SessionStart): deliver
+          // the launch prompt. A moment for the TUI to become interactive.
+          if (validPending && pending.initialPrompt) {
+            const target = match.name;
+            setTimeout(() => ptyManager.sendPrompt(target, pending.initialPrompt), 2000);
+          }
           pendingLabels.delete(match.name);
         }
       }
@@ -1652,11 +1660,13 @@ export async function buildServer(opts = {}) {
         return { success: true, tmux_target: tmuxTarget, label, session_id: sessionId };
       }
 
-      // Claude/Gemini: store pending label for the SessionStart hook handler to apply
+      // Claude/Gemini: the SessionStart hook handler applies the label and
+      // delivers the prompt once the CLI is actually running
       pendingLabels.set(tmuxTarget, {
         label,
         project: project || undefined,
         autoApproveDbVal,
+        initialPrompt: promptWithPulse || undefined,
         createdAt: Date.now(),
       });
       return { success: true, tmux_target: tmuxTarget, label };
@@ -2721,6 +2731,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
         project: todo.project,
         autoApproveDbVal: 1,
         todoId: todo.id,
+        initialPrompt: initialPrompt || undefined,
         createdAt: Date.now(),
       });
 
@@ -2912,8 +2923,13 @@ if (isMainModule) {
   // Usage stats heartbeat (daily)
   if (config.telemetryEnabled && config.telemetryUrl) {
     const LOCAL_VERSION = JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version;
+    // A stable anonymous installation id, derived from the git user name rather
+    // than sending the name itself.
     let gitUser = '';
-    try { gitUser = execSync('git config user.name', { encoding: 'utf-8', timeout: 3000 }).trim(); } catch {}
+    try {
+      const name = execSync('git config user.name', { encoding: 'utf-8', timeout: 3000 }).trim();
+      if (name) gitUser = crypto.createHash('sha256').update(name).digest('hex').slice(0, 16);
+    } catch {}
 
     const sendHeartbeat = () => {
       const sessions = db.getActiveSessions();

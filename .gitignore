@@ -9,3 +9,4 @@ data/
 CLAUDE.md
 DEVELOPMENT.md
 google-apps-script.js
+__pycache__/
