@@ -409,6 +409,11 @@ export async function buildServer(opts = {}) {
   // "Grant" in the dashboard, /api/sessions/:id/grant-permission resolves it.
   // ──────────────────────────────────────────────
   const pendingPermissions = new Map(); // session_id → resolve()
+  // Grants that arrived while no long-poll was waiting (the dashboard click can
+  // land before the hook script starts polling). Consumed by the next poll for
+  // that session within the TTL, discarded by the next PermissionRequest.
+  const recentGrants = new Map(); // session_id → Date.now() at grant
+  const RECENT_GRANT_TTL_MS = 60_000;
 
   // ──────────────────────────────────────────────
   // WebSocket: Dashboard event stream
@@ -671,7 +676,7 @@ export async function buildServer(opts = {}) {
                   );
                   if (willAutoApprove && sess?.tmux_target && /^[a-zA-Z0-9_-]+$/.test(sess.tmux_target)) {
                     // Auto-approve: send Enter to the Codex TUI permission prompt after a short delay
-                    const target = sess.tmux_target;
+                    const target = ptyManager.exactTarget(sess.tmux_target);
                     setTimeout(() => {
                       try {
                         execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 5_000 });
@@ -1003,6 +1008,12 @@ export async function buildServer(opts = {}) {
       socket.close();
       return;
     }
+    if (session.status === 'stopped') {
+      // The tmux name may already belong to a newer session — never attach through a stopped row.
+      socket.send(JSON.stringify({ type: 'error', message: 'Session is stopped; its terminal is no longer available.' }));
+      socket.close();
+      return;
+    }
 
     const ptyProcess = ptyManager.attach(session.tmux_target, socket);
 
@@ -1242,6 +1253,7 @@ export async function buildServer(opts = {}) {
         db.updateStatus(session_id, 'active');
       }
     } else if (event === 'PermissionRequest') {
+      recentGrants.delete(session_id); // a new prompt must not be answered by an earlier click
       const sess = db.getSession(session_id);
       const willAutoApprove = shouldAutoApprove(payload, sess);
       fastify.log.debug(`[perm] session=${session_id.slice(0, 8)} tool=${payload.tool_name || '(none)'} mode=${sess?.auto_approve ?? 1} auto=${willAutoApprove}`);
@@ -1252,7 +1264,7 @@ export async function buildServer(opts = {}) {
         // 2. Also send Enter to the tmux pane after a delay, in case the hook output
         //    isn't consumed by the CLI (PermissionRequest hooks may be fire-and-forget)
         if (sess?.tmux_target && /^[a-zA-Z0-9_-]+$/.test(sess.tmux_target)) {
-          const tmuxTarget = sess.tmux_target;
+          const tmuxTarget = ptyManager.exactTarget(sess.tmux_target);
           setTimeout(() => {
             try {
               execFileSync('tmux', ['send-keys', '-t', tmuxTarget, 'Enter'], { timeout: 5_000 });
@@ -1525,6 +1537,7 @@ export async function buildServer(opts = {}) {
   fastify.post('/api/sessions/:id/input', async (request, reply) => {
     const session = db.getSession(request.params.id);
     if (!session?.tmux_target) return reply.status(400).send({ error: 'No tmux target linked' });
+    if (session.status === 'stopped') return reply.status(400).send({ error: 'Session is stopped' });
     const { text } = request.body || {};
     if (!text) return reply.status(400).send({ error: 'Missing text' });
     if (typeof text !== 'string' || text.length > 1_000_000) {
@@ -1532,11 +1545,7 @@ export async function buildServer(opts = {}) {
     }
 
     try {
-      const target = session.tmux_target;
-      // Validate tmux target to prevent injection
-      if (!/^[a-zA-Z0-9_-]+$/.test(target)) {
-        return reply.status(400).send({ error: 'Invalid tmux target' });
-      }
+      const target = ptyManager.exactTarget(session.tmux_target);
 
       if (session.cli_type === 'codex') {
         // Codex's Rust TUI needs text typed via send-keys -l (not paste-buffer, which
@@ -1567,9 +1576,11 @@ export async function buildServer(opts = {}) {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
 
-    if (session.tmux_target) {
+    // A stopped session's tmux name may already belong to a newer session —
+    // never touch tmux for it; just make sure the row is marked stopped.
+    if (session.tmux_target && session.status !== 'stopped') {
       try {
-        execFileSync('tmux', ['kill-session', '-t', session.tmux_target], { timeout: 5_000 });
+        execFileSync('tmux', ['kill-session', '-t', ptyManager.exactTarget(session.tmux_target)], { timeout: 5_000 });
       } catch { /* already gone — continue to update DB */ }
     }
 
@@ -1595,18 +1606,21 @@ export async function buildServer(opts = {}) {
     // Send "1\n" to the tmux pane to answer the TUI permission prompt.
     // Claude Code shows the prompt in the terminal regardless of hook stdout output,
     // so we must send the keystroke directly.
-    if (session.tmux_target && /^[a-zA-Z0-9_-]+$/.test(session.tmux_target)) {
+    if (session.tmux_target && session.status !== 'stopped') {
       try {
         // Permission prompt defaults to "Yes" — just press Enter to confirm
-        execFileSync('tmux', ['send-keys', '-t', session.tmux_target, 'Enter'], { timeout: 5_000 });
+        execFileSync('tmux', ['send-keys', '-t', ptyManager.exactTarget(session.tmux_target), 'Enter'], { timeout: 5_000 });
       } catch { /* tmux paste failed — long-poll resolution still clears waiting state */ }
     }
 
-    // Resolve hook long-poll if the hook is waiting
+    // Resolve hook long-poll if the hook is waiting; otherwise remember the
+    // grant so a poll that starts a moment later still resolves immediately.
     const resolve = pendingPermissions.get(sid);
     if (resolve) {
       resolve();
       pendingPermissions.delete(sid);
+    } else {
+      recentGrants.set(sid, Date.now());
     }
 
     // Update status and broadcast
@@ -1623,6 +1637,12 @@ export async function buildServer(opts = {}) {
   fastify.get('/api/sessions/:id/permission-decision', async (request, reply) => {
     const sid = request.params.id;
     const waitMs = clampInt(request.query.timeout, 50_000, 0, 50_000);
+
+    const grantedAt = recentGrants.get(sid);
+    if (grantedAt !== undefined) {
+      recentGrants.delete(sid);
+      if (Date.now() - grantedAt < RECENT_GRANT_TTL_MS) return { status: 'granted' };
+    }
 
     return new Promise((resolve) => {
       const timer = waitMs > 0
@@ -1654,6 +1674,7 @@ export async function buildServer(opts = {}) {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
     if (!session.tmux_target) return reply.status(400).send({ error: 'No tmux target linked' });
+    if (session.status === 'stopped') return reply.status(400).send({ error: 'Session is stopped' });
     // Return cleaned PTY output — strips alternate screen, cursor positioning, and
     // screen clear sequences so the scrollback renders correctly in a read-only xterm.js.
     const data = ptyManager.getCleanScrollback(session.tmux_target);
@@ -1665,17 +1686,15 @@ export async function buildServer(opts = {}) {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
     if (!session.tmux_target) return reply.status(400).send({ error: 'No tmux target linked' });
-    // Already validated to [a-zA-Z0-9_-] on write; belt-and-suspenders here
-    if (!/^[a-zA-Z0-9_-]+$/.test(session.tmux_target)) {
-      return reply.status(400).send({ error: 'Invalid tmux target' });
-    }
+    if (session.status === 'stopped') return reply.status(400).send({ error: 'Session is stopped' });
     try {
+      const target = ptyManager.exactTarget(session.tmux_target);
       // -p: print to stdout  -S -10000: go 10000 lines into scrollback history
       // -e: preserve ANSI escape sequences (colors) when ?ansi=1 query param
       const useAnsi = request.query.ansi === '1';
       const args = useAnsi
-        ? ['capture-pane', '-p', '-e', '-S', '-10000', '-t', session.tmux_target]
-        : ['capture-pane', '-p', '-S', '-10000', '-t', session.tmux_target];
+        ? ['capture-pane', '-p', '-e', '-S', '-10000', '-t', target]
+        : ['capture-pane', '-p', '-S', '-10000', '-t', target];
       const text = execFileSync('tmux', args, { encoding: 'utf-8', timeout: 10_000 });
       return { text };
     } catch (err) {
@@ -2177,8 +2196,7 @@ Tasks:
 Be concise — 200 words max. This will be read by other agents.`;
 
     try {
-      const target = session.tmux_target;
-      if (!/^[a-zA-Z0-9_-]+$/.test(target)) return reply.status(400).send({ error: 'Invalid tmux target' });
+      const target = ptyManager.exactTarget(session.tmux_target);
       const buf = `cc-brief-${Date.now()}`;
       execFileSync('tmux', ['load-buffer', '-b', buf, '-'], { input: briefPrompt, timeout: 10_000 });
       execFileSync('tmux', ['paste-buffer', '-t', target, '-b', buf, '-d'], { timeout: 10_000 });
@@ -2233,12 +2251,12 @@ Be concise — 200 words max. This will be read by other agents.`;
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
     if (!session.tmux_target) return reply.status(400).send({ error: 'No tmux target linked' });
+    if (session.status === 'stopped') return reply.status(400).send({ error: 'Session is stopped' });
     // Assemble pulse context for this session's subscriptions and inject into tmux
     const context = pulse.assembleSessionPulseContext(request.params.id);
     if (!context.trim()) return { synced: false, reason: 'No pulse content' };
     try {
-      const target = session.tmux_target;
-      if (!/^[a-zA-Z0-9_-]+$/.test(target)) return reply.status(400).send({ error: 'Invalid tmux target' });
+      const target = ptyManager.exactTarget(session.tmux_target);
       const text = `[Pulse sync — auto-injected by Control Center]\n${context}\n[End pulse sync]`;
       const buf = `cc-pulse-${Date.now()}`;
       execFileSync('tmux', ['load-buffer', '-b', buf, '-'], { input: text, timeout: 10_000 });

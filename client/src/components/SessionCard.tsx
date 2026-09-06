@@ -72,7 +72,9 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   const detail = !pendingDetail ? getDetailText(session, recentEvents) : '';
 
   const isServerSession = !!(serverInfo.serverCwd && session.cwd === serverInfo.serverCwd);
-  const showKill = !isStopped || !!session.tmux_target;
+  // A stopped session's tmux name may already belong to a newer session, so
+  // there is nothing safe left to kill.
+  const showKill = !isStopped;
 
   const handleGrant = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();

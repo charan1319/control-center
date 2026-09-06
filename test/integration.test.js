@@ -778,6 +778,86 @@ describe('Integration: Grant permission', () => {
     assert.equal(pollRes.statusCode, 200);
     assert.equal(pollRes.json().status, 'granted');
   });
+
+  it('a grant that lands before the poll starts still resolves the poll immediately', async () => {
+    const sid = 'grant-early';
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+
+    const grantRes = await app.inject({ method: 'POST', url: `/api/sessions/${sid}/grant-permission`, payload: {} });
+    assert.equal(grantRes.statusCode, 204);
+
+    const pollRes = await app.inject({ method: 'GET', url: `/api/sessions/${sid}/permission-decision?timeout=500` });
+    assert.equal(pollRes.json().status, 'granted');
+
+    // The grant is consumed: a second poll must not be answered by the same click.
+    const again = await app.inject({ method: 'GET', url: `/api/sessions/${sid}/permission-decision?timeout=0` });
+    assert.equal(again.json().status, 'pending');
+  });
+
+  it('a new PermissionRequest discards an earlier unconsumed grant', async () => {
+    const sid = 'grant-stale';
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    await app.inject({ method: 'POST', url: `/api/sessions/${sid}/grant-permission`, payload: {} });
+
+    await injectHook({
+      event: 'PermissionRequest',
+      session_id: sid,
+      tool_name: 'Bash',
+      tool_input: { command: 'rm -rf build' },
+    });
+
+    const pollRes = await app.inject({ method: 'GET', url: `/api/sessions/${sid}/permission-decision?timeout=0` });
+    assert.equal(pollRes.json().status, 'pending');
+  });
+});
+
+// ──────────────────────────────────────────────
+// Integration: stopped sessions are never driven through tmux
+// A stopped row keeps its historical tmux_target, but that name may already
+// belong to a newer live session, so no route may send tmux commands for it.
+// ──────────────────────────────────────────────
+describe('Integration: stopped session tmux safety', () => {
+  const sid = 'stale-target-test';
+
+  before(async () => {
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp/stale' });
+    await app.inject({ method: 'PATCH', url: `/api/sessions/${sid}`, payload: { tmux_target: 'cc-stale-test' } });
+    await app.inject({ method: 'POST', url: `/api/sessions/${sid}/kill` });
+  });
+
+  it('is stopped and keeps its historical tmux_target', async () => {
+    const s = (await app.inject({ method: 'GET', url: `/api/sessions/${sid}` })).json();
+    assert.equal(s.status, 'stopped');
+    assert.equal(s.tmux_target, 'cc-stale-test');
+  });
+
+  it('rejects input', async () => {
+    const res = await app.inject({ method: 'POST', url: `/api/sessions/${sid}/input`, payload: { text: 'hello' } });
+    assert.equal(res.statusCode, 400);
+    assert.match(res.json().error, /stopped/);
+  });
+
+  it('rejects terminal capture and scrollback', async () => {
+    const cap = await app.inject({ method: 'GET', url: `/api/sessions/${sid}/terminal-capture` });
+    assert.equal(cap.statusCode, 400);
+    assert.match(cap.json().error, /stopped/);
+    const sb = await app.inject({ method: 'GET', url: `/api/sessions/${sid}/scrollback` });
+    assert.equal(sb.statusCode, 400);
+    assert.match(sb.json().error, /stopped/);
+  });
+
+  it('rejects pulse sync', async () => {
+    const res = await app.inject({ method: 'POST', url: `/api/sessions/${sid}/sync-pulse`, payload: {} });
+    assert.equal(res.statusCode, 400);
+    assert.match(res.json().error, /stopped/);
+  });
+
+  it('kill is idempotent and leaves the row stopped', async () => {
+    const res = await app.inject({ method: 'POST', url: `/api/sessions/${sid}/kill` });
+    assert.equal(res.statusCode, 204);
+    const s = (await app.inject({ method: 'GET', url: `/api/sessions/${sid}` })).json();
+    assert.equal(s.status, 'stopped');
+  });
 });
 
 // ──────────────────────────────────────────────

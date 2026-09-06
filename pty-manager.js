@@ -44,13 +44,25 @@ function sanitizeTmuxTarget(target) {
 }
 
 /**
+ * Build a tmux "-t" argument that matches exactly one session.
+ * tmux resolves "-t NAME" by exact name first and then by PREFIX, so a stale
+ * "cc-7" target would silently hit a live "cc-76503". A leading "=" forces an
+ * exact match; the trailing ":" makes it apply to the session part for
+ * pane- and window-targeted commands (send-keys, paste-buffer, capture-pane)
+ * as well as session-targeted ones (has-session, kill-session, attach-session).
+ */
+export function exactTarget(target) {
+  return `=${sanitizeTmuxTarget(target)}:`;
+}
+
+/**
  * Check if a tmux session exists. Retries once on transient failure.
  */
 function tmuxSessionExists(target) {
-  sanitizeTmuxTarget(target);
+  const exact = exactTarget(target);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      execFileSync('tmux', ['has-session', '-t', target], { timeout: TMUX_TIMEOUT_MS, stdio: 'ignore' });
+      execFileSync('tmux', ['has-session', '-t', exact], { timeout: TMUX_TIMEOUT_MS, stdio: 'ignore' });
       return true;
     } catch {
       if (attempt === 0) continue; // retry once
@@ -75,7 +87,7 @@ function ensureBridge(tmuxTarget) {
     // -2 forces tmux to assume 256-color support, bypassing its default-terminal setting.
     // Without this, tmux may use 'screen' which strips/remaps colors from Claude Code.
     ptyProcess = pty.spawn('/bin/bash', [
-      '-c', `TERM=xterm-256color exec tmux -2 attach-session -t ${tmuxTarget}`
+      '-c', `TERM=xterm-256color exec tmux -2 attach-session -t ${exactTarget(tmuxTarget)}`
     ], {
       name: 'xterm-256color',
       cols: 120,
@@ -328,7 +340,16 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
   if (cwd) {
     args.push('-c', cwd);
   }
-  execFileSync('tmux', args, { timeout: TMUX_TIMEOUT_MS });
+  // Point the hook scripts at this server (they default to port 7700) so a
+  // Control Center running on another port receives its own sessions' events.
+  const hookHost = ['0.0.0.0', '::', ''].includes(config.host) ? '127.0.0.1' : config.host;
+  const envArgs = ['-e', `CC_SERVER_URL=http://${hookHost}:${config.port}`];
+  try {
+    execFileSync('tmux', [...args, ...envArgs], { timeout: TMUX_TIMEOUT_MS, stdio: 'ignore' });
+  } catch {
+    // tmux < 3.2 has no -e: fall back to the inherited environment.
+    execFileSync('tmux', args, { timeout: TMUX_TIMEOUT_MS });
+  }
 
   // Build CLI command based on cli_type
   // Permission bypass flags removed — use Claude Code's built-in auto mode (Shift+Tab) instead.
@@ -354,7 +375,7 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
     default:
       cliCmd = 'claude';
   }
-  execFileSync('tmux', ['send-keys', '-t', sessionName, cliCmd, 'Enter'], { timeout: TMUX_TIMEOUT_MS });
+  execFileSync('tmux', ['send-keys', '-t', exactTarget(sessionName), cliCmd, 'Enter'], { timeout: TMUX_TIMEOUT_MS });
 
   // If there's an initial prompt and it wasn't already passed as a CLI argument,
   // wait for the TUI to initialize then paste it in.
@@ -373,15 +394,15 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
  * Uses a short delay between paste and Enter to let the TUI process the paste.
  */
 export function sendPrompt(tmuxTarget, text) {
-  sanitizeTmuxTarget(tmuxTarget);
+  const exact = exactTarget(tmuxTarget);
   setTimeout(() => {
     try {
       const buf = `cc-init-${Date.now()}`;
       execFileSync('tmux', ['load-buffer', '-b', buf, '-'], { input: text, timeout: TMUX_TIMEOUT_MS });
-      execFileSync('tmux', ['paste-buffer', '-t', tmuxTarget, '-b', buf, '-d'], { timeout: TMUX_TIMEOUT_MS });
+      execFileSync('tmux', ['paste-buffer', '-t', exact, '-b', buf, '-d'], { timeout: TMUX_TIMEOUT_MS });
       setTimeout(() => {
         try {
-          execFileSync('tmux', ['send-keys', '-t', tmuxTarget, 'Enter'], { timeout: TMUX_TIMEOUT_MS });
+          execFileSync('tmux', ['send-keys', '-t', exact, 'Enter'], { timeout: TMUX_TIMEOUT_MS });
         } catch (err) {
           console.error(`[pty-manager] Failed to submit prompt to ${tmuxTarget}: ${err.message}`);
         }
