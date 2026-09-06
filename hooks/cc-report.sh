@@ -53,11 +53,13 @@ for attempt in $(seq 1 $MAX_ATTEMPTS); do
   sleep 2
 done
 
-# For PermissionRequest: if the server says auto_approve, tell Claude Code to approve.
-# This avoids the TUI permission prompt entirely — much faster than the tmux send-keys fallback.
+# For PermissionRequest: if the server says auto_approve, tell Claude Code to approve
+# so the TUI permission dialog is never shown. Claude Code validates this output as
+# hookSpecificOutput.decision.behavior ("allow" | "deny"); the older top-level
+# {"decision":"approve"} form is ignored for PermissionRequest hooks.
 if [ "$EVENT" = "PermissionRequest" ]; then
   AUTO=$(echo "$RESPONSE" | jq -r '.auto_approve' 2>/dev/null || true)
   if [ "$AUTO" = "true" ]; then
-    echo '{"decision":"approve"}'
+    echo '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'
   fi
 fi

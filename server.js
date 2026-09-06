@@ -1367,19 +1367,11 @@ export async function buildServer(opts = {}) {
       const willAutoApprove = shouldAutoApprove(payload, sess);
       fastify.log.debug(`[perm] session=${session_id.slice(0, 8)} tool=${payload.tool_name || '(none)'} mode=${sess?.auto_approve ?? 1} auto=${willAutoApprove}`);
       if (willAutoApprove) {
+        // The hook script turns { auto_approve: true } into a PermissionRequest
+        // hook decision, so Claude Code never shows the dialog. No keystroke is
+        // sent to the pane: a delayed blind Enter used to confirm whatever
+        // prompt happened to be on screen 800ms later.
         autoApproved = true;
-        // Two auto-approve mechanisms (belt and suspenders):
-        // 1. Return { auto_approve: true } so the hook script can output {"decision":"approve"}
-        // 2. Also send Enter to the tmux pane after a delay, in case the hook output
-        //    isn't consumed by the CLI (PermissionRequest hooks may be fire-and-forget)
-        if (sess?.tmux_target && /^[a-zA-Z0-9_-]+$/.test(sess.tmux_target)) {
-          const tmuxTarget = ptyManager.exactTarget(sess.tmux_target);
-          setTimeout(() => {
-            try {
-              execFileSync('tmux', ['send-keys', '-t', tmuxTarget, 'Enter'], { timeout: 5_000 });
-            } catch { /* tmux pane may be gone */ }
-          }, 800);
-        }
       }
       if (!autoApproved) {
         db.updateStatus(session_id, 'waiting_permission');
@@ -1396,6 +1388,14 @@ export async function buildServer(opts = {}) {
       db.upsertHeartbeat({ session_id, tool_name: payload.tool_name });
       if (payload.file_path) {
         db.insertFileEdit(session_id, payload.file_path, payload.tool_name);
+      }
+      // PostToolUse for the very tool that was awaiting approval means the user
+      // approved it in their own terminal: the dialog is gone, stop waiting.
+      const hbSession = db.getSession(session_id);
+      if (hbSession?.status === 'waiting_permission' && payload.tool_name && payload.tool_name === hbSession.pending_tool) {
+        db.updateStatus(session_id, 'active');
+        db.clearPendingPermission(session_id);
+        broadcastSessionUpdate(db.getSession(session_id));
       }
       const heartbeatBroadcast = { event, session_id, tool_name: payload.tool_name, timestamp: payload.timestamp };
       if (payload.file_path) heartbeatBroadcast.file_path = payload.file_path;
@@ -1467,7 +1467,7 @@ export async function buildServer(opts = {}) {
     }
 
     // For PermissionRequest: return the auto-approve decision so the hook script
-    // can output {"decision":"approve"} to stdout, telling Claude Code directly.
+    // can emit the allow decision on stdout, telling Claude Code directly.
     if (event === 'PermissionRequest') {
       return reply.status(200).send({ auto_approve: autoApproved });
     }
@@ -1711,6 +1711,11 @@ export async function buildServer(opts = {}) {
     const sid = request.params.id;
     const session = db.getSession(sid);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
+    // Only a waiting session has a dialog to answer; otherwise the keystroke
+    // below would land in whatever is on screen (a stale card, a composer).
+    if (session.status !== 'waiting_permission') {
+      return reply.status(409).send({ error: 'Session is not waiting for permission' });
+    }
 
     // Send "1\n" to the tmux pane to answer the TUI permission prompt.
     // Claude Code shows the prompt in the terminal regardless of hook stdout output,
@@ -2744,6 +2749,20 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
 
       // Skip if file hasn't changed since last check
       if (mtimeMs <= prevMtime) continue;
+
+      // A Claude transcript only grows again once the permission dialog has
+      // been answered in the terminal (approve or deny): the tool result or the
+      // model's next message is appended. Growth well after the prompt appeared
+      // therefore means the session is no longer waiting. (Codex rollouts keep
+      // growing while a prompt is open, so they are excluded.)
+      if (session.status === 'waiting_permission' && session.cli_type === 'claude' && session.updated_at) {
+        const sinceMs = Date.now() - new Date(session.updated_at.replace(' ', 'T') + 'Z').getTime();
+        if (sinceMs > 5000) {
+          db.updateStatus(session.session_id, 'active');
+          db.clearPendingPermission(session.session_id);
+          broadcastSessionUpdate(db.getSession(session.session_id));
+        }
+      }
 
       // Skip if existing heartbeat is already fresh (< 5s old)
       if (session.last_heartbeat) {

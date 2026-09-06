@@ -688,7 +688,7 @@ describe('Integration: Query parameter validation', () => {
 // Integration: Heartbeat does not override waiting_permission
 // ──────────────────────────────────────────────
 describe('Integration: Heartbeat status transitions', () => {
-  it('heartbeat after PermissionRequest does NOT clear waiting_permission', async () => {
+  it('heartbeat clears waiting_permission only for the tool that was awaiting approval', async () => {
     const sid = 'heartbeat-perm-test';
     await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp/hp' });
 
@@ -706,11 +706,17 @@ describe('Integration: Heartbeat status transitions', () => {
     let s = (await app.inject({ method: 'GET', url: `/api/sessions/${sid}` })).json();
     assert.equal(s.status, 'waiting_permission');
 
-    // Heartbeat may arrive from a prior tool — must NOT clear waiting_permission
-    await injectHook({ event: 'Heartbeat', session_id: sid, tool_name: 'Bash' });
+    // A heartbeat for some other tool says nothing about the open prompt
+    await injectHook({ event: 'Heartbeat', session_id: sid, tool_name: 'Read' });
     s = (await app.inject({ method: 'GET', url: `/api/sessions/${sid}` })).json();
     assert.equal(s.status, 'waiting_permission');
-    assert.equal(s.last_tool, 'Bash');
+    assert.equal(s.last_tool, 'Read');
+
+    // PostToolUse for the pending tool can only happen after it was approved
+    await injectHook({ event: 'Heartbeat', session_id: sid, tool_name: 'Bash' });
+    s = (await app.inject({ method: 'GET', url: `/api/sessions/${sid}` })).json();
+    assert.equal(s.status, 'active');
+    assert.equal(s.pending_tool, null);
   });
 
   it('heartbeat does NOT revive killed sessions', async () => {
@@ -743,19 +749,38 @@ describe('Integration: Heartbeat status transitions', () => {
 // Integration: Grant permission (long-poll flow)
 // ──────────────────────────────────────────────
 describe('Integration: Grant permission', () => {
+  // Put a session into waiting_permission the way a real prompt does.
+  async function startWaiting(sid, command = 'rm -rf build') {
+    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    const { updateSession } = await import('../db.js');
+    updateSession(sid, { auto_approve: 0 });
+    await injectHook({ event: 'PermissionRequest', session_id: sid, tool_name: 'Bash', tool_input: { command } });
+    const s = (await app.inject({ method: 'GET', url: `/api/sessions/${sid}` })).json();
+    assert.equal(s.status, 'waiting_permission');
+  }
+
   it('grant-permission returns 404 for unknown session', async () => {
     const res = await app.inject({ method: 'POST', url: '/api/sessions/no-such-id/grant-permission', payload: {} });
     assert.equal(res.statusCode, 404);
   });
 
-  it('grant-permission returns 204 when no hook is waiting', async () => {
+  it('grant-permission is refused unless the session is waiting for permission', async () => {
     await injectHook({ event: 'SessionStart', session_id: 'grant-nowait', cwd: '/tmp' });
     const res = await app.inject({ method: 'POST', url: '/api/sessions/grant-nowait/grant-permission', payload: {} });
+    assert.equal(res.statusCode, 409);
+  });
+
+  it('grant-permission returns 204 for a waiting session and clears the wait', async () => {
+    await startWaiting('grant-waiting');
+    const res = await app.inject({ method: 'POST', url: '/api/sessions/grant-waiting/grant-permission', payload: {} });
     assert.equal(res.statusCode, 204);
+    const s = (await app.inject({ method: 'GET', url: '/api/sessions/grant-waiting' })).json();
+    assert.equal(s.status, 'active');
+    assert.equal(s.pending_tool, null);
   });
 
   it('permission-decision resolves immediately when grant arrives concurrently', async () => {
-    await injectHook({ event: 'SessionStart', session_id: 'grant-concurrent', cwd: '/tmp' });
+    await startWaiting('grant-concurrent');
 
     // Start the long-poll with timeout=0 (returns instantly), then immediately grant.
     // We test the grant-then-poll order: grant fires, then poll sees no waiter → pending.
@@ -781,7 +806,7 @@ describe('Integration: Grant permission', () => {
 
   it('a grant that lands before the poll starts still resolves the poll immediately', async () => {
     const sid = 'grant-early';
-    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    await startWaiting(sid);
 
     const grantRes = await app.inject({ method: 'POST', url: `/api/sessions/${sid}/grant-permission`, payload: {} });
     assert.equal(grantRes.statusCode, 204);
@@ -796,14 +821,15 @@ describe('Integration: Grant permission', () => {
 
   it('a new PermissionRequest discards an earlier unconsumed grant', async () => {
     const sid = 'grant-stale';
-    await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp' });
+    await startWaiting(sid);
     await app.inject({ method: 'POST', url: `/api/sessions/${sid}/grant-permission`, payload: {} });
 
+    // The next prompt must not be answered by that earlier click
     await injectHook({
       event: 'PermissionRequest',
       session_id: sid,
       tool_name: 'Bash',
-      tool_input: { command: 'rm -rf build' },
+      tool_input: { command: 'rm -rf dist' },
     });
 
     const pollRes = await app.inject({ method: 'GET', url: `/api/sessions/${sid}/permission-decision?timeout=0` });
