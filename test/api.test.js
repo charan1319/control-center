@@ -164,6 +164,24 @@ describe('PATCH /api/sessions/:id', () => {
   });
 });
 
+describe('GET /api/sessions/:id/preview', () => {
+  it('returns 404 for a missing session', async () => {
+    const res = await app.inject({ method: 'GET', url: '/api/sessions/nonexistent/preview' });
+    assert.equal(res.statusCode, 404);
+  });
+
+  it('returns 200 with a null preview when a known session has no transcript', async () => {
+    await app.inject({
+      method: 'POST',
+      url: '/api/hooks',
+      payload: { event: 'SessionStart', session_id: 'preview-none', cwd: '/tmp/proj', tmux_session: 'cctest-none' },
+    });
+    const res = await app.inject({ method: 'GET', url: '/api/sessions/preview-none/preview' });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().text, null);
+  });
+});
+
 describe('GET /api/events', () => {
   it('returns recent events', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/events' });

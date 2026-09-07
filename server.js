@@ -1917,9 +1917,11 @@ export async function buildServer(opts = {}) {
 
   fastify.get('/api/sessions/:id/preview', async (request, reply) => {
     const session = db.getSession(request.params.id);
-    if (!session?.transcript) return reply.status(404).send({ error: 'No transcript' });
-    const text = getLastAssistantText(session.transcript);
-    return { text };
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    // A known session with no transcript yet is not an error — it has no
+    // preview. 404 here only made the client log a console error.
+    if (!session.transcript) return { text: null };
+    return { text: getLastAssistantText(session.transcript) };
   });
 
   // ──────────────────────────────────────────────

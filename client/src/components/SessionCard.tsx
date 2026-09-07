@@ -53,7 +53,9 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
 
   const { data: previewData, settled: previewSettled } = useApi(fetchPreview, {
     refreshInterval: 20000,
-    enabled: !isStopped,
+    // No transcript yet (e.g. a Codex session still in discovery): there is
+    // nothing to preview, and the request would 404.
+    enabled: !isStopped && !!session.transcript,
   });
   const { data: summaryData, settled: summarySettled } = useApi(fetchSummary, {
     refreshInterval: 90000,
