@@ -343,8 +343,24 @@ export function originAllowed(origin, host, forwardedHost) {
 // ──────────────────────────────────────────────
 
 export function parseCodexPrompt(screen) {
-  if (!screen || !/Press enter to confirm or esc to cancel/.test(screen)) return null;
+  if (!screen) return null;
   const lines = screen.split('\n');
+  // Onboarding dialogs block the TUI before any rollout exists (so the
+  // transcript watcher sees nothing): the directory-trust question for a
+  // directory Codex has not seen, and similar numbered dialogs answered with
+  // Enter. Surface them like an approval so they are auto-answered in full
+  // mode and shown as waiting otherwise.
+  if (/Press enter to continue/.test(screen) && lines.some(l => /^\s*›\s*1\.\s/.test(l))) {
+    if (/Do you trust the contents of this directory\?/.test(screen)) {
+      const dir = lines.map(l => /^\s*>?\s*You are in (\S.*?)\s*$/.exec(l)).find(Boolean)?.[1] || null;
+      return { tool_name: 'trust_directory', tool_input: dir };
+    }
+    const question = lines.map(l => l.trim()).find(l => /\?$/.test(l))
+      || lines.map(l => l.trim()).find(l => l && !/^[›>]?\s*\d+\.\s/.test(l) && !/Press enter to continue/.test(l))
+      || null;
+    return { tool_name: 'dialog', tool_input: question ? question.slice(0, 200) : null };
+  }
+  if (!/Press enter to confirm or esc to cancel/.test(screen)) return null;
   let tool_input = null;
   const cmdIdx = lines.findIndex(l => /^\s*\$ /.test(l));
   if (cmdIdx !== -1) {
@@ -2921,7 +2937,9 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
         });
         if (autoApproved) {
           try {
-            execFileSync('tmux', ['send-keys', '-t', ptyManager.exactTarget(s.tmux_target), 'y'], { timeout: 5_000 });
+            // Approval prompts take "y"; onboarding dialogs only take Enter (their default is "Yes")
+            const answer = (prompt.tool_name === 'trust_directory' || prompt.tool_name === 'dialog') ? 'Enter' : 'y';
+            execFileSync('tmux', ['send-keys', '-t', ptyManager.exactTarget(s.tmux_target), answer], { timeout: 5_000 });
           } catch { /* pane gone */ }
         } else {
           db.updateStatus(s.session_id, 'waiting_permission');

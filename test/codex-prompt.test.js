@@ -49,4 +49,29 @@ describe('parseCodexPrompt', () => {
     assert.equal(parseCodexPrompt(''), null);
     assert.equal(parseCodexPrompt(null), null);
   });
+
+  // Captured from codex-cli 0.153 launched in a directory it had not seen.
+  // No rollout exists while this is on screen, so nothing else can notice it.
+  const TRUST_PROMPT = `
+> You are in /tmp/cc-codex-check
+  Do you trust the contents of this directory? Working with untrusted contents comes with higher risk of prompt
+  injection. Trusting the directory allows project-local config, hooks, and exec policies to load.
+› 1. Yes, continue
+  2. No, quit
+  Press enter to continue
+`;
+
+  it('recognizes the directory-trust onboarding dialog with its directory', () => {
+    const p = parseCodexPrompt(TRUST_PROMPT);
+    assert.deepEqual(p, { tool_name: 'trust_directory', tool_input: '/tmp/cc-codex-check' });
+  });
+
+  it('surfaces other numbered Enter-to-continue dialogs with their question', () => {
+    const p = parseCodexPrompt('  Codex was updated. Enable the new sandbox?\n› 1. Yes\n  2. Not now\n  Press enter to continue\n');
+    assert.deepEqual(p, { tool_name: 'dialog', tool_input: 'Codex was updated. Enable the new sandbox?' });
+  });
+
+  it('does not mistake ordinary output mentioning Enter for a dialog', () => {
+    assert.equal(parseCodexPrompt('• I wrote: "Press enter to continue" into the README\n  1. done\n› \n'), null);
+  });
 });
