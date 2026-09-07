@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 const tmpDir = mkdtempSync(join(tmpdir(), 'cc-compact-'));
 process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
-const { buildServer, codexCompactDecision } = await import('../server.js');
+const { buildServer, codexCompactDecision, codexPaneState } = await import('../server.js');
 
 describe('codexCompactDecision', () => {
   const base = { pct: 80, threshold: 75, idle: true, busy: false, hasPrompt: false, armed: true };
@@ -31,8 +31,32 @@ describe('codexCompactDecision', () => {
   it('never fires while an approval prompt is on screen', () => {
     assert.equal(codexCompactDecision({ ...base, hasPrompt: true }).compact, false);
   });
-  it('handles unknown context (pct null) safely', () => {
-    assert.equal(codexCompactDecision({ ...base, pct: null }).compact, false);
+  it('handles unknown context (pct null) safely and does NOT re-arm', () => {
+    // A momentary null (no token_count in the tail) must not reset arming, or a
+    // stale-high next read would fire a second /compact after a compaction.
+    assert.deepEqual(codexCompactDecision({ ...base, pct: null, armed: false }), { compact: false, armed: false });
+    assert.equal(codexCompactDecision({ ...base, pct: null, armed: true }).compact, false);
+  });
+  it('ignores a >100% cumulative-fallback reading without re-arming', () => {
+    assert.deepEqual(codexCompactDecision({ ...base, pct: 250, armed: false }), { compact: false, armed: false });
+  });
+});
+
+describe('codexPaneState', () => {
+  // Markers captured from Codex 0.153. Pinning them here surfaces wording drift.
+  const IDLE = '────────\n› Ask Codex to do anything\n  gpt-6-astra xhigh · /tmp/x';
+  const BUSY = '• Working (12s · esc to interrupt)\n  └ running tool';
+  it('detects the idle composer', () => {
+    assert.deepEqual(codexPaneState(IDLE), { idle: true, busy: false });
+  });
+  it('detects a running turn', () => {
+    assert.equal(codexPaneState(BUSY).busy, true);
+  });
+  it('a running turn is never treated as idle-only', () => {
+    // Even if both markers appear, busy must win at the decision layer.
+    const both = IDLE + '\n' + BUSY;
+    const st = codexPaneState(both);
+    assert.equal(codexCompactDecision({ pct: 90, threshold: 70, idle: st.idle, busy: st.busy, hasPrompt: false, armed: true }).compact, false);
   });
 });
 

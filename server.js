@@ -387,10 +387,23 @@ export function parseCodexPrompt(screen) {
 //                threshold again (hysteresis stops repeated compaction).
 // Returns { compact, armed } — the caller persists `armed` per session.
 export function codexCompactDecision({ pct, threshold, idle, busy, hasPrompt, armed }) {
-  if (!threshold || threshold <= 0 || pct == null) return { compact: false, armed: true };
-  if (pct < threshold - 10) return { compact: false, armed: true }; // re-arm after a drop (e.g. post-compaction)
+  if (!threshold || threshold <= 0) return { compact: false, armed: true };
+  // Unknown or nonsensical context (no token_count in the tail, or a >100%
+  // cumulative fallback): do nothing AND leave `armed` unchanged — re-arming
+  // here would let a stale-high next read fire a second /compact after one.
+  if (pct == null || pct > 100) return { compact: false, armed };
+  if (pct < threshold - 10) return { compact: false, armed: true }; // re-arm after a real drop (e.g. post-compaction)
   if (armed && pct >= threshold && idle && !busy && !hasPrompt) return { compact: true, armed: false };
   return { compact: false, armed };
+}
+
+// Detect Codex's composer state from a captured pane. Kept next to the
+// decision so both are covered by the same tests when Codex's wording drifts.
+export function codexPaneState(screen) {
+  return {
+    idle: /Ask Codex to do anything/.test(screen || ''),
+    busy: /to interrupt/.test(screen || ''),
+  };
 }
 
 // ──────────────────────────────────────────────
@@ -3169,8 +3182,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       if (threshold > 0) {
         const usage = s.transcript ? readContextUsage(s.transcript, s.model) : null;
         const pct = usage?.contextWindow ? (usage.used / usage.contextWindow) * 100 : null;
-        const idle = /Ask Codex to do anything/.test(screen);
-        const busy = /to interrupt/.test(screen);
+        const { idle, busy } = codexPaneState(screen);
         const { compact, armed } = codexCompactDecision({
           pct, threshold, idle, busy, hasPrompt: !!key, armed: codexCompactArmed.get(s.session_id) ?? true,
         });

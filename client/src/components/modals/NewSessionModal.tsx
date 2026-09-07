@@ -121,7 +121,9 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
         project: resolvedProject || project.trim() || undefined,
         cli_type: cliType,
         autocompact: cliType === 'claude' && autocompact !== 'auto' ? Number(autocompact) : undefined,
-        compactAt: cliType === 'codex' && compactAt > 0 ? compactAt : undefined,
+        // Always send an explicit value for Codex (0 = off) so the choice wins
+        // over any non-zero server default rather than falling through to it.
+        compactAt: cliType === 'codex' ? compactAt : undefined,
       });
       showToast(`Session "${label.trim()}" launched`, 'success');
       // Reset form
