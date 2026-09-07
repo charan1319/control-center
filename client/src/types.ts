@@ -128,6 +128,33 @@ export interface Stats {
   estimatedCostUsd: number;
 }
 
+// ─── Cost / token usage ───
+export interface UsageTokenBuckets {
+  uncachedInput: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+  total: number;
+}
+
+export interface SessionUsage {
+  session_id: string;
+  model: string | null;
+  cli_type: string;
+  priced: boolean;
+  costUsd: number;
+  tokens: UsageTokenBuckets;
+}
+
+export interface UsageSummary {
+  days: number;
+  pricing: { source: string; fetchedAt: string | null; modelCount: number; overrides?: number };
+  totals: { costUsd: number; tokens: UsageTokenBuckets; unpricedSessions: number };
+  byDay: Array<{ day: string; sessions: number; costUsd: number; tokens: number; unpriced: number }>;
+  byModel: Array<{ model: string; cli_type: string; sessions: number; costUsd: number; tokens: number; priced: boolean }>;
+  topSessions: Array<{ session_id: string; label: string | null; project: string | null; cli_type: string; model: string | null; status: string; created_at: string; costUsd: number; priced: number; tokens: number }>;
+}
+
 // ─── Pulse types ───
 
 export interface Pulse {

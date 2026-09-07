@@ -8,6 +8,7 @@ import { Header } from './Header';
 import { SessionList } from './SessionList';
 import { EventLog } from './EventLog';
 import { HistoryView } from './HistoryView';
+import { UsagePanel } from './UsagePanel';
 import { NewSessionModal } from './modals/NewSessionModal';
 import { SessionDetail } from './SessionDetail';
 import type { ServerInfo } from '../types';
@@ -28,6 +29,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
   const { sessions, recentEvents } = useWebSocket();
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
 
   const { data: serverInfo } = useApi<ServerInfo>(fetchInfo);
 
@@ -51,21 +53,28 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
   const hasAnySelection = !!(selectedLeft || selectedRight);
   const hasSplit = !!(selectedSessionLeft && selectedSessionRight && isDesktop);
 
-  // Escape closes right panel first, then left, then history. This is the
-  // bottom layer: any open modal or panel registers above it and takes the key.
+  // Escape closes right panel first, then left, then an open full-panel view.
+  // This is the bottom layer: any open modal or panel registers above it.
   const closeTopPanel = useCallback(() => {
     if (selectedRight) onCloseRight();
     else if (selectedLeft) onCloseLeft();
     else if (historyOpen) setHistoryOpen(false);
-  }, [selectedLeft, selectedRight, onCloseLeft, onCloseRight, historyOpen]);
-  useEscape(closeTopPanel, hasAnySelection || historyOpen);
+    else if (usageOpen) setUsageOpen(false);
+  }, [selectedLeft, selectedRight, onCloseLeft, onCloseRight, historyOpen, usageOpen]);
+  useEscape(closeTopPanel, hasAnySelection || historyOpen || usageOpen);
 
   const handleNewSession = useCallback(() => {
     setNewSessionOpen(true);
   }, []);
 
   const handleHistoryOpen = useCallback(() => {
+    setUsageOpen(false);
     setHistoryOpen(true);
+  }, []);
+
+  const handleUsageOpen = useCallback(() => {
+    setHistoryOpen(false);
+    setUsageOpen(true);
   }, []);
 
   const handleHistorySelect = useCallback((id: string) => {
@@ -73,9 +82,14 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
     onSelectSession(id);
   }, [onSelectSession]);
 
+  const handleUsageSelect = useCallback((id: string) => {
+    setUsageOpen(false);
+    onSelectSession(id);
+  }, [onSelectSession]);
+
   return (
     <div className="layout">
-      <Header onNewSession={handleNewSession} onHistoryOpen={handleHistoryOpen} />
+      <Header onNewSession={handleNewSession} onHistoryOpen={handleHistoryOpen} onUsageOpen={handleUsageOpen} />
 
       <main className="layout-main">
         <div className={`layout-left${hasAnySelection ? ' has-selection' : ''}${hasSplit ? ' has-split' : ''}`}>
@@ -83,6 +97,11 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
             <HistoryView
               onClose={() => setHistoryOpen(false)}
               onSelectSession={handleHistorySelect}
+            />
+          ) : usageOpen ? (
+            <UsagePanel
+              onClose={() => setUsageOpen(false)}
+              onSelectSession={handleUsageSelect}
             />
           ) : (
             <>

@@ -10,12 +10,13 @@ import './Header.css';
 interface HeaderProps {
   onNewSession: () => void;
   onHistoryOpen: () => void;
+  onUsageOpen: () => void;
 }
 
 const fetchStats = () => api.getStats();
 const fetchVersion = () => api.getVersion();
 
-export function Header({ onNewSession, onHistoryOpen }: HeaderProps) {
+export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps) {
   const { connectionStatus } = useWebSocket();
   const { sessions, activeCount, waitingCount, idleCount } = useSessions();
   const { showToast } = useToast();
@@ -71,6 +72,9 @@ export function Header({ onNewSession, onHistoryOpen }: HeaderProps) {
         />
       </div>
       <div className="header-right">
+        <button type="button" className="btn-usage" onClick={onUsageOpen}>
+          Cost
+        </button>
         <button type="button" className="btn-history" onClick={onHistoryOpen}>
           History
         </button>

@@ -42,6 +42,12 @@ const config = {
   // Project Pulse — write pulse document into project directory
   pulseWriteToProject: process.env.CC_PULSE_WRITE_TO_PROJECT === 'true',
 
+  // Cost pricing — the per-token price table is refreshed from this public,
+  // maintained source (LiteLLM) on startup and daily; set CC_PRICING_REFRESH=false
+  // to pin the bundled snapshot, or CC_PRICING_URL to use a mirror.
+  pricingRefreshEnabled: process.env.CC_PRICING_REFRESH !== 'false',
+  pricingUrl: process.env.CC_PRICING_URL || 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json',
+
   // Usage stats — disable with CC_TELEMETRY=false in .env
   telemetryEnabled: process.env.CC_TELEMETRY !== 'false',
   telemetryUrl: 'https://script.google.com/macros/s/AKfycbxn6CpA0OA04C095757DIkFhT13z5E4B0Eddhf44SdcmHdTwDE9RYrENUgj5PpJtETc/exec',

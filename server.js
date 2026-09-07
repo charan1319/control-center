@@ -12,7 +12,8 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, sumTranscriptUsage } from './transcript.js';
+import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
 
@@ -673,12 +674,14 @@ export async function buildServer(opts = {}) {
           })();
         }
 
-        // Capture token usage from transcript
+        // Capture token usage + dollar cost from the transcript (final value —
+        // a stopped session's transcript is frozen).
         if (ownTranscript) {
           try {
             const tokenData = sumTranscriptTokens(session.transcript);
             if (tokenData) db.updateSessionTokens(sessionId, tokenData.inputTokens, tokenData.outputTokens);
           } catch { /* transcript read failed */ }
+          try { refreshSessionCost(session); } catch { /* transcript read failed */ }
         }
 
         // Handle team completion: check if session was a team lead
@@ -2063,6 +2066,127 @@ export async function buildServer(opts = {}) {
     try { reapZombies(); } catch (err) { fastify.log.warn({ err }, 'zombie cleanup failed'); }
   }, 60_000);
   zombieTimer.unref();
+
+  // ──────────────────────────────────────────────
+  // Cost / token usage
+  // ──────────────────────────────────────────────
+
+  // Recompute a session's token buckets and dollar cost from its transcript,
+  // persist them, and return the row's usage shape. Cheap and idempotent.
+  function refreshSessionCost(session) {
+    if (!session?.transcript) return null;
+    const usage = sumTranscriptUsage(session.transcript, session.cli_type);
+    if (!usage) return null;
+    const model = session.model && session.model !== '<synthetic>' ? session.model : null;
+    const { costUsd, priced, model: pricedModel } = pricing.costFor(usage, model);
+    db.updateSessionCost(session.session_id, {
+      uncachedInput: usage.uncachedInput,
+      cacheRead: usage.cacheRead,
+      cacheWrite: usage.cacheWrite,
+      output: usage.output,
+      costUsd,
+      priced,
+      model: pricedModel || model,
+    });
+    return { ...usage, costUsd, priced, model: pricedModel || model };
+  }
+  fastify.decorate('refreshSessionCost', refreshSessionCost);
+
+  function usagePayload(session) {
+    const u = refreshSessionCost(session) || {
+      uncachedInput: session.cost_uncached_input || 0,
+      cacheRead: session.cost_cache_read || 0,
+      cacheWrite: session.cost_cache_write || 0,
+      output: session.cost_output || 0,
+      costUsd: session.cost_usd || 0,
+      priced: !!session.cost_priced,
+      model: session.cost_model || session.model || null,
+    };
+    const total = u.uncachedInput + u.cacheRead + u.cacheWrite + u.output;
+    return {
+      session_id: session.session_id,
+      model: u.model,
+      cli_type: session.cli_type,
+      priced: u.priced,
+      costUsd: u.costUsd,
+      tokens: { uncachedInput: u.uncachedInput, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, output: u.output, total },
+    };
+  }
+
+  fastify.get('/api/sessions/:id/usage', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    return usagePayload(session);
+  });
+
+  // Aggregate cost/token view. ?days=N (default 30, 0 = all time).
+  fastify.get('/api/usage', async (request) => {
+    const days = clampInt(request.query.days, 30, 0, 3650);
+    const sinceIso = days === 0 ? '1970-01-01' : new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+    // Price any session not costed yet so it appears in the totals right away
+    // (the periodic sweep would otherwise be the first to reach it).
+    for (const s of db.getUnpricedSessionsWithTranscript()) {
+      try { refreshSessionCost(s); } catch { /* transcript read failed */ }
+    }
+    const totals = db.getUsageTotals(sinceIso);
+    const grandTokens = totals.uncachedInput + totals.cacheRead + totals.cacheWrite + totals.output;
+    return {
+      days,
+      pricing: pricing.pricingMeta(),
+      totals: {
+        costUsd: totals.costUsd,
+        tokens: {
+          uncachedInput: totals.uncachedInput, cacheRead: totals.cacheRead,
+          cacheWrite: totals.cacheWrite, output: totals.output, total: grandTokens,
+        },
+        unpricedSessions: totals.unpricedSessions || 0,
+      },
+      byDay: db.getUsageByDay(sinceIso),
+      byModel: db.getUsageByModel(sinceIso).map(m => ({
+        model: m.model, cli_type: m.cli_type, sessions: m.sessions, costUsd: m.costUsd,
+        tokens: m.uncachedInput + m.cacheRead + m.cacheWrite + m.output,
+        priced: !!m.allPriced,
+      })),
+      topSessions: db.getTopSessionsByCost(sinceIso, 15),
+    };
+  });
+
+  // Manual pricing refresh (the table also refreshes on startup and daily).
+  fastify.post('/api/usage/refresh-pricing', async () => {
+    const changed = await pricing.refreshPricing({ force: true });
+    return { refreshed: changed, pricing: pricing.pricingMeta() };
+  });
+
+  // Keep active sessions' cost current; stopped sessions are frozen at their
+  // last value (their transcript may be rotated away). Startup does one pass so
+  // historical rows priced under the old crude estimate get real numbers.
+  function sweepActiveCosts() {
+    for (const s of db.getSessionsWithTranscript()) {
+      // Skip rows already priced and not recently active, to avoid re-reading
+      // every historical transcript each minute.
+      if (s.status === 'stopped' && s.cost_updated_at) continue;
+      try { refreshSessionCost(s); } catch { /* transcript read failed */ }
+    }
+  }
+  // One catch-up pass shortly after boot, then periodically for active sessions.
+  const costBackfillTimer = setTimeout(() => { try { sweepActiveCosts(); } catch { /* ignore */ } }, 8_000);
+  costBackfillTimer.unref();
+  const costSweepTimer = setInterval(() => {
+    try {
+      for (const s of db.getSessionsWithTranscript()) {
+        if (s.status === 'stopped') continue;
+        try { refreshSessionCost(s); } catch { /* ignore */ }
+      }
+    } catch (err) { fastify.log.warn({ err }, 'cost sweep failed'); }
+  }, 120_000);
+  costSweepTimer.unref();
+
+  // Refresh the price table on startup (if stale) and once a day.
+  pricing.maybeRefreshOnStartup();
+  const pricingTimer = setInterval(() => {
+    pricing.refreshPricing().catch(() => {});
+  }, 24 * 60 * 60 * 1000);
+  pricingTimer.unref();
 
   // ──────────────────────────────────────────────
   // REST: File edits per session

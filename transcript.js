@@ -453,6 +453,93 @@ export function sumTranscriptTokens(filePath) {
 }
 
 /**
+ * Sum token usage across a transcript into disjoint billing buckets, so a
+ * cost can be computed with per-bucket rates. Returns:
+ *   { uncachedInput, cacheRead, cacheWrite, output, totalTokens }
+ * or null when the file has no usage data.
+ *
+ * The two providers account for cached input differently:
+ *  - Claude records one usage block PER assistant message, with input_tokens
+ *    (fresh), cache_creation_input_tokens and cache_read_input_tokens all
+ *    DISJOINT — so they are summed across messages.
+ *  - Codex/OpenAI records a CUMULATIVE total_token_usage per token_count event,
+ *    where input_tokens INCLUDES cached_input_tokens — so the last event is
+ *    taken and the cached part subtracted out to get fresh input.
+ */
+export function sumTranscriptUsage(filePath, cliType = 'claude') {
+  if (!filePath || !existsSync(filePath)) return null;
+  return cliType === 'codex' ? codexUsage(filePath) : claudeUsage(filePath);
+}
+
+function claudeUsage(filePath) {
+  let uncachedInput = 0, cacheRead = 0, cacheWrite = 0, output = 0, seen = false;
+  eachJsonl(filePath, (obj) => {
+    if (obj.type === 'assistant' && obj.message?.usage) {
+      const u = obj.message.usage;
+      uncachedInput += u.input_tokens || 0;
+      cacheRead += u.cache_read_input_tokens || 0;
+      cacheWrite += u.cache_creation_input_tokens || 0;
+      output += u.output_tokens || 0;
+      seen = true;
+    }
+  });
+  if (!seen) return null;
+  return { uncachedInput, cacheRead, cacheWrite, output, totalTokens: uncachedInput + cacheRead + cacheWrite + output };
+}
+
+function codexUsage(filePath) {
+  // Keep the last cumulative total we see.
+  let total = null;
+  eachJsonl(filePath, (obj) => {
+    if (obj.type === 'event_msg' && obj.payload?.type === 'token_count') {
+      const t = obj.payload?.info?.total_token_usage;
+      if (t) total = t;
+    } else if (obj.type === 'token_usage_record' && obj.payload?.total_token_usage) {
+      total = obj.payload.total_token_usage;
+    }
+  });
+  if (!total) return null;
+  const input = total.input_tokens || 0;
+  const cached = total.cached_input_tokens || 0;
+  const uncachedInput = Math.max(0, input - cached); // input_tokens includes the cached portion
+  return {
+    uncachedInput,
+    cacheRead: cached,
+    cacheWrite: total.cache_write_input_tokens || 0,
+    output: total.output_tokens || 0, // already includes reasoning_output_tokens
+    totalTokens: total.total_tokens || (uncachedInput + cached + (total.output_tokens || 0)),
+  };
+}
+
+// Stream a JSONL file in 512KB chunks, calling fn(obj) for each parseable line.
+function eachJsonl(filePath, fn) {
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const { size } = fstatSync(fd);
+      if (size === 0) return;
+      const CHUNK = 512 * 1024;
+      let leftover = '';
+      for (let offset = 0; offset < size; offset += CHUNK) {
+        const readSize = Math.min(CHUNK, size - offset);
+        const buf = Buffer.allocUnsafe(readSize);
+        readSync(fd, buf, 0, readSize, offset);
+        const lines = (leftover + buf.toString('utf8')).split('\n');
+        leftover = lines.pop() || '';
+        for (const line of lines) {
+          const t = line.trim();
+          if (!t) continue;
+          try { fn(JSON.parse(t)); } catch { /* skip malformed */ }
+        }
+      }
+      if (leftover.trim()) { try { fn(JSON.parse(leftover.trim())); } catch { /* skip */ } }
+    } finally {
+      closeSync(fd);
+    }
+  } catch { /* unreadable */ }
+}
+
+/**
  * Return the byte size of a transcript file, or 0 if it doesn't exist.
  */
 export function getTranscriptSize(filePath) {

@@ -3,6 +3,7 @@ import type {
   Todo, PulseDocument, ProjectPreset, SessionTemplate,
   ServerInfo, VersionInfo, Stats,
   Pulse, PulseEntry, TeamTemplate, TeamInstance,
+  SessionUsage, UsageSummary,
 } from './types';
 
 const BASE = '';
@@ -121,6 +122,11 @@ export const api = {
   getVersion: () => fetchJson<VersionInfo>('/api/version'),
   getStats: () => fetchJson<Stats>('/api/stats'),
   triggerUpdate: () => post<{ status: string }>('/api/update'),
+
+  // Cost / token usage
+  getUsage: (days = 30) => fetchJson<UsageSummary>(`/api/usage?days=${days}`),
+  getSessionUsage: (id: string) => fetchJson<SessionUsage>(`/api/sessions/${id}/usage`),
+  refreshPricing: () => post<{ refreshed: boolean; pricing: UsageSummary['pricing'] }>('/api/usage/refresh-pricing', undefined, 30000),
   cleanupZombies: () => post<{ cleaned: number }>('/api/sessions/cleanup-zombies'),
 
   // Snapshots & History

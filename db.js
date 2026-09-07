@@ -37,6 +37,15 @@ try { db.exec("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT DEFAULT NU
 try { db.exec("ALTER TABLE sessions ADD COLUMN last_idle_signal TEXT DEFAULT NULL"); } catch { /* already exists */ }
 try { db.exec("ALTER TABLE sessions ADD COLUMN total_input_tokens INTEGER DEFAULT 0"); } catch { /* already exists */ }
 try { db.exec("ALTER TABLE sessions ADD COLUMN total_output_tokens INTEGER DEFAULT 0"); } catch { /* already exists */ }
+// Cost accounting: disjoint token buckets + priced dollar cost per session.
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_uncached_input INTEGER DEFAULT 0"); } catch { /* already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_cache_read INTEGER DEFAULT 0"); } catch { /* already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_cache_write INTEGER DEFAULT 0"); } catch { /* already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_output INTEGER DEFAULT 0"); } catch { /* already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_usd REAL DEFAULT 0"); } catch { /* already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_priced INTEGER DEFAULT 0"); } catch { /* already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_model TEXT"); } catch { /* already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_updated_at TEXT"); } catch { /* already exists */ }
 
 db.exec(`
 
@@ -228,6 +237,19 @@ const stmts = {
 
   updateSessionTokens: db.prepare(`
     UPDATE sessions SET total_input_tokens = @input, total_output_tokens = @output WHERE session_id = @session_id
+  `),
+
+  updateSessionCost: db.prepare(`
+    UPDATE sessions SET
+      cost_uncached_input = @uncachedInput,
+      cost_cache_read = @cacheRead,
+      cost_cache_write = @cacheWrite,
+      cost_output = @output,
+      cost_usd = @costUsd,
+      cost_priced = @priced,
+      cost_model = @model,
+      cost_updated_at = datetime('now')
+    WHERE session_id = @session_id
   `),
 
   getSession: db.prepare(`
@@ -514,6 +536,91 @@ export function updateSessionTokens(session_id, inputTokens, outputTokens) {
   return stmts.updateSessionTokens.run({ session_id, input: inputTokens, output: outputTokens });
 }
 
+export function updateSessionCost(session_id, { uncachedInput, cacheRead, cacheWrite, output, costUsd, priced, model }) {
+  return stmts.updateSessionCost.run({
+    session_id,
+    uncachedInput: Math.round(uncachedInput || 0),
+    cacheRead: Math.round(cacheRead || 0),
+    cacheWrite: Math.round(cacheWrite || 0),
+    output: Math.round(output || 0),
+    costUsd: costUsd || 0,
+    priced: priced ? 1 : 0,
+    model: model || null,
+  });
+}
+
+// Sessions that could have usage to (re)compute: has a transcript path.
+export function getSessionsWithTranscript() {
+  return db.prepare(`SELECT session_id, transcript, cli_type, model, status, cost_updated_at, updated_at
+                     FROM sessions WHERE transcript IS NOT NULL AND transcript != ''`).all();
+}
+
+// Sessions with a transcript whose cost has never been computed — used to
+// price newcomers on demand so the aggregate view is correct immediately.
+export function getUnpricedSessionsWithTranscript() {
+  return db.prepare(`SELECT session_id, transcript, cli_type, model, status
+                     FROM sessions WHERE transcript IS NOT NULL AND transcript != '' AND cost_updated_at IS NULL`).all();
+}
+
+// Cost/token aggregates for the usage view. `sinceIso` bounds by created_at
+// (a session's tokens are attributed to the day it started). parent_session_id
+// rows (subagents) are excluded — their tokens are part of the parent transcript.
+export function getUsageByDay(sinceIso) {
+  return db.prepare(`
+    SELECT date(created_at) AS day,
+           COUNT(*) AS sessions,
+           COALESCE(SUM(cost_usd),0) AS costUsd,
+           COALESCE(SUM(cost_uncached_input + cost_cache_read + cost_cache_write + cost_output),0) AS tokens,
+           SUM(CASE WHEN cost_priced = 0 AND (cost_uncached_input + cost_output) > 0 THEN 1 ELSE 0 END) AS unpriced
+    FROM sessions
+    WHERE parent_session_id IS NULL AND created_at >= @since
+    GROUP BY day ORDER BY day DESC
+  `).all({ since: sinceIso });
+}
+
+export function getUsageByModel(sinceIso) {
+  return db.prepare(`
+    SELECT COALESCE(cost_model, model, 'unknown') AS model,
+           MAX(cli_type) AS cli_type,
+           COUNT(*) AS sessions,
+           COALESCE(SUM(cost_usd),0) AS costUsd,
+           COALESCE(SUM(cost_uncached_input),0) AS uncachedInput,
+           COALESCE(SUM(cost_cache_read),0) AS cacheRead,
+           COALESCE(SUM(cost_cache_write),0) AS cacheWrite,
+           COALESCE(SUM(cost_output),0) AS output,
+           MIN(cost_priced) AS allPriced
+    FROM sessions
+    WHERE parent_session_id IS NULL AND created_at >= @since
+      AND (cost_uncached_input + cost_cache_read + cost_cache_write + cost_output) > 0
+    GROUP BY COALESCE(cost_model, model, 'unknown') ORDER BY costUsd DESC
+  `).all({ since: sinceIso });
+}
+
+export function getUsageTotals(sinceIso) {
+  return db.prepare(`
+    SELECT COALESCE(SUM(cost_usd),0) AS costUsd,
+           COALESCE(SUM(cost_uncached_input),0) AS uncachedInput,
+           COALESCE(SUM(cost_cache_read),0) AS cacheRead,
+           COALESCE(SUM(cost_cache_write),0) AS cacheWrite,
+           COALESCE(SUM(cost_output),0) AS output,
+           SUM(CASE WHEN cost_priced = 0 AND (cost_uncached_input + cost_output) > 0 THEN 1 ELSE 0 END) AS unpricedSessions
+    FROM sessions
+    WHERE parent_session_id IS NULL AND created_at >= @since
+  `).get({ since: sinceIso });
+}
+
+export function getTopSessionsByCost(sinceIso, limit = 15) {
+  return db.prepare(`
+    SELECT session_id, label, project, cli_type, cost_model AS model, status, created_at,
+           cost_usd AS costUsd, cost_priced AS priced,
+           (cost_uncached_input + cost_cache_read + cost_cache_write + cost_output) AS tokens
+    FROM sessions
+    WHERE parent_session_id IS NULL AND created_at >= @since
+      AND (cost_uncached_input + cost_cache_read + cost_cache_write + cost_output) > 0
+    ORDER BY cost_usd DESC, tokens DESC LIMIT @limit
+  `).all({ since: sinceIso, limit });
+}
+
 export function updateSession(session_id, { label, tmux_target, project, auto_approve, pulse_enabled }) {
   return stmts.updateSession.run({
     session_id,
@@ -696,12 +803,19 @@ export function getStats() {
   const completionTokens = allStats['ai_completion_tokens'] ?? 0;
   const costUsd = (promptTokens * DEEPSEEK_COST_INPUT_PER_M + completionTokens * DEEPSEEK_COST_OUTPUT_PER_M) / 1_000_000;
   const avgRow = statsStmts.avgDuration.get();
-  // Aggregate session token usage and estimate API cost
+  // Aggregate session token usage and cost.
   const tokenTotals = db.prepare('SELECT COALESCE(SUM(total_input_tokens),0) as totalInput, COALESCE(SUM(total_output_tokens),0) as totalOutput FROM sessions WHERE total_input_tokens > 0').get();
-  // Default to Sonnet pricing as most common model
-  const estInput = (tokenTotals.totalInput / 1_000_000) * 3.00;
-  const estOutput = (tokenTotals.totalOutput / 1_000_000) * 15.00;
-  const estimatedCostUsd = Math.round((estInput + estOutput) * 100) / 100;
+  // Real per-model cost from the pricing table (populated by the cost sweep).
+  // Fall back to a crude Sonnet estimate only while nothing has been priced yet.
+  const costRow = db.prepare("SELECT COALESCE(SUM(cost_usd),0) AS c, COALESCE(SUM(cost_uncached_input + cost_cache_read + cost_cache_write + cost_output),0) AS t FROM sessions WHERE parent_session_id IS NULL").get();
+  let estimatedCostUsd;
+  if (costRow.c > 0) {
+    estimatedCostUsd = Math.round(costRow.c * 100) / 100;
+  } else {
+    const estInput = (tokenTotals.totalInput / 1_000_000) * 3.00;
+    const estOutput = (tokenTotals.totalOutput / 1_000_000) * 15.00;
+    estimatedCostUsd = Math.round((estInput + estOutput) * 100) / 100;
+  }
 
   return {
     totalSessions: statsStmts.totalSessions.get().n,
