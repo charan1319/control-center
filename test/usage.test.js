@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -9,7 +9,7 @@ process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
 process.env.CC_PRICING_REFRESH = 'false'; // no network; bundled fallback prices
 const { buildServer } = await import('../server.js');
-const { sumTranscriptUsage } = await import('../transcript.js');
+const { sumTranscriptUsage, readClaudeUsageDelta, readCodexUsageAbsolute } = await import('../transcript.js');
 
 // A Claude transcript: usage is per-assistant-message and disjoint.
 const claudeT = join(tmpDir, 'claude.jsonl');
@@ -45,6 +45,41 @@ describe('sumTranscriptUsage: Codex', () => {
     assert.equal(u.cacheRead, 4000);
     assert.equal(u.cacheWrite, 0);
     assert.equal(u.output, 120);
+  });
+});
+
+describe('incremental Claude reads (readClaudeUsageDelta)', () => {
+  it('reads only the appended bytes and advances the offset to the last newline', () => {
+    const f = join(tmpDir, 'grow.jsonl');
+    writeFileSync(f, JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 5, cache_read_input_tokens: 10, output_tokens: 3 } } }) + '\n');
+    const first = readClaudeUsageDelta(f, 0);
+    assert.equal(first.buckets.uncachedInput, 5);
+    assert.equal(first.buckets.output, 3);
+    assert.equal(first.offset, first.size); // consumed up to the trailing newline
+
+    // Append a second line; reading from the stored offset sees only the new one.
+    appendFileSync(f, JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 7, cache_read_input_tokens: 0, output_tokens: 2 } } }) + '\n');
+    const second = readClaudeUsageDelta(f, first.offset);
+    assert.equal(second.buckets.uncachedInput, 7);
+    assert.equal(second.buckets.output, 2);
+    assert.equal(second.offset, second.size);
+  });
+
+  it('does not consume a half-written final line', () => {
+    const f = join(tmpDir, 'partial.jsonl');
+    writeFileSync(f, JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { output_tokens: 1 } } }) + '\n' + '{"type":"assistant","message":{"usage":{"output_tokens":9');
+    const r = readClaudeUsageDelta(f, 0);
+    assert.equal(r.buckets.output, 1); // only the complete line counted
+    assert.ok(r.offset < r.size); // the partial line is left for next time
+  });
+});
+
+describe('incremental Codex reads (readCodexUsageAbsolute)', () => {
+  it('returns the last cumulative total from the tail', () => {
+    const r = readCodexUsageAbsolute(codexT);
+    assert.equal(r.buckets.uncachedInput, 1000);
+    assert.equal(r.buckets.cacheRead, 4000);
+    assert.equal(r.buckets.output, 120);
   });
 });
 
@@ -93,5 +128,16 @@ describe('usage API', () => {
     assert.ok(j.byModel.some(m => m.model === 'gpt-5-codex'));
     assert.ok(j.topSessions.length >= 2);
     assert.ok(j.pricing.modelCount >= 10);
+  });
+
+  it('re-pricing a session with an appended transcript accumulates rather than re-reads from zero', async () => {
+    // First read prices the two existing assistant lines.
+    const before = (await app.inject({ method: 'GET', url: '/api/sessions/u-claude/usage' })).json();
+    assert.equal(before.tokens.output, 130);
+    // Append a new assistant turn; the next read must ADD it, not double-count.
+    appendFileSync(claudeT, JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 20 } } }) + '\n');
+    const after = (await app.inject({ method: 'GET', url: '/api/sessions/u-claude/usage' })).json();
+    assert.equal(after.tokens.output, 150); // 130 + 20, not 300
+    assert.equal(after.tokens.uncachedInput, 111); // 110 + 1
   });
 });

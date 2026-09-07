@@ -471,34 +471,25 @@ export function sumTranscriptUsage(filePath, cliType = 'claude') {
   return cliType === 'codex' ? codexUsage(filePath) : claudeUsage(filePath);
 }
 
-function claudeUsage(filePath) {
-  let uncachedInput = 0, cacheRead = 0, cacheWrite = 0, output = 0, seen = false;
-  eachJsonl(filePath, (obj) => {
-    if (obj.type === 'assistant' && obj.message?.usage) {
-      const u = obj.message.usage;
-      uncachedInput += u.input_tokens || 0;
-      cacheRead += u.cache_read_input_tokens || 0;
-      cacheWrite += u.cache_creation_input_tokens || 0;
-      output += u.output_tokens || 0;
-      seen = true;
-    }
-  });
-  if (!seen) return null;
-  return { uncachedInput, cacheRead, cacheWrite, output, totalTokens: uncachedInput + cacheRead + cacheWrite + output };
+function addClaudeUsage(acc, obj) {
+  if (obj.type === 'assistant' && obj.message?.usage) {
+    const u = obj.message.usage;
+    acc.uncachedInput += u.input_tokens || 0;
+    acc.cacheRead += u.cache_read_input_tokens || 0;
+    acc.cacheWrite += u.cache_creation_input_tokens || 0;
+    acc.output += u.output_tokens || 0;
+    acc.seen = true;
+  }
 }
 
-function codexUsage(filePath) {
-  // Keep the last cumulative total we see.
-  let total = null;
-  eachJsonl(filePath, (obj) => {
-    if (obj.type === 'event_msg' && obj.payload?.type === 'token_count') {
-      const t = obj.payload?.info?.total_token_usage;
-      if (t) total = t;
-    } else if (obj.type === 'token_usage_record' && obj.payload?.total_token_usage) {
-      total = obj.payload.total_token_usage;
-    }
-  });
-  if (!total) return null;
+function claudeUsage(filePath) {
+  const acc = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, seen: false };
+  eachJsonl(filePath, (obj) => addClaudeUsage(acc, obj));
+  if (!acc.seen) return null;
+  return { uncachedInput: acc.uncachedInput, cacheRead: acc.cacheRead, cacheWrite: acc.cacheWrite, output: acc.output, totalTokens: acc.uncachedInput + acc.cacheRead + acc.cacheWrite + acc.output };
+}
+
+function codexTotalToBuckets(total) {
   const input = total.input_tokens || 0;
   const cached = total.cached_input_tokens || 0;
   const uncachedInput = Math.max(0, input - cached); // input_tokens includes the cached portion
@@ -509,6 +500,78 @@ function codexUsage(filePath) {
     output: total.output_tokens || 0, // already includes reasoning_output_tokens
     totalTokens: total.total_tokens || (uncachedInput + cached + (total.output_tokens || 0)),
   };
+}
+
+function lastCodexTotal(obj, prev) {
+  if (obj.type === 'event_msg' && obj.payload?.type === 'token_count' && obj.payload?.info?.total_token_usage) return obj.payload.info.total_token_usage;
+  if (obj.type === 'token_usage_record' && obj.payload?.total_token_usage) return obj.payload.total_token_usage;
+  return prev;
+}
+
+function codexUsage(filePath) {
+  let total = null;
+  eachJsonl(filePath, (obj) => { total = lastCodexTotal(obj, total); });
+  return total ? codexTotalToBuckets(total) : null;
+}
+
+// ── Incremental usage, so the cost sweep never re-reads a whole transcript ──
+// Transcripts are append-only. Claude usage is additive per line, so we read
+// only the bytes after a stored offset and add to running totals. Codex totals
+// are cumulative, so only the tail matters — we read the end of the file.
+
+const CODEX_TAIL_BYTES = 2 * 1024 * 1024;
+
+// Read Claude usage from `fromOffset` to EOF. Returns running buckets for the
+// NEW region plus `offset` advanced to the last complete newline (so a
+// half-written final line is left for next time). `size` is the file size.
+export function readClaudeUsageDelta(filePath, fromOffset = 0) {
+  const empty = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const { size } = fstatSync(fd);
+      if (size <= fromOffset) return { buckets: empty, offset: fromOffset, size };
+      const len = size - fromOffset;
+      const buf = Buffer.allocUnsafe(len);
+      readSync(fd, buf, 0, len, fromOffset);
+      const lastNl = buf.lastIndexOf(0x0a); // byte-accurate newline boundary (UTF-8 safe)
+      if (lastNl === -1) return { buckets: empty, offset: fromOffset, size }; // no complete line yet
+      const acc = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, seen: false };
+      for (const line of buf.subarray(0, lastNl).toString('utf8').split('\n')) {
+        const t = line.trim();
+        if (t) { try { addClaudeUsage(acc, JSON.parse(t)); } catch { /* skip */ } }
+      }
+      return { buckets: acc, offset: fromOffset + lastNl + 1, size };
+    } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
+// Read the last cumulative Codex total from the file tail. Falls back to a full
+// scan only if the tail holds no token_count event.
+export function readCodexUsageAbsolute(filePath) {
+  try {
+    const fd = openSync(filePath, 'r');
+    let size;
+    try {
+      size = fstatSync(fd).size;
+      if (size === 0) return null;
+      const start = Math.max(0, size - CODEX_TAIL_BYTES);
+      const buf = Buffer.allocUnsafe(size - start);
+      readSync(fd, buf, 0, size - start, start);
+      let text = buf.toString('utf8');
+      if (start > 0) { const nl = text.indexOf('\n'); if (nl !== -1) text = text.slice(nl + 1); } // drop partial first line
+      let total = null;
+      for (const line of text.split('\n')) {
+        const t = line.trim();
+        if (!t) continue;
+        try { total = lastCodexTotal(JSON.parse(t), total); } catch { /* skip */ }
+      }
+      if (total) return { buckets: codexTotalToBuckets(total), size };
+    } finally { closeSync(fd); }
+    // Tail had no token_count (rare): fall back to a full scan.
+    const full = codexUsage(filePath);
+    return full ? { buckets: full, size } : null;
+  } catch { return null; }
 }
 
 // Stream a JSONL file in 512KB chunks, calling fn(obj) for each parseable line.

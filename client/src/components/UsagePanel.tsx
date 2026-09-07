@@ -43,9 +43,10 @@ function fmtAgo(iso: string | null): string {
 }
 
 function fmtDay(day: string): string {
-  const d = new Date(day + 'T00:00:00');
+  // The server groups by UTC date; render the same calendar day (no TZ shift).
+  const d = new Date(day + 'T00:00:00Z');
   if (Number.isNaN(d.getTime())) return day;
-  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
 export function UsagePanel({ onClose, onSelectSession }: UsagePanelProps) {
@@ -132,7 +133,7 @@ export function UsagePanel({ onClose, onSelectSession }: UsagePanelProps) {
           {data.totals.unpricedSessions > 0 && (
             <div className="usage-warn" role="status">
               {data.totals.unpricedSessions} session{data.totals.unpricedSessions === 1 ? '' : 's'} use a model with no
-              known price and are not counted. Add rates in <code>data/pricing-overrides.json</code>.
+              known price: their tokens are counted but their cost is not. Add rates in <code>data/pricing-overrides.json</code>.
             </div>
           )}
 

@@ -12,7 +12,7 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, sumTranscriptUsage } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute } from './transcript.js';
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
@@ -2071,24 +2071,60 @@ export async function buildServer(opts = {}) {
   // Cost / token usage
   // ──────────────────────────────────────────────
 
-  // Recompute a session's token buckets and dollar cost from its transcript,
-  // persist them, and return the row's usage shape. Cheap and idempotent.
-  function refreshSessionCost(session) {
-    if (!session?.transcript) return null;
-    const usage = sumTranscriptUsage(session.transcript, session.cli_type);
-    if (!usage) return null;
+  // Recompute a session's token buckets and dollar cost from its transcript and
+  // persist them. Incremental and idempotent: transcripts are append-only, so
+  // Claude usage is summed only over bytes added since last time, and Codex's
+  // cumulative total is read from the file tail — a large transcript is never
+  // re-read whole, keeping this off the event-loop hot path.
+  function refreshSessionCost(sessionLike) {
+    if (!sessionLike?.session_id) return null;
+    const session = db.getSession(sessionLike.session_id) || sessionLike;
+    if (!session.transcript) return null;
+    if (session.parent_session_id) return null; // subagent tokens are part of the parent transcript
+    let size;
+    try { size = statSync(session.transcript).size; } catch { return null; }
     const model = session.model && session.model !== '<synthetic>' ? session.model : null;
-    const { costUsd, priced, model: pricedModel } = pricing.costFor(usage, model);
-    db.updateSessionCost(session.session_id, {
-      uncachedInput: usage.uncachedInput,
-      cacheRead: usage.cacheRead,
-      cacheWrite: usage.cacheWrite,
-      output: usage.output,
-      costUsd,
-      priced,
-      model: pricedModel || model,
-    });
-    return { ...usage, costUsd, priced, model: pricedModel || model };
+
+    // Nothing appended since we last read it → recompute cost from stored
+    // buckets only (in case prices changed), no file read.
+    const priorTotal = (session.cost_uncached_input || 0) + (session.cost_cache_read || 0) + (session.cost_cache_write || 0) + (session.cost_output || 0);
+    if (session.cost_updated_at && size === (session.cost_src_size || 0) && priorTotal > 0) {
+      const buckets = {
+        uncachedInput: session.cost_uncached_input, cacheRead: session.cost_cache_read,
+        cacheWrite: session.cost_cache_write, output: session.cost_output,
+      };
+      const { costUsd, priced, model: pricedModel } = pricing.costFor(buckets, model);
+      db.updateSessionCost(session.session_id, { ...buckets, costUsd, priced, model: pricedModel || model, srcOffset: session.cost_src_offset || 0, srcSize: size });
+      return { ...buckets, totalTokens: priorTotal, costUsd, priced, model: pricedModel || model };
+    }
+
+    let buckets, offset;
+    if (session.cli_type === 'codex') {
+      const r = readCodexUsageAbsolute(session.transcript); // cumulative → absolute from the tail
+      if (!r) return null;
+      buckets = r.buckets;
+      offset = r.size;
+    } else {
+      // A shrunk file means it was rotated/truncated — restart from zero.
+      const from = size < (session.cost_src_offset || 0) ? 0 : (session.cost_src_offset || 0);
+      const base = from === 0
+        ? { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
+        : { uncachedInput: session.cost_uncached_input || 0, cacheRead: session.cost_cache_read || 0, cacheWrite: session.cost_cache_write || 0, output: session.cost_output || 0 };
+      const delta = readClaudeUsageDelta(session.transcript, from);
+      if (!delta) return null;
+      buckets = {
+        uncachedInput: base.uncachedInput + delta.buckets.uncachedInput,
+        cacheRead: base.cacheRead + delta.buckets.cacheRead,
+        cacheWrite: base.cacheWrite + delta.buckets.cacheWrite,
+        output: base.output + delta.buckets.output,
+      };
+      offset = delta.offset;
+    }
+    const total = buckets.uncachedInput + buckets.cacheRead + buckets.cacheWrite + buckets.output;
+    if (total === 0) return null;
+    const { costUsd, priced, model: pricedModel } = pricing.costFor(buckets, model);
+    db.updateSessionCost(session.session_id, { ...buckets, costUsd, priced, model: pricedModel || model, srcOffset: offset, srcSize: size });
+    return { ...buckets, totalTokens: total, costUsd, priced, model: pricedModel || model };
   }
   fastify.decorate('refreshSessionCost', refreshSessionCost);
 
@@ -2124,10 +2160,9 @@ export async function buildServer(opts = {}) {
     const days = clampInt(request.query.days, 30, 0, 3650);
     const sinceIso = days === 0 ? '1970-01-01' : new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
     // Price any session not costed yet so it appears in the totals right away
-    // (the periodic sweep would otherwise be the first to reach it).
-    for (const s of db.getUnpricedSessionsWithTranscript()) {
-      try { refreshSessionCost(s); } catch { /* transcript read failed */ }
-    }
+    // (the periodic sweep would otherwise be the first to reach it), yielding
+    // between files so a first-open of many large transcripts never blocks.
+    await priceSessionsSpread(db.getUnpricedSessionsWithTranscript());
     const totals = db.getUsageTotals(sinceIso);
     const grandTokens = totals.uncachedInput + totals.cacheRead + totals.cacheWrite + totals.output;
     return {
@@ -2157,27 +2192,27 @@ export async function buildServer(opts = {}) {
     return { refreshed: changed, pricing: pricing.pricingMeta() };
   });
 
-  // Keep active sessions' cost current; stopped sessions are frozen at their
-  // last value (their transcript may be rotated away). Startup does one pass so
-  // historical rows priced under the old crude estimate get real numbers.
-  function sweepActiveCosts() {
-    for (const s of db.getSessionsWithTranscript()) {
-      // Skip rows already priced and not recently active, to avoid re-reading
-      // every historical transcript each minute.
-      if (s.status === 'stopped' && s.cost_updated_at) continue;
+  // Price a list of sessions one at a time, yielding to the event loop between
+  // each so no single tick reads many transcripts. The incremental reader makes
+  // each step cheap after the first pass (only appended bytes are parsed).
+  async function priceSessionsSpread(rows) {
+    for (const s of rows) {
       try { refreshSessionCost(s); } catch { /* transcript read failed */ }
+      await new Promise(resolve => setImmediate(resolve));
     }
   }
-  // One catch-up pass shortly after boot, then periodically for active sessions.
-  const costBackfillTimer = setTimeout(() => { try { sweepActiveCosts(); } catch { /* ignore */ } }, 8_000);
+
+  // One catch-up pass shortly after boot (historical rows priced under the old
+  // crude estimate, or never priced, get real numbers), then periodically for
+  // active sessions. Stopped sessions are frozen — their transcript may rotate.
+  const costBackfillTimer = setTimeout(() => {
+    priceSessionsSpread(db.getSessionsWithTranscript().filter(s => s.status !== 'stopped' || !s.cost_updated_at))
+      .catch(err => fastify.log.warn({ err }, 'cost backfill failed'));
+  }, 8_000);
   costBackfillTimer.unref();
   const costSweepTimer = setInterval(() => {
-    try {
-      for (const s of db.getSessionsWithTranscript()) {
-        if (s.status === 'stopped') continue;
-        try { refreshSessionCost(s); } catch { /* ignore */ }
-      }
-    } catch (err) { fastify.log.warn({ err }, 'cost sweep failed'); }
+    priceSessionsSpread(db.getSessionsWithTranscript().filter(s => s.status !== 'stopped'))
+      .catch(err => fastify.log.warn({ err }, 'cost sweep failed'));
   }, 120_000);
   costSweepTimer.unref();
 

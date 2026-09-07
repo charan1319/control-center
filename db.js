@@ -46,6 +46,11 @@ try { db.exec("ALTER TABLE sessions ADD COLUMN cost_usd REAL DEFAULT 0"); } catc
 try { db.exec("ALTER TABLE sessions ADD COLUMN cost_priced INTEGER DEFAULT 0"); } catch { /* already exists */ }
 try { db.exec("ALTER TABLE sessions ADD COLUMN cost_model TEXT"); } catch { /* already exists */ }
 try { db.exec("ALTER TABLE sessions ADD COLUMN cost_updated_at TEXT"); } catch { /* already exists */ }
+// Incremental accounting: how many transcript bytes are already summed into the
+// buckets above, and the file size at that point (append-only, so unchanged
+// size means nothing new to read).
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_src_offset INTEGER DEFAULT 0"); } catch { /* already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_src_size INTEGER DEFAULT 0"); } catch { /* already exists */ }
 
 db.exec(`
 
@@ -248,6 +253,8 @@ const stmts = {
       cost_usd = @costUsd,
       cost_priced = @priced,
       cost_model = @model,
+      cost_src_offset = @srcOffset,
+      cost_src_size = @srcSize,
       cost_updated_at = datetime('now')
     WHERE session_id = @session_id
   `),
@@ -536,7 +543,7 @@ export function updateSessionTokens(session_id, inputTokens, outputTokens) {
   return stmts.updateSessionTokens.run({ session_id, input: inputTokens, output: outputTokens });
 }
 
-export function updateSessionCost(session_id, { uncachedInput, cacheRead, cacheWrite, output, costUsd, priced, model }) {
+export function updateSessionCost(session_id, { uncachedInput, cacheRead, cacheWrite, output, costUsd, priced, model, srcOffset, srcSize }) {
   return stmts.updateSessionCost.run({
     session_id,
     uncachedInput: Math.round(uncachedInput || 0),
@@ -546,20 +553,23 @@ export function updateSessionCost(session_id, { uncachedInput, cacheRead, cacheW
     costUsd: costUsd || 0,
     priced: priced ? 1 : 0,
     model: model || null,
+    srcOffset: Math.round(srcOffset || 0),
+    srcSize: Math.round(srcSize || 0),
   });
 }
 
-// Sessions that could have usage to (re)compute: has a transcript path.
+// Sessions that could have usage to (re)compute: an own transcript path (not a
+// subagent, whose tokens are part of the parent transcript).
 export function getSessionsWithTranscript() {
-  return db.prepare(`SELECT session_id, transcript, cli_type, model, status, cost_updated_at, updated_at
-                     FROM sessions WHERE transcript IS NOT NULL AND transcript != ''`).all();
+  return db.prepare(`SELECT session_id, transcript, cli_type, model, status, cost_updated_at, cost_src_size, updated_at
+                     FROM sessions WHERE transcript IS NOT NULL AND transcript != '' AND parent_session_id IS NULL`).all();
 }
 
 // Sessions with a transcript whose cost has never been computed — used to
 // price newcomers on demand so the aggregate view is correct immediately.
 export function getUnpricedSessionsWithTranscript() {
   return db.prepare(`SELECT session_id, transcript, cli_type, model, status
-                     FROM sessions WHERE transcript IS NOT NULL AND transcript != '' AND cost_updated_at IS NULL`).all();
+                     FROM sessions WHERE transcript IS NOT NULL AND transcript != '' AND parent_session_id IS NULL AND cost_updated_at IS NULL`).all();
 }
 
 // Cost/token aggregates for the usage view. `sinceIso` bounds by created_at
