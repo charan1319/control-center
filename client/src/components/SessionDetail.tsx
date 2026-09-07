@@ -77,6 +77,14 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
     }
   }, [session.session_id, showToast]);
 
+  const handleCompactThresholdChange = useCallback(async (value: number) => {
+    try {
+      await api.patchSession(session.session_id, { compact_threshold: value });
+    } catch {
+      showToast('Failed to update auto-compact', 'error');
+    }
+  }, [session.session_id, showToast]);
+
   const handleWsReady = useCallback((ws: WebSocket | null) => {
     terminalWsRef.current = ws;
     forceUpdate(n => n + 1);
@@ -153,6 +161,21 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
             <option value={0}>Manual</option>
             <option value={2}>Read-only</option>
             <option value={1}>Full auto</option>
+          </select>
+        )}
+        {session.cli_type === 'codex' && session.status !== 'stopped' && (
+          <select
+            className="sd-auto-approve"
+            value={session.compact_threshold ?? 0}
+            onChange={e => handleCompactThresholdChange(Number(e.target.value))}
+            title="Auto-compact when context reaches this level (sends /compact)"
+            aria-label="Auto-compact threshold"
+          >
+            <option value={0}>No auto-compact</option>
+            <option value={60}>Compact at 60%</option>
+            <option value={70}>Compact at 70%</option>
+            <option value={80}>Compact at 80%</option>
+            <option value={90}>Compact at 90%</option>
           </select>
         )}
         {contextUsage && (

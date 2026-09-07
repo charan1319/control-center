@@ -48,6 +48,22 @@ const config = {
   pricingRefreshEnabled: process.env.CC_PRICING_REFRESH !== 'false',
   pricingUrl: process.env.CC_PRICING_URL || 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json',
 
+  // Auto-compaction to fight context rot.
+  // Claude: the auto-compact window passed to launched sessions as
+  //   `claude --autocompact <tokens>` ('auto' = the model default, or 100k–1M).
+  claudeAutocompact: (() => {
+    const v = (process.env.CC_CLAUDE_AUTOCOMPACT || 'auto').trim().toLowerCase();
+    if (v === 'auto' || v === '') return 'auto';
+    const n = parseInt(v, 10);
+    return Number.isInteger(n) && n >= 100_000 && n <= 1_000_000 ? n : 'auto';
+  })(),
+  // Codex has no window flag, so the server sends `/compact` to a launched
+  // Codex session when its context passes this percent (0 = off, max 95).
+  codexCompactAt: (() => {
+    const n = parseInt(process.env.CC_CODEX_COMPACT_AT || '0', 10);
+    return Number.isInteger(n) && n >= 0 && n <= 95 ? n : 0;
+  })(),
+
   // Usage stats — disable with CC_TELEMETRY=false in .env
   telemetryEnabled: process.env.CC_TELEMETRY !== 'false',
   telemetryUrl: 'https://script.google.com/macros/s/AKfycbxn6CpA0OA04C095757DIkFhT13z5E4B0Eddhf44SdcmHdTwDE9RYrENUgj5PpJtETc/exec',

@@ -390,7 +390,7 @@ function tmuxNewSession(args, { quiet = false } = {}) {
  * timer instead could land the prompt in a bare shell if the CLI had failed to
  * start, where every line would run as a command.
  */
-export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [] }) {
+export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [], autocompact }) {
   // Skip names claimed by live tmux sessions AND names still registered to
   // non-stopped DB sessions (reservedNames) — after a reboot wipes the tmux
   // server, numbering would otherwise restart at 0 and reuse a dead session's
@@ -438,8 +438,15 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
       }
       break;
     case 'claude':
-    default:
+    default: {
       cliCmd = 'claude';
+      // Force compaction earlier than the model default by setting the
+      // auto-compact window (tokens). 'auto'/undefined leaves the default.
+      const window = autocompact ?? config.claudeAutocompact;
+      if (typeof window === 'number' && window >= 100_000 && window <= 1_000_000) {
+        cliCmd = `claude --autocompact ${window}`;
+      }
+    }
   }
   execFileSync('tmux', ['send-keys', '-t', exactTarget(sessionName), cliCmd, 'Enter'], { timeout: TMUX_TIMEOUT_MS });
 

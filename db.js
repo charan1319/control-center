@@ -51,6 +51,8 @@ try { db.exec("ALTER TABLE sessions ADD COLUMN cost_updated_at TEXT"); } catch {
 // size means nothing new to read).
 try { db.exec("ALTER TABLE sessions ADD COLUMN cost_src_offset INTEGER DEFAULT 0"); } catch { /* already exists */ }
 try { db.exec("ALTER TABLE sessions ADD COLUMN cost_src_size INTEGER DEFAULT 0"); } catch { /* already exists */ }
+// Codex auto-compact: send /compact when context reaches this percent (NULL = use the global default, 0 = off).
+try { db.exec("ALTER TABLE sessions ADD COLUMN compact_threshold INTEGER DEFAULT NULL"); } catch { /* already exists */ }
 
 db.exec(`
 
@@ -236,6 +238,7 @@ const stmts = {
       project = COALESCE(@project, project),
       auto_approve = COALESCE(@auto_approve, auto_approve),
       pulse_enabled = COALESCE(@pulse_enabled, pulse_enabled),
+      compact_threshold = COALESCE(@compact_threshold, compact_threshold),
       updated_at = datetime('now')
     WHERE session_id = @session_id
   `),
@@ -631,7 +634,7 @@ export function getTopSessionsByCost(sinceIso, limit = 15) {
   `).all({ since: sinceIso, limit });
 }
 
-export function updateSession(session_id, { label, tmux_target, project, auto_approve, pulse_enabled }) {
+export function updateSession(session_id, { label, tmux_target, project, auto_approve, pulse_enabled, compact_threshold }) {
   return stmts.updateSession.run({
     session_id,
     label: label ?? null,
@@ -639,6 +642,7 @@ export function updateSession(session_id, { label, tmux_target, project, auto_ap
     project: project ?? null,
     auto_approve: auto_approve ?? null,
     pulse_enabled: pulse_enabled ?? null,
+    compact_threshold: compact_threshold ?? null,
   });
 }
 

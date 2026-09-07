@@ -100,6 +100,13 @@
   letter-spacing: 0.04em;
 }
 
+.modal-hint {
+  font-weight: 400;
+  color: var(--color-muted);
+  text-transform: none;
+  letter-spacing: normal;
+}
+
 .modal-input,
 .modal-textarea,
 .modal-select {

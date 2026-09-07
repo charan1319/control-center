@@ -25,6 +25,8 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
   const [initialPrompt, setInitialPrompt] = useState('');
   const [autoApprove, setAutoApprove] = useState(1);
   const [cliType, setCliType] = useState('claude');
+  const [autocompact, setAutocompact] = useState<string>('auto'); // Claude window: 'auto' or a token count
+  const [compactAt, setCompactAt] = useState(0);                  // Codex: compact at this context percent (0 = off)
   const [templateId, setTemplateId] = useState('');
   const [launching, setLaunching] = useState(false);
 
@@ -118,6 +120,8 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
         initialPrompt: initialPrompt.trim() || undefined,
         project: resolvedProject || project.trim() || undefined,
         cli_type: cliType,
+        autocompact: cliType === 'claude' && autocompact !== 'auto' ? Number(autocompact) : undefined,
+        compactAt: cliType === 'codex' && compactAt > 0 ? compactAt : undefined,
       });
       showToast(`Session "${label.trim()}" launched`, 'success');
       // Reset form
@@ -127,6 +131,8 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
       setProject(projects.length > 0 ? projects[0].name : '');
       setInitialPrompt('');
       setAutoApprove(1);
+      setAutocompact('auto');
+      setCompactAt(0);
       setTemplateId('');
       onClose();
     } catch (err) {
@@ -134,7 +140,7 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
     } finally {
       setLaunching(false);
     }
-  }, [label, cwdPreset, cwdCustom, projects, project, initialPrompt, cliType, onClose, showToast]);
+  }, [label, cwdPreset, cwdCustom, projects, project, initialPrompt, cliType, autocompact, compactAt, onClose, showToast]);
 
   if (!isOpen) return null;
 
@@ -272,6 +278,47 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
               </select>
             </div>
           </div>
+
+          {cliType === 'claude' && (
+            <div className="modal-field">
+              <label className="modal-label" htmlFor="ns-autocompact">
+                Auto-compact window
+                <span className="modal-hint"> — compact earlier to keep context fresh</span>
+              </label>
+              <select
+                id="ns-autocompact"
+                className="modal-select"
+                value={autocompact}
+                onChange={e => setAutocompact(e.target.value)}
+              >
+                <option value="auto">Model default</option>
+                <option value="100000">100k tokens (most aggressive)</option>
+                <option value="150000">150k tokens</option>
+                <option value="200000">200k tokens</option>
+                <option value="300000">300k tokens</option>
+              </select>
+            </div>
+          )}
+          {cliType === 'codex' && (
+            <div className="modal-field">
+              <label className="modal-label" htmlFor="ns-compactat">
+                Auto-compact at
+                <span className="modal-hint"> — dashboard sends /compact at this context level</span>
+              </label>
+              <select
+                id="ns-compactat"
+                className="modal-select"
+                value={compactAt}
+                onChange={e => setCompactAt(Number(e.target.value))}
+              >
+                <option value={0}>Off</option>
+                <option value={60}>60% of context</option>
+                <option value={70}>70% of context</option>
+                <option value={80}>80% of context</option>
+                <option value={90}>90% of context</option>
+              </select>
+            </div>
+          )}
 
         </div>
 

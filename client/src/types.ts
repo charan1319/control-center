@@ -27,6 +27,8 @@ export interface Session {
   // Pulse evolution additions
   parent_session_id?: string | null;
   last_idle_signal?: string | null;
+  // Codex auto-compact: send /compact at this context percent (null = default, 0 = off)
+  compact_threshold?: number | null;
 }
 
 export interface SessionEvent {

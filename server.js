@@ -377,6 +377,22 @@ export function parseCodexPrompt(screen) {
   return { tool_name, tool_input };
 }
 
+// Decide whether to send /compact to a Codex session. Pure so it can be tested.
+//   pct        — current context fill percent (used / window * 100)
+//   threshold  — the session's compact-at percent (0/undefined = disabled)
+//   idle       — the composer is showing ("Ask Codex to do anything")
+//   busy       — a turn is running ("… to interrupt" on screen)
+//   hasPrompt  — an approval/onboarding dialog is up (handled elsewhere)
+//   armed      — false after we compacted, until context falls well below the
+//                threshold again (hysteresis stops repeated compaction).
+// Returns { compact, armed } — the caller persists `armed` per session.
+export function codexCompactDecision({ pct, threshold, idle, busy, hasPrompt, armed }) {
+  if (!threshold || threshold <= 0 || pct == null) return { compact: false, armed: true };
+  if (pct < threshold - 10) return { compact: false, armed: true }; // re-arm after a drop (e.g. post-compaction)
+  if (armed && pct >= threshold && idle && !busy && !hasPrompt) return { compact: true, armed: false };
+  return { compact: false, armed };
+}
+
 // ──────────────────────────────────────────────
 // Hook ingest rate limiter (no extra dependency)
 // 120 requests per minute per IP — allows burst from active sessions
@@ -1595,7 +1611,7 @@ export async function buildServer(opts = {}) {
   });
 
   fastify.patch('/api/sessions/:id', async (request, reply) => {
-    const { label, tmux_target, project, pulse_enabled, auto_approve } = request.body || {};
+    const { label, tmux_target, project, pulse_enabled, auto_approve, compact_threshold } = request.body || {};
     if (label !== undefined && (typeof label !== 'string' || label.length > 256)) {
       return reply.status(400).send({ error: 'Label must be a string under 256 characters' });
     }
@@ -1611,9 +1627,12 @@ export async function buildServer(opts = {}) {
     if (auto_approve !== undefined && ![0, 1, 2].includes(auto_approve)) {
       return reply.status(400).send({ error: 'auto_approve must be 0 (manual), 1 (full), or 2 (read-only)' });
     }
+    if (compact_threshold !== undefined && compact_threshold !== null && (!Number.isInteger(compact_threshold) || compact_threshold < 0 || compact_threshold > 95)) {
+      return reply.status(400).send({ error: 'compact_threshold must be an integer 0-95, or null' });
+    }
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
-    db.updateSession(request.params.id, { label, tmux_target, project, pulse_enabled, auto_approve });
+    db.updateSession(request.params.id, { label, tmux_target, project, pulse_enabled, auto_approve, compact_threshold });
 
     // Pulse membership bridging: toggling pulse_enabled also subscribes/unsubscribes from main pulse
     if (pulse_enabled !== undefined) {
@@ -1642,7 +1661,7 @@ export async function buildServer(opts = {}) {
   // ──────────────────────────────────────────────
 
   fastify.post('/api/sessions/launch', async (request, reply) => {
-    const { label, cwd, initialPrompt, project, autoApprove, cli_type } = request.body || {};
+    const { label, cwd, initialPrompt, project, autoApprove, cli_type, autocompact, compactAt } = request.body || {};
 
     // Input validation
     if (label && (typeof label !== 'string' || label.length > 256)) {
@@ -1663,6 +1682,18 @@ export async function buildServer(opts = {}) {
     if (cli_type && !['claude', 'gemini', 'codex'].includes(cli_type)) {
       return reply.status(400).send({ error: "cli_type must be 'claude', 'gemini', or 'codex'" });
     }
+    // Claude auto-compact window: 'auto' or 100k–1M tokens.
+    let autocompactWindow;
+    if (autocompact !== undefined && autocompact !== null && autocompact !== 'auto') {
+      autocompactWindow = typeof autocompact === 'number' ? autocompact : parseInt(autocompact, 10);
+      if (!Number.isInteger(autocompactWindow) || autocompactWindow < 100_000 || autocompactWindow > 1_000_000) {
+        return reply.status(400).send({ error: "autocompact must be 'auto' or a token count from 100000 to 1000000" });
+      }
+    }
+    // Codex auto-compact threshold percent.
+    if (compactAt !== undefined && compactAt !== null && (!Number.isInteger(compactAt) || compactAt < 0 || compactAt > 95)) {
+      return reply.status(400).send({ error: 'compactAt must be an integer 0-95' });
+    }
 
     try {
       // Inject pulse context into the prompt if a project is specified
@@ -1679,6 +1710,7 @@ export async function buildServer(opts = {}) {
         initialPrompt: promptWithPulse,
         cli_type: cli_type || 'claude',
         reservedNames: db.getReservedTmuxTargets(),
+        autocompact: autocompactWindow, // Claude only; undefined leaves the config default
       });
 
       // Start headless PTY capture immediately so scrollback is captured from session start
@@ -1702,6 +1734,7 @@ export async function buildServer(opts = {}) {
           label: label || `${hostname()}:${basename(sessionCwd)}`,
           project: project || undefined,
           auto_approve: autoApproveDbVal,
+          compact_threshold: compactAt !== undefined ? compactAt : undefined,
         });
 
         // Watch for the transcript file to appear in ~/.codex/sessions/
@@ -3077,6 +3110,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
   // screen (answered in the terminal or via Grant) clear the wait.
   // ──────────────────────────────────────────────
   const codexPrompts = new Map(); // session_id → key of the prompt currently on screen
+  const codexCompactArmed = new Map(); // session_id → whether an auto-/compact may fire
   function pollCodexPrompts() {
     for (const s of db.getActiveSessions()) {
       if (s.cli_type !== 'codex' || !s.tmux_target) continue;
@@ -3127,6 +3161,27 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
           db.updateStatus(s.session_id, 'active');
           db.clearPendingPermission(s.session_id);
           broadcastSessionUpdate(db.getSession(s.session_id));
+        }
+      }
+
+      // Option 2: auto-compact Codex by sending /compact at a context threshold.
+      const threshold = s.compact_threshold ?? config.codexCompactAt;
+      if (threshold > 0) {
+        const usage = s.transcript ? readContextUsage(s.transcript, s.model) : null;
+        const pct = usage?.contextWindow ? (usage.used / usage.contextWindow) * 100 : null;
+        const idle = /Ask Codex to do anything/.test(screen);
+        const busy = /to interrupt/.test(screen);
+        const { compact, armed } = codexCompactDecision({
+          pct, threshold, idle, busy, hasPrompt: !!key, armed: codexCompactArmed.get(s.session_id) ?? true,
+        });
+        codexCompactArmed.set(s.session_id, armed);
+        if (compact) {
+          try {
+            const target = ptyManager.exactTarget(s.tmux_target);
+            execFileSync('tmux', ['send-keys', '-t', target, '-l', '/compact'], { timeout: 5_000 });
+            execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 5_000 });
+            fastify.log.info({ session_id: s.session_id, pct: Math.round(pct), threshold }, 'sent /compact to Codex');
+          } catch { /* pane gone */ }
         }
       }
     }

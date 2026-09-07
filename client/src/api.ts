@@ -72,9 +72,9 @@ export const api = {
   // Sessions
   getSessions: () => fetchJson<Session[]>('/api/sessions'),
   getSession: (id: string) => fetchJson<Session>(`/api/sessions/${id}`),
-  patchSession: (id: string, data: Partial<Pick<Session, 'label' | 'tmux_target' | 'project' | 'pulse_enabled' | 'auto_approve'>>) =>
+  patchSession: (id: string, data: Partial<Pick<Session, 'label' | 'tmux_target' | 'project' | 'pulse_enabled' | 'auto_approve' | 'compact_threshold'>>) =>
     patch<Session>(`/api/sessions/${id}`, data),
-  launchSession: (data: { label?: string; cwd?: string; initialPrompt?: string; project?: string; cli_type?: string }) =>
+  launchSession: (data: { label?: string; cwd?: string; initialPrompt?: string; project?: string; cli_type?: string; autocompact?: number | 'auto'; compactAt?: number }) =>
     post<{ success: boolean; tmux_target: string }>('/api/sessions/launch', data),
   sendInput: (id: string, text: string) =>
     post<{ ok: boolean }>(`/api/sessions/${id}/input`, { text }),
