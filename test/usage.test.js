@@ -9,14 +9,25 @@ process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
 process.env.CC_PRICING_REFRESH = 'false'; // no network; bundled fallback prices
 const { buildServer } = await import('../server.js');
-const { sumTranscriptUsage, readClaudeUsageDelta, readCodexUsageAbsolute } = await import('../transcript.js');
+const { sumTranscriptUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readContextUsage } = await import('../transcript.js');
 
 // A Claude transcript: usage is per-assistant-message and disjoint.
 const claudeT = join(tmpDir, 'claude.jsonl');
 writeFileSync(claudeT, [
   JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' }, timestamp: '2026-09-01T00:00:00Z' }),
-  JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 100, cache_creation_input_tokens: 200, cache_read_input_tokens: 1000, output_tokens: 50 } }, timestamp: '2026-09-01T00:00:01Z' }),
-  JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 1500, output_tokens: 80 } }, timestamp: '2026-09-01T00:00:02Z' }),
+  JSON.stringify({ type: 'assistant', message: { id: 'msg_1', role: 'assistant', usage: { input_tokens: 100, cache_creation_input_tokens: 200, cache_read_input_tokens: 1000, output_tokens: 50 } }, timestamp: '2026-09-01T00:00:01Z' }),
+  JSON.stringify({ type: 'assistant', message: { id: 'msg_2', role: 'assistant', usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 1500, output_tokens: 80 } }, timestamp: '2026-09-01T00:00:02Z' }),
+].join('\n') + '\n');
+
+// Real Claude Code transcripts write one line PER CONTENT BLOCK of a response
+// (text, tool_use, thinking), each repeating the same message.id and the same
+// usage block. Those lines must be counted once.
+const dupUsage = { input_tokens: 10, cache_creation_input_tokens: 20, cache_read_input_tokens: 300, output_tokens: 40 };
+const dupT = join(tmpDir, 'dup.jsonl');
+writeFileSync(dupT, [
+  JSON.stringify({ type: 'assistant', message: { id: 'msg_A', role: 'assistant', content: [{ type: 'text', text: 'plan' }], usage: dupUsage }, requestId: 'req_A' }),
+  JSON.stringify({ type: 'assistant', message: { id: 'msg_A', role: 'assistant', content: [{ type: 'tool_use', name: 'Read' }], usage: dupUsage }, requestId: 'req_A' }),
+  JSON.stringify({ type: 'assistant', message: { id: 'msg_B', role: 'assistant', usage: { input_tokens: 1, output_tokens: 2 } } }),
 ].join('\n') + '\n');
 
 // A Codex rollout: token_count events carry a CUMULATIVE total_token_usage
@@ -37,6 +48,19 @@ describe('sumTranscriptUsage: Claude', () => {
   });
 });
 
+describe('sumTranscriptUsage: Claude content-block lines', () => {
+  it('counts a message once although each of its content-block lines repeats the usage', () => {
+    const u = sumTranscriptUsage(dupT, 'claude');
+    assert.deepEqual(
+      { uncachedInput: u.uncachedInput, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, output: u.output },
+      { uncachedInput: 11, cacheRead: 300, cacheWrite: 20, output: 42 }
+    );
+  });
+  it('sumTranscriptTokens (session stats) applies the same rule', () => {
+    assert.deepEqual(sumTranscriptTokens(dupT), { inputTokens: 331, outputTokens: 42 });
+  });
+});
+
 describe('sumTranscriptUsage: Codex', () => {
   it('takes the last cumulative total and separates cached from fresh input', () => {
     const u = sumTranscriptUsage(codexT, 'codex');
@@ -45,6 +69,32 @@ describe('sumTranscriptUsage: Codex', () => {
     assert.equal(u.cacheRead, 4000);
     assert.equal(u.cacheWrite, 0);
     assert.equal(u.output, 120);
+  });
+  it('keeps the last real total when an out-of-context error emits a zeroed usage block', () => {
+    // Seen in a real rollout: the "ran out of room in the context window" error
+    // is followed by a token_count whose usage is all zero (total_tokens = the window).
+    const f = join(tmpDir, 'codex-err.jsonl');
+    writeFileSync(f, [
+      JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 600, output_tokens: 40, total_tokens: 1040 }, model_context_window: 258400 } } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 258400 }, model_context_window: 258400 } } }),
+    ].join('\n') + '\n');
+    const r = readCodexUsageAbsolute(f);
+    assert.equal(r.buckets.uncachedInput, 400);
+    assert.equal(r.buckets.output, 40);
+    assert.equal(sumTranscriptUsage(f, 'codex').output, 40);
+  });
+});
+
+describe('readContextUsage (context meter)', () => {
+  it('ignores Claude Code synthetic error lines, which carry an all-zero usage block', () => {
+    const f = join(tmpDir, 'ctx.jsonl');
+    writeFileSync(f, [
+      JSON.stringify({ type: 'assistant', message: { id: 'm1', model: 'claude-sonnet-4-6', usage: { input_tokens: 100, cache_read_input_tokens: 5000, output_tokens: 10 } } }),
+      JSON.stringify({ type: 'assistant', isApiErrorMessage: true, message: { id: 'm2', model: '<synthetic>', content: [{ type: 'text', text: "You've hit your session limit" }], usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } } }),
+    ].join('\n') + '\n');
+    const c = readContextUsage(f, 'claude-sonnet-4-6');
+    assert.equal(c.used, 5100);
+    assert.equal(c.contextWindow, 1_000_000);
   });
 });
 
@@ -63,6 +113,23 @@ describe('incremental Claude reads (readClaudeUsageDelta)', () => {
     assert.equal(second.buckets.uncachedInput, 7);
     assert.equal(second.buckets.output, 2);
     assert.equal(second.offset, second.size);
+  });
+
+  it('does not double-count a message whose content-block lines straddle two reads', () => {
+    const f = join(tmpDir, 'straddle.jsonl');
+    const usage = { input_tokens: 5, cache_read_input_tokens: 10, output_tokens: 3 };
+    writeFileSync(f, JSON.stringify({ type: 'assistant', message: { id: 'msg_S', usage } }) + '\n');
+    const first = readClaudeUsageDelta(f, 0);
+    assert.equal(first.buckets.output, 3);
+    assert.equal(first.lastId, 'msg_S');
+    // The message's second content block is written later, then a new message.
+    appendFileSync(f,
+      JSON.stringify({ type: 'assistant', message: { id: 'msg_S', usage } }) + '\n' +
+      JSON.stringify({ type: 'assistant', message: { id: 'msg_T', usage: { input_tokens: 1, output_tokens: 7 } } }) + '\n');
+    const second = readClaudeUsageDelta(f, first.offset, first.lastId);
+    assert.equal(second.buckets.output, 7); // msg_S not counted again
+    assert.equal(second.buckets.uncachedInput, 1);
+    assert.equal(second.lastId, 'msg_T');
   });
 
   it('does not consume a half-written final line', () => {
@@ -92,6 +159,21 @@ describe('usage API', () => {
     await app.inject({ method: 'POST', url: '/api/hooks', payload: { event: 'SessionStart', session_id: 'u-codex', cwd: '/tmp/b', transcript_path: codexT, tmux_session: 'cctest-none', model: 'gpt-5-codex', cli_type: 'codex' } });
     // A session on a model with no bundled price.
     await app.inject({ method: 'POST', url: '/api/hooks', payload: { event: 'SessionStart', session_id: 'u-unknown', cwd: '/tmp/c', transcript_path: claudeT, tmux_session: 'cctest-none', model: 'imaginary-model-9000' } });
+    // A session whose transcript has the real per-content-block duplicate lines.
+    await app.inject({ method: 'POST', url: '/api/hooks', payload: { event: 'SessionStart', session_id: 'u-dup', cwd: '/tmp/d', transcript_path: dupT, tmux_session: 'cctest-none', model: 'claude-sonnet-4-6' } });
+  });
+
+  it('prices a message once across its content-block lines, also when they straddle two reads', async () => {
+    const first = (await app.inject({ method: 'GET', url: '/api/sessions/u-dup/usage' })).json();
+    assert.equal(first.tokens.output, 42);
+    assert.equal(first.tokens.cacheRead, 300);
+    // msg_B gains a second content-block line (same usage) and msg_C follows.
+    appendFileSync(dupT,
+      JSON.stringify({ type: 'assistant', message: { id: 'msg_B', role: 'assistant', usage: { input_tokens: 1, output_tokens: 2 } } }) + '\n' +
+      JSON.stringify({ type: 'assistant', message: { id: 'msg_C', role: 'assistant', usage: { input_tokens: 4, output_tokens: 8 } } }) + '\n');
+    const second = (await app.inject({ method: 'GET', url: '/api/sessions/u-dup/usage' })).json();
+    assert.equal(second.tokens.output, 50); // 42 + 8, msg_B not counted again
+    assert.equal(second.tokens.uncachedInput, 15); // 11 + 4
   });
   after(async () => { await app.close(); rmSync(tmpDir, { recursive: true, force: true }); });
 

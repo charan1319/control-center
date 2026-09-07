@@ -51,6 +51,9 @@ try { db.exec("ALTER TABLE sessions ADD COLUMN cost_updated_at TEXT"); } catch {
 // size means nothing new to read).
 try { db.exec("ALTER TABLE sessions ADD COLUMN cost_src_offset INTEGER DEFAULT 0"); } catch { /* already exists */ }
 try { db.exec("ALTER TABLE sessions ADD COLUMN cost_src_size INTEGER DEFAULT 0"); } catch { /* already exists */ }
+// The Claude message.id counted last, so a response whose content-block lines
+// straddle two incremental reads is still counted once.
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_src_last_id TEXT"); } catch { /* already exists */ }
 // Codex auto-compact: send /compact when context reaches this percent (NULL = use the global default, 0 = off).
 try { db.exec("ALTER TABLE sessions ADD COLUMN compact_threshold INTEGER DEFAULT NULL"); } catch { /* already exists */ }
 
@@ -258,6 +261,7 @@ const stmts = {
       cost_model = @model,
       cost_src_offset = @srcOffset,
       cost_src_size = @srcSize,
+      cost_src_last_id = @srcLastId,
       cost_updated_at = datetime('now')
     WHERE session_id = @session_id
   `),
@@ -546,7 +550,7 @@ export function updateSessionTokens(session_id, inputTokens, outputTokens) {
   return stmts.updateSessionTokens.run({ session_id, input: inputTokens, output: outputTokens });
 }
 
-export function updateSessionCost(session_id, { uncachedInput, cacheRead, cacheWrite, output, costUsd, priced, model, srcOffset, srcSize }) {
+export function updateSessionCost(session_id, { uncachedInput, cacheRead, cacheWrite, output, costUsd, priced, model, srcOffset, srcSize, srcLastId }) {
   return stmts.updateSessionCost.run({
     session_id,
     uncachedInput: Math.round(uncachedInput || 0),
@@ -558,6 +562,7 @@ export function updateSessionCost(session_id, { uncachedInput, cacheRead, cacheW
     model: model || null,
     srcOffset: Math.round(srcOffset || 0),
     srcSize: Math.round(srcSize || 0),
+    srcLastId: srcLastId || null,
   });
 }
 

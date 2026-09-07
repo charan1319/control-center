@@ -351,17 +351,19 @@ export function parseCodexPrompt(screen) {
   // directory Codex has not seen, and similar numbered dialogs answered with
   // Enter. Surface them like an approval so they are auto-answered in full
   // mode and shown as waiting otherwise.
-  if (/Press enter to continue/.test(screen) && lines.some(l => /^\s*›\s*1\.\s/.test(l))) {
+  // The Codex binary carries both "Press enter to continue" and "Press Enter to
+  // continue." (key names are rendered from styled spans): match case-insensitively.
+  if (/Press enter to continue/i.test(screen) && lines.some(l => /^\s*›\s*1\.\s/.test(l))) {
     if (/Do you trust the contents of this directory\?/.test(screen)) {
       const dir = lines.map(l => /^\s*>?\s*You are in (\S.*?)\s*$/.exec(l)).find(Boolean)?.[1] || null;
       return { tool_name: 'trust_directory', tool_input: dir };
     }
     const question = lines.map(l => l.trim()).find(l => /\?$/.test(l))
-      || lines.map(l => l.trim()).find(l => l && !/^[›>]?\s*\d+\.\s/.test(l) && !/Press enter to continue/.test(l))
+      || lines.map(l => l.trim()).find(l => l && !/^[›>]?\s*\d+\.\s/.test(l) && !/Press enter to continue/i.test(l))
       || null;
     return { tool_name: 'dialog', tool_input: question ? question.slice(0, 200) : null };
   }
-  if (!/Press enter to confirm or esc to cancel/.test(screen)) return null;
+  if (!/Press enter to confirm or esc to cancel/i.test(screen)) return null;
   let tool_input = null;
   const cmdIdx = lines.findIndex(l => /^\s*\$ /.test(l));
   if (cmdIdx !== -1) {
@@ -2140,11 +2142,11 @@ export async function buildServer(opts = {}) {
         cacheWrite: session.cost_cache_write, output: session.cost_output,
       };
       const { costUsd, priced, model: pricedModel } = pricing.costFor(buckets, model);
-      db.updateSessionCost(session.session_id, { ...buckets, costUsd, priced, model: pricedModel || model, srcOffset: session.cost_src_offset || 0, srcSize: size });
+      db.updateSessionCost(session.session_id, { ...buckets, costUsd, priced, model: pricedModel || model, srcOffset: session.cost_src_offset || 0, srcSize: size, srcLastId: session.cost_src_last_id });
       return { ...buckets, totalTokens: priorTotal, costUsd, priced, model: pricedModel || model };
     }
 
-    let buckets, offset;
+    let buckets, offset, lastId = null;
     if (session.cli_type === 'codex') {
       const r = readCodexUsageAbsolute(session.transcript); // cumulative → absolute from the tail
       if (!r) return null;
@@ -2156,7 +2158,7 @@ export async function buildServer(opts = {}) {
       const base = from === 0
         ? { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
         : { uncachedInput: session.cost_uncached_input || 0, cacheRead: session.cost_cache_read || 0, cacheWrite: session.cost_cache_write || 0, output: session.cost_output || 0 };
-      const delta = readClaudeUsageDelta(session.transcript, from);
+      const delta = readClaudeUsageDelta(session.transcript, from, from === 0 ? null : session.cost_src_last_id);
       if (!delta) return null;
       buckets = {
         uncachedInput: base.uncachedInput + delta.buckets.uncachedInput,
@@ -2165,11 +2167,12 @@ export async function buildServer(opts = {}) {
         output: base.output + delta.buckets.output,
       };
       offset = delta.offset;
+      lastId = delta.lastId;
     }
     const total = buckets.uncachedInput + buckets.cacheRead + buckets.cacheWrite + buckets.output;
     if (total === 0) return null;
     const { costUsd, priced, model: pricedModel } = pricing.costFor(buckets, model);
-    db.updateSessionCost(session.session_id, { ...buckets, costUsd, priced, model: pricedModel || model, srcOffset: offset, srcSize: size });
+    db.updateSessionCost(session.session_id, { ...buckets, costUsd, priced, model: pricedModel || model, srcOffset: offset, srcSize: size, srcLastId: lastId });
     return { ...buckets, totalTokens: total, costUsd, priced, model: pricedModel || model };
   }
   fastify.decorate('refreshSessionCost', refreshSessionCost);

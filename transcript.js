@@ -403,54 +403,11 @@ export function readTranscriptStructured(filePath, maxBytes = 65536) {
  */
 export function sumTranscriptTokens(filePath) {
   if (!filePath || !existsSync(filePath)) return null;
-  try {
-    const fd = openSync(filePath, 'r');
-    try {
-      const { size } = fstatSync(fd);
-      if (size === 0) return null;
-      const CHUNK = 512 * 1024;
-      let totalInput = 0;
-      let totalOutput = 0;
-      let leftover = '';
-
-      for (let offset = 0; offset < size; offset += CHUNK) {
-        const readSize = Math.min(CHUNK, size - offset);
-        const buf = Buffer.allocUnsafe(readSize);
-        readSync(fd, buf, 0, readSize, offset);
-        const chunk = leftover + buf.toString('utf8');
-        const lines = chunk.split('\n');
-        leftover = lines.pop() || '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          try {
-            const obj = JSON.parse(trimmed);
-            if (obj.type === 'assistant' && obj.message?.usage) {
-              const u = obj.message.usage;
-              totalInput += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
-              totalOutput += u.output_tokens || 0;
-            }
-          } catch { /* skip malformed */ }
-        }
-      }
-      if (leftover.trim()) {
-        try {
-          const obj = JSON.parse(leftover.trim());
-          if (obj.type === 'assistant' && obj.message?.usage) {
-            const u = obj.message.usage;
-            totalInput += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
-            totalOutput += u.output_tokens || 0;
-          }
-        } catch { /* skip */ }
-      }
-
-      if (totalInput === 0 && totalOutput === 0) return null;
-      return { inputTokens: totalInput, outputTokens: totalOutput };
-    } finally {
-      closeSync(fd);
-    }
-  } catch { return null; }
+  const u = claudeUsage(filePath); // same reader as the cost view: one count per message
+  if (!u) return null;
+  const inputTokens = u.uncachedInput + u.cacheRead + u.cacheWrite;
+  if (inputTokens === 0 && u.output === 0) return null;
+  return { inputTokens, outputTokens: u.output };
 }
 
 /**
@@ -472,22 +429,41 @@ export function sumTranscriptUsage(filePath, cliType = 'claude') {
   return cliType === 'codex' ? codexUsage(filePath) : claudeUsage(filePath);
 }
 
+// Claude Code writes one JSONL line per content block of a response (text,
+// tool_use, thinking), and every line of the same response repeats the SAME
+// message.id and the SAME usage block (checked on 4,780 duplicated messages
+// across 30 real transcripts: identical every time). A message is therefore
+// counted once, keyed by message.id; `lastId` carries that key across
+// incremental reads so a response split by the read boundary is not counted twice.
+function newClaudeAcc(lastId = null) {
+  return { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, seen: false, seenIds: new Set(lastId ? [lastId] : []), lastId };
+}
+
 function addClaudeUsage(acc, obj) {
-  if (obj.type === 'assistant' && obj.message?.usage) {
-    const u = obj.message.usage;
-    acc.uncachedInput += u.input_tokens || 0;
-    acc.cacheRead += u.cache_read_input_tokens || 0;
-    acc.cacheWrite += u.cache_creation_input_tokens || 0;
-    acc.output += u.output_tokens || 0;
-    acc.seen = true;
+  if (obj.type !== 'assistant' || !obj.message?.usage) return;
+  const id = obj.message.id;
+  if (typeof id === 'string') {
+    if (acc.seenIds.has(id)) return; // another content block of a message already counted
+    acc.seenIds.add(id);
+    acc.lastId = id;
   }
+  const u = obj.message.usage;
+  acc.uncachedInput += u.input_tokens || 0;
+  acc.cacheRead += u.cache_read_input_tokens || 0;
+  acc.cacheWrite += u.cache_creation_input_tokens || 0;
+  acc.output += u.output_tokens || 0;
+  acc.seen = true;
+}
+
+function bucketsOf(acc) {
+  return { uncachedInput: acc.uncachedInput, cacheRead: acc.cacheRead, cacheWrite: acc.cacheWrite, output: acc.output };
 }
 
 function claudeUsage(filePath) {
-  const acc = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, seen: false };
+  const acc = newClaudeAcc();
   eachJsonl(filePath, (obj) => addClaudeUsage(acc, obj));
   if (!acc.seen) return null;
-  return { uncachedInput: acc.uncachedInput, cacheRead: acc.cacheRead, cacheWrite: acc.cacheWrite, output: acc.output, totalTokens: acc.uncachedInput + acc.cacheRead + acc.cacheWrite + acc.output };
+  return { ...bucketsOf(acc), totalTokens: acc.uncachedInput + acc.cacheRead + acc.cacheWrite + acc.output };
 }
 
 function codexTotalToBuckets(total) {
@@ -504,8 +480,12 @@ function codexTotalToBuckets(total) {
 }
 
 function lastCodexTotal(obj, prev) {
-  if (obj.type === 'event_msg' && obj.payload?.type === 'token_count' && obj.payload?.info?.total_token_usage) return obj.payload.info.total_token_usage;
-  if (obj.type === 'token_usage_record' && obj.payload?.total_token_usage) return obj.payload.total_token_usage;
+  let t = null;
+  if (obj.type === 'event_msg' && obj.payload?.type === 'token_count') t = obj.payload.info?.total_token_usage;
+  else if (obj.type === 'token_usage_record') t = obj.payload?.total_token_usage;
+  // A "ran out of room in the context window" error emits a zeroed usage block
+  // (seen in a real rollout): keep the last real total rather than adopt it.
+  if (t && ((t.input_tokens || 0) + (t.output_tokens || 0)) > 0) return t;
   return prev;
 }
 
@@ -524,25 +504,27 @@ const CODEX_TAIL_BYTES = 2 * 1024 * 1024;
 
 // Read Claude usage from `fromOffset` to EOF. Returns running buckets for the
 // NEW region plus `offset` advanced to the last complete newline (so a
-// half-written final line is left for next time). `size` is the file size.
-export function readClaudeUsageDelta(filePath, fromOffset = 0) {
+// half-written final line is left for next time), `size` (the file size) and
+// `lastId`, the message.id counted last — pass it back on the next call so the
+// remaining content-block lines of that message are not counted again.
+export function readClaudeUsageDelta(filePath, fromOffset = 0, lastId = null) {
   const empty = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
   try {
     const fd = openSync(filePath, 'r');
     try {
       const { size } = fstatSync(fd);
-      if (size <= fromOffset) return { buckets: empty, offset: fromOffset, size };
+      if (size <= fromOffset) return { buckets: empty, offset: fromOffset, size, lastId };
       const len = size - fromOffset;
       const buf = Buffer.allocUnsafe(len);
       readSync(fd, buf, 0, len, fromOffset);
       const lastNl = buf.lastIndexOf(0x0a); // byte-accurate newline boundary (UTF-8 safe)
-      if (lastNl === -1) return { buckets: empty, offset: fromOffset, size }; // no complete line yet
-      const acc = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, seen: false };
+      if (lastNl === -1) return { buckets: empty, offset: fromOffset, size, lastId }; // no complete line yet
+      const acc = newClaudeAcc(lastId);
       for (const line of buf.subarray(0, lastNl).toString('utf8').split('\n')) {
         const t = line.trim();
         if (t) { try { addClaudeUsage(acc, JSON.parse(t)); } catch { /* skip */ } }
       }
-      return { buckets: acc, offset: fromOffset + lastNl + 1, size };
+      return { buckets: bucketsOf(acc), offset: fromOffset + lastNl + 1, size, lastId: acc.lastId };
     } finally { closeSync(fd); }
   } catch { return null; }
 }
@@ -726,8 +708,10 @@ export function readContextUsage(filePath, model) {
         let obj;
         try { obj = JSON.parse(line); } catch { continue; }
 
-        // Claude: assistant entries with message.usage
-        if (obj.type === 'assistant' && obj.message?.usage) {
+        // Claude: assistant entries with message.usage. Claude Code's own error
+        // notices ("You've hit your session limit") are assistant lines with
+        // model "<synthetic>" and an all-zero usage block: not a context reading.
+        if (obj.type === 'assistant' && obj.message?.usage && obj.message.model !== '<synthetic>') {
           const u = obj.message.usage;
           const used = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
           result = {
@@ -766,7 +750,7 @@ export function readContextUsage(filePath, model) {
 export function extractContextUsage(parsedLines, model) {
   let result = null;
   for (const obj of parsedLines) {
-    if (obj.type === 'assistant' && obj.message?.usage) {
+    if (obj.type === 'assistant' && obj.message?.usage && obj.message.model !== '<synthetic>') {
       const u = obj.message.usage;
       const used = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
       result = { used, output: u.output_tokens || 0, contextWindow: getContextWindow(model) };
