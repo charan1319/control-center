@@ -66,6 +66,21 @@ describe('pricing: cost computation', () => {
   });
 });
 
+describe('pricing: context window', () => {
+  it('returns the real window for current models (not a hardcoded 200k)', () => {
+    assert.equal(pricing.contextWindowForModel('claude-fable-5-1'), 1_000_000);
+    assert.equal(pricing.contextWindowForModel('claude-opus-4-8'), 1_000_000);
+    assert.equal(pricing.contextWindowForModel('claude-sonnet-4-6'), 1_000_000);
+  });
+  it('normalizes provider prefixes for the window too', () => {
+    assert.equal(pricing.contextWindowForModel('anthropic.claude-sonnet-4-6'), 1_000_000);
+  });
+  it('returns null for an unknown model rather than guessing', () => {
+    assert.equal(pricing.contextWindowForModel('no-such-model'), null);
+    assert.equal(pricing.contextWindowForModel(null), null);
+  });
+});
+
 describe('pricing: metadata', () => {
   it('reports the bundled fallback when the network is disabled', () => {
     const meta = pricing.pricingMeta();

@@ -32,6 +32,7 @@ function ratesFromLiteLLM(entry) {
     // OpenAI models have no cache-creation cost (cache writes are free) — absent → 0.
     cache_read: typeof entry.cache_read_input_token_cost === 'number' ? entry.cache_read_input_token_cost : entry.input_cost_per_token,
     cache_write: typeof entry.cache_creation_input_token_cost === 'number' ? entry.cache_creation_input_token_cost : 0,
+    context_window: typeof entry.max_input_tokens === 'number' ? entry.max_input_tokens : null,
   };
 }
 
@@ -43,6 +44,7 @@ function ratesFromCompact(entry) {
     output: entry.output,
     cache_read: typeof entry.cache_read === 'number' ? entry.cache_read : entry.input,
     cache_write: typeof entry.cache_write === 'number' ? entry.cache_write : 0,
+    context_window: typeof entry.context_window === 'number' ? entry.context_window : null,
   };
 }
 
@@ -130,6 +132,14 @@ export function normalizeModel(model) {
 export function priceForModel(model) {
   const key = normalizeModel(model);
   return key ? { ...table[key], key } : null;
+}
+
+// The model's context window in tokens, from the same self-updating table, so
+// it can't go stale the way a hardcoded number does. null when unknown.
+export function contextWindowForModel(model) {
+  const key = normalizeModel(model);
+  const w = key ? table[key].context_window : null;
+  return typeof w === 'number' && w > 0 ? w : null;
 }
 
 // Given disjoint token buckets, return the dollar cost and whether it is priced.

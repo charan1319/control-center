@@ -3,119 +3,139 @@
     "input": 0.000001,
     "output": 0.000005,
     "cache_read": 1e-7,
-    "cache_write": 0.00000125
+    "cache_write": 0.00000125,
+    "context_window": 200000
   },
   "claude-sonnet-4-5": {
     "input": 0.000003,
     "output": 0.000015,
     "cache_read": 3e-7,
-    "cache_write": 0.00000375
+    "cache_write": 0.00000375,
+    "context_window": 200000
   },
   "claude-sonnet-5": {
     "input": 0.000002,
     "output": 0.00001,
     "cache_read": 2e-7,
-    "cache_write": 0.0000025
+    "cache_write": 0.0000025,
+    "context_window": 1000000
   },
   "claude-sonnet-4-6": {
     "input": 0.000003,
     "output": 0.000015,
     "cache_read": 3e-7,
-    "cache_write": 0.00000375
+    "cache_write": 0.00000375,
+    "context_window": 1000000
   },
   "claude-opus-4-5": {
     "input": 0.000005,
     "output": 0.000025,
     "cache_read": 5e-7,
-    "cache_write": 0.00000625
+    "cache_write": 0.00000625,
+    "context_window": 200000
   },
   "claude-opus-4-6": {
     "input": 0.000005,
     "output": 0.000025,
     "cache_read": 5e-7,
-    "cache_write": 0.00000625
+    "cache_write": 0.00000625,
+    "context_window": 1000000
   },
   "claude-opus-4-7": {
     "input": 0.000005,
     "output": 0.000025,
     "cache_read": 5e-7,
-    "cache_write": 0.00000625
+    "cache_write": 0.00000625,
+    "context_window": 1000000
   },
   "claude-fable-5": {
     "input": 0.00001,
     "output": 0.00005,
     "cache_read": 0.000001,
-    "cache_write": 0.0000125
+    "cache_write": 0.0000125,
+    "context_window": 1000000
   },
   "claude-fable-5-1": {
     "input": 0.00001,
     "output": 0.00005,
     "cache_read": 2.5e-7,
-    "cache_write": 0.0000125
+    "cache_write": 0.0000125,
+    "context_window": 1000000
   },
   "claude-opus-5": {
     "input": 0.000005,
     "output": 0.000025,
     "cache_read": 5e-7,
-    "cache_write": 0.00000625
+    "cache_write": 0.00000625,
+    "context_window": 1000000
   },
   "claude-opus-4-8": {
     "input": 0.000005,
     "output": 0.000025,
     "cache_read": 5e-7,
-    "cache_write": 0.00000625
+    "cache_write": 0.00000625,
+    "context_window": 1000000
   },
   "gpt-5": {
     "input": 0.00000125,
     "output": 0.00001,
     "cache_read": 1.25e-7,
-    "cache_write": 0
+    "cache_write": 0,
+    "context_window": 272000
   },
   "gpt-6-astra": {
     "input": 0.00001,
     "output": 0.00005,
     "cache_read": 0.000001,
-    "cache_write": 0.0000125
+    "cache_write": 0.0000125,
+    "context_window": 922000
   },
   "gpt-5-pro": {
     "input": 0.000015,
     "output": 0.00012,
-    "cache_write": 0
+    "cache_write": 0,
+    "context_window": 400000
   },
   "gpt-5-codex": {
     "input": 0.00000125,
     "output": 0.00001,
     "cache_read": 1.25e-7,
-    "cache_write": 0
+    "cache_write": 0,
+    "context_window": 272000
   },
   "gpt-5.1-codex": {
     "input": 0.00000125,
     "output": 0.00001,
     "cache_read": 1.25e-7,
-    "cache_write": 0
+    "cache_write": 0,
+    "context_window": 272000
   },
   "gpt-5.2-codex": {
     "input": 0.00000175,
     "output": 0.000014,
     "cache_read": 1.75e-7,
-    "cache_write": 0
+    "cache_write": 0,
+    "context_window": 272000
   },
   "gpt-5.3-codex": {
     "input": 0.00000175,
     "output": 0.000014,
     "cache_read": 1.75e-7,
-    "cache_write": 0
+    "cache_write": 0,
+    "context_window": 272000
   },
   "gpt-5-mini": {
     "input": 2.5e-7,
     "output": 0.000002,
     "cache_read": 2.5e-8,
-    "cache_write": 0
+    "cache_write": 0,
+    "context_window": 272000
   },
   "gpt-5-nano": {
     "input": 5e-8,
     "output": 4e-7,
     "cache_read": 5e-9,
-    "cache_write": 0
+    "cache_write": 0,
+    "context_window": 272000
   }
 }

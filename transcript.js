@@ -1,4 +1,5 @@
 import { openSync, closeSync, readSync, fstatSync, existsSync } from 'node:fs';
+import { contextWindowForModel } from './pricing.js';
 
 /**
  * Read the last `maxBytes` of a JSONL transcript and return parsed user/assistant turns.
@@ -781,12 +782,15 @@ export function extractContextUsage(parsedLines, model) {
   return result;
 }
 
-/** Map model string to context window size in tokens. */
+/** Map model string to context window size in tokens.
+ *  Sourced from the self-updating model table (pricing.js), so it tracks real
+ *  windows instead of a hardcoded guess. Codex is unaffected here — it reports
+ *  its own window via token_count events. Returns null when unknown, and the
+ *  meter then shows raw token usage without a percentage. */
 function getContextWindow(model) {
   if (!model) return null;
-  if (model.includes('[1m]')) return 1_000_000;
-  if (model.startsWith('claude-')) return 200_000;
-  return null; // Codex provides its own via token_count events
+  if (model.includes('[1m]')) return 1_000_000; // explicit long-context marker wins
+  return contextWindowForModel(model);
 }
 
 /**
