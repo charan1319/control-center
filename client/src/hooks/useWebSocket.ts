@@ -35,6 +35,10 @@ interface WebSocketState {
   // sitting on a trust dialog. Without these the dashboard shows nothing at all
   // for a session that is simply waiting to be answered.
   pendingLaunches: PendingLaunch[];
+  // True once the server reports a frontend build newer than the one this tab
+  // loaded. A deploy restarts the server, so every client reconnects and gets a
+  // fresh init — that is the moment it can be known.
+  newVersionReady: boolean;
 }
 
 const WebSocketContext = createContext<WebSocketState | null>(null);
@@ -56,6 +60,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const [pulseMemberships, setPulseMemberships] = useState<PulseMembership[]>([]);
   const [pulseVersion, setPulseVersion] = useState(0);
   const [pendingLaunches, setPendingLaunches] = useState<PendingLaunch[]>([]);
+  const [newVersionReady, setNewVersionReady] = useState(false);
+  const buildIdRef = useRef<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectDelay = useRef(1000);
@@ -149,6 +155,10 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             setRecentEvents(msg.recentEvents);
             if (msg.pulseMemberships) setPulseMemberships(msg.pulseMemberships);
             setPendingLaunches(msg.pendingLaunches ?? []);
+            if (msg.buildId) {
+              if (buildIdRef.current === null) buildIdRef.current = msg.buildId;
+              else if (buildIdRef.current !== msg.buildId) setNewVersionReady(true);
+            }
             if (hadInit.current) {
               // Reconnected: open transcript views must catch up on what was
               // written while the socket was down.
@@ -310,6 +320,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     pulseMemberships,
     pulseVersion,
     pendingLaunches,
+    newVersionReady,
   };
 
   return React.createElement(WebSocketContext.Provider, { value }, children);

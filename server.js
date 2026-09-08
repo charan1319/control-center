@@ -12,7 +12,7 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readSubagentTask, readSubagentActivity, readCodexModel, lastUserPromptTime } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readSubagentTask, readSubagentActivity, readSubagentMeta, readCodexModel, lastUserPromptTime } from './transcript.js';
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
@@ -626,6 +626,24 @@ export async function buildServer(opts = {}) {
     }
   });
 
+  // The built bundle's content hash, which changes exactly when the frontend
+  // does. An open tab keeps running whatever JavaScript it loaded, so after a
+  // deploy it silently stays on the old version — with no hint that the feature
+  // someone is looking for is already live. This is how it finds out.
+  let buildIdCache = { mtime: 0, id: '' };
+  function currentBuildId() {
+    try {
+      const indexPath = join(__dirname, 'dist', 'index.html');
+      const { mtimeMs } = statSync(indexPath);
+      if (mtimeMs !== buildIdCache.mtime) {
+        const html = readFileSync(indexPath, 'utf8');
+        const m = html.match(/\/assets\/index-([A-Za-z0-9_-]+)\.js/);
+        buildIdCache = { mtime: mtimeMs, id: m ? m[1] : String(Math.round(mtimeMs)) };
+      }
+      return buildIdCache.id;
+    } catch { return ''; }
+  }
+
   const distDir = join(__dirname, 'dist');
   const publicDir = join(__dirname, 'public');
   const staticRoot = existsSync(distDir) ? distDir : publicDir;
@@ -684,7 +702,7 @@ export async function buildServer(opts = {}) {
     // not only one that was already connected when it stalled.
     let pendingLaunches = [];
     try { pendingLaunches = pendingLaunchList(); } catch { /* tmux unreadable */ }
-    socket.send(JSON.stringify({ type: 'init', sessions, recentEvents, pulseMemberships, pendingLaunches }));
+    socket.send(JSON.stringify({ type: 'init', sessions, recentEvents, pulseMemberships, pendingLaunches, buildId: currentBuildId() }));
 
     // Track which transcripts this socket is subscribed to (supports multiple for split-screen)
     const subscribedSessions = new Set();
@@ -2693,12 +2711,16 @@ export async function buildServer(opts = {}) {
       // A subagent's row id IS its agent id, and its transcript is agent-<id>.jsonl.
       const file = files.get(`agent-${r.session_id}.jsonl`) || null;
       const startedMs = Date.parse((r.created_at || '').replace(' ', 'T') + 'Z');
+      // The meta file carries the label the delegating agent wrote for the job;
+      // reconstructing one from the prompt is only the fallback.
+      const meta = file ? readSubagentMeta(file) : null;
       return {
         session_id: r.session_id,
-        model: r.model || null,
+        model: meta?.model || r.model || null,
+        agent_type: meta?.agentType || null,
         started_at: r.created_at || null,
         running_seconds: Number.isFinite(startedMs) ? Math.max(0, Math.round((now - startedMs) / 1000)) : null,
-        task: file ? readSubagentTask(file) : '',
+        task: meta?.description || (file ? readSubagentTask(file) : ''),
         activity: file ? readSubagentActivity(file) : null,
       };
     });

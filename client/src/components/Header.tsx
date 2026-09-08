@@ -54,7 +54,7 @@ const fetchStats = () => api.getStats();
 const fetchVersion = () => api.getVersion();
 
 export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps) {
-  const { connectionStatus } = useWebSocket();
+  const { connectionStatus, newVersionReady } = useWebSocket();
   const { sessions, activeCount, waitingCount, idleCount } = useSessions();
   const { showToast } = useToast();
 
@@ -141,6 +141,18 @@ export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps
               <span className="stat-chip">{chip}</span>
             </span>
           ))}
+        </div>
+      )}
+
+      {/* The dashboard's own frontend was rebuilt under this tab. Without this,
+          an open page keeps running the JavaScript it loaded and shows none of
+          what was just deployed, with nothing to say so. */}
+      {newVersionReady && (
+        <div className="update-banner" role="status">
+          <span>The dashboard was updated. Reload to see the new version.</span>
+          <button className="update-btn" onClick={() => window.location.reload()}>
+            Reload
+          </button>
         </div>
       )}
 

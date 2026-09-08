@@ -1,4 +1,4 @@
-import { openSync, closeSync, readSync, fstatSync, existsSync, statSync, readdirSync } from 'node:fs';
+import { openSync, closeSync, readSync, fstatSync, existsSync, statSync, readdirSync, readFileSync } from 'node:fs';
 
 /**
  * Read the last `maxBytes` of a JSONL transcript and return parsed user/assistant turns.
@@ -646,8 +646,27 @@ export function summarizeSubagentTask(text, limit = 150) {
   return flat.length > limit ? flat.slice(0, limit - 1) + '…' : flat;
 }
 
+// Claude Code writes agent-<id>.meta.json beside each subagent transcript:
+//   { agentType, description, toolUseId, spawnDepth, model }
+// `description` is the short label the delegating agent wrote for the job
+// ("Preserve M2 acceptance and reduction evidence"), which is better than
+// anything that can be recovered from the prompt. Preferred when present.
+export function readSubagentMeta(filePath) {
+  if (!filePath || !filePath.endsWith('.jsonl')) return null;
+  try {
+    const raw = readFileSync(filePath.slice(0, -'.jsonl'.length) + '.meta.json', 'utf8');
+    const meta = JSON.parse(raw);
+    return {
+      description: typeof meta?.description === 'string' ? meta.description.trim() : '',
+      agentType: typeof meta?.agentType === 'string' ? meta.agentType : null,
+      model: typeof meta?.model === 'string' ? meta.model : null,
+    };
+  } catch { return null; } // older Claude Code, or not written yet
+}
+
 // The task a subagent was handed, from the head of its transcript — its first
-// user message. Bounded, because these files reach hundreds of KB.
+// user message. Bounded, because these files reach hundreds of KB. Used only
+// when there is no meta file to read the description from.
 export function readSubagentTask(filePath, maxBytes = 65536) {
   try {
     const fd = openSync(filePath, 'r');

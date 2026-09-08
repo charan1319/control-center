@@ -261,7 +261,7 @@ export interface PendingLaunch {
 }
 
 export type WSIncoming =
-  | { type: 'init'; sessions: Session[]; recentEvents: SessionEvent[]; pulseMemberships?: PulseMembership[]; pendingLaunches?: PendingLaunch[] }
+  | { type: 'init'; sessions: Session[]; recentEvents: SessionEvent[]; pulseMemberships?: PulseMembership[]; pendingLaunches?: PendingLaunch[]; buildId?: string }
   | { type: 'pending_launches'; launches: PendingLaunch[] }
   | { type: 'session_update'; session: Session }
   | { type: 'event'; event: string; session_id: string; tool_name?: string; tool_input?: string; timestamp?: string; auto_approved?: boolean }

@@ -8,7 +8,7 @@ const tmpDir = mkdtempSync(join(tmpdir(), 'cc-subagent-'));
 process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
 const { buildServer } = await import('../server.js');
-const { summarizeSubagentTask, readSubagentTask, readSubagentActivity } = await import('../transcript.js');
+const { summarizeSubagentTask, readSubagentTask, readSubagentActivity, readSubagentMeta } = await import('../transcript.js');
 
 // A delegating agent repeats the same role preamble to every subagent it
 // spawns, so the opening words of these prompts are identical across agents and
@@ -148,5 +148,46 @@ describe('GET /api/sessions/:id/subagents', () => {
   it('404s for a session that does not exist', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/sessions/no-such/subagents' });
     assert.equal(res.statusCode, 404);
+  });
+});
+
+// Claude Code writes agent-<id>.meta.json beside each subagent transcript with
+// the short label the delegating agent wrote for the job. That beats anything
+// recoverable from the prompt, so it wins when present.
+describe('readSubagentMeta', () => {
+  it('reads the description the delegating agent wrote', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cc-meta-'));
+    const jsonl = join(dir, 'agent-kid.jsonl');
+    writeFileSync(jsonl, '');
+    writeFileSync(join(dir, 'agent-kid.meta.json'), JSON.stringify({
+      agentType: 'general-purpose',
+      description: 'Preserve M2 acceptance and reduction evidence',
+      toolUseId: 'toolu_01LrTH',
+      spawnDepth: 1,
+      model: 'opus',
+    }));
+    assert.deepEqual(readSubagentMeta(jsonl), {
+      description: 'Preserve M2 acceptance and reduction evidence',
+      agentType: 'general-purpose',
+      model: 'opus',
+    });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('is absent rather than fatal when no meta file was written', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cc-meta-'));
+    const jsonl = join(dir, 'agent-kid.jsonl');
+    writeFileSync(jsonl, '');
+    assert.equal(readSubagentMeta(jsonl), null);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('survives a corrupt meta file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cc-meta-'));
+    const jsonl = join(dir, 'agent-kid.jsonl');
+    writeFileSync(jsonl, '');
+    writeFileSync(join(dir, 'agent-kid.meta.json'), '{ not json');
+    assert.equal(readSubagentMeta(jsonl), null);
+    rmSync(dir, { recursive: true, force: true });
   });
 });
