@@ -742,11 +742,20 @@ function eachJsonl(filePath, fn) {
  * you, and announce a thirty-second reply as a five-hour run. System-injected
  * text is classified as 'system', not 'user', so it cannot be mistaken for one.
  */
-export function lastUserPromptTime(filePath, maxBytes = 128 * 1024) {
+export function lastUserPromptTime(filePath, maxBytes = 8 * 1024 * 1024) {
   if (!filePath) return null;
-  const entries = readTranscriptStructured(filePath, maxBytes);
-  for (let i = entries.length - 1; i >= 0; i--) {
-    if (entries[i].type === 'user' && entries[i].timestamp) return entries[i].timestamp;
+  let fileSize = 0;
+  try { fileSize = statSync(filePath).size; } catch { return null; }
+  // A turn's tool traffic dwarfs its prompt: measured on two live transcripts,
+  // 128KB of tail held no user message at all while 512KB reached one. Widen
+  // until a prompt is found (each step costs a few ms and stops as soon as it
+  // does), and stop once the window covers the file or hits the cap.
+  for (const window of [128 * 1024, 512 * 1024, 2 * 1024 * 1024, maxBytes]) {
+    const entries = readTranscriptStructured(filePath, window);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].type === 'user' && entries[i].timestamp) return entries[i].timestamp;
+    }
+    if (window >= fileSize) break; // the whole file held no prompt
   }
   return null;
 }

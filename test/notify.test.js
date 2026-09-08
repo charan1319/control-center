@@ -118,3 +118,25 @@ describe('measuring the turn, not the gap between turns', () => {
     assert.equal(lastUserPromptTime(f), '2026-09-08T10:00:00Z');
   });
 });
+
+describe('finding the prompt in a real-sized transcript', () => {
+  it('widens past the tool traffic that buries it', () => {
+    // Measured on two live transcripts: 128KB of tail held no user message at
+    // all, so a fixed window reported "no prompt" and the caller fell back to
+    // measuring idle time. Pad past that with tool output.
+    const f = join(fixtures, 'buried.jsonl');
+    const filler = 'y'.repeat(4096);
+    const lines = [JSON.stringify({ type: 'user', message: { role: 'user', content: 'the prompt' }, timestamp: '2026-09-08T10:00:00Z' })];
+    for (let i = 0; i < 60; i++) {
+      lines.push(JSON.stringify({ type: 'assistant', message: { id: 'm' + i, role: 'assistant', content: [{ type: 'tool_use', id: 't' + i, name: 'Bash', input: { command: filler } }] }, timestamp: '2026-09-08T10:0' + (i % 10) + ':00Z' }));
+    }
+    writeFileSync(f, lines.join('\n') + '\n');
+    assert.equal(lastUserPromptTime(f), '2026-09-08T10:00:00Z');
+  });
+
+  it('returns null when the transcript genuinely has no prompt', () => {
+    const f = join(fixtures, 'noprompt.jsonl');
+    writeFileSync(f, JSON.stringify({ type: 'assistant', message: { id: 'x', role: 'assistant', content: [{ type: 'text', text: 'hi' }] }, timestamp: '2026-09-08T10:00:00Z' }) + '\n');
+    assert.equal(lastUserPromptTime(f), null);
+  });
+});
