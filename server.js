@@ -444,6 +444,53 @@ export function codexCompactDecision({ pct, threshold, idle, busy, hasPrompt, ar
   return { compact: false, armed };
 }
 
+const CODEX_COMPACT_COMMAND = '/compact';
+
+// Type a line into a Codex pane and submit it.
+//
+// Codex's Rust TUI ignores bracketed paste, so the text is typed literally with
+// send-keys -l. The pause matters: without it Enter arrives while the TUI is
+// still processing the typed characters and lands as a newline in the composer
+// instead of submitting, leaving the command sitting there unsent. Every caller
+// goes through here — a user's message and an automatic /compact alike — because
+// having two copies of this is exactly how the pause came to exist in only one.
+async function sendCodexLine(target, text) {
+  // "--" so text starting with "-" is not read as a tmux option.
+  execFileSync('tmux', ['send-keys', '-t', target, '-l', '--', text], { timeout: 10_000 });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 10_000 });
+}
+
+// The text sitting in Codex's composer, '' when it is empty, or null when no
+// composer is on screen. The composer is the line carrying Codex's "›" marker
+// near the bottom of the pane.
+export function codexComposerText(screen) {
+  const lines = (screen || '').split('\n');
+  for (let i = lines.length - 1; i >= 0 && i >= lines.length - 8; i--) {
+    const m = lines[i].match(/^\s*›\s?(.*)$/);
+    if (m) return m[1].trim();
+  }
+  return null;
+}
+
+// A command we typed is still in the composer, so Enter did not submit it.
+// Leaving it there is not harmless: it would prefix whatever the user types
+// next, and while the composer holds text Codex stops showing its "Ask Codex to
+// do anything" placeholder, so the session never reads as idle again and
+// auto-compact is dead for good. Try Enter twice more, then clear the line.
+// Only ever called when the composer holds exactly the command we sent, so the
+// most a clear can destroy is that command.
+//
+// The clear is "C-a C-k" (home, then kill to end of line) because that is what
+// actually works: measured against Codex 0.153.4, both Escape and C-u leave the
+// text sitting there untouched.
+export function codexStuckCommandDecision({ composer, command, busy, attempts }) {
+  if (busy || composer == null || composer !== command) return { keys: [], attempts: 0 };
+  if (attempts < 2) return { keys: ['Enter'], attempts: attempts + 1 };
+  if (attempts === 2) return { keys: ['C-a', 'C-k'], attempts: 3 };
+  return { keys: [], attempts };
+}
+
 // Detect Codex's composer state from a captured pane. Kept next to the
 // decision so both are covered by the same tests when Codex's wording drifts.
 export function codexPaneState(screen) {
@@ -1964,13 +2011,7 @@ export async function buildServer(opts = {}) {
       const target = ptyManager.exactTarget(session.tmux_target);
 
       if (session.cli_type === 'codex') {
-        // Codex's Rust TUI needs text typed via send-keys -l (not paste-buffer, which
-        // uses bracketed paste sequences that Codex ignores). A delay between text and
-        // Enter lets the TUI finish processing input before submission.
-        // "--" so a message starting with "-" is not parsed as a tmux option.
-        execFileSync('tmux', ['send-keys', '-t', target, '-l', '--', text], { timeout: 10_000 });
-        await new Promise(resolve => setTimeout(resolve, 200));
-        execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 10_000 });
+        await sendCodexLine(target, text);
       } else {
         // Claude/Gemini: use load-buffer + paste-buffer (handles large text, preserves newlines).
         // Unique named buffer avoids race conditions between concurrent requests.
@@ -3421,6 +3462,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
   const codexPrompts = new Map(); // session_id → key of the prompt currently on screen
   const codexCompactArmed = new Map(); // session_id → whether an auto-/compact may fire
   const codexBusySince = new Map();    // session_id → when the running turn started
+  const codexStuckAttempts = new Map(); // session_id → tries at submitting a command left in the composer
   function pollCodexPrompts() {
     for (const s of db.getActiveSessions()) {
       if (s.cli_type !== 'codex' || !s.tmux_target) continue;
@@ -3488,6 +3530,28 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
 
       const { idle, busy } = codexPaneState(screen);
 
+      // A /compact we typed that never got submitted. Recover it before doing
+      // anything else: while it sits in the composer the session cannot read as
+      // idle, so every check below it would be answering the wrong question.
+      {
+        const { keys: stuckKeys, attempts } = codexStuckCommandDecision({
+          composer: codexComposerText(screen),
+          command: CODEX_COMPACT_COMMAND,
+          busy,
+          attempts: codexStuckAttempts.get(s.session_id) ?? 0,
+        });
+        codexStuckAttempts.set(s.session_id, attempts);
+        if (stuckKeys.length) {
+          try {
+            const target = ptyManager.exactTarget(s.tmux_target);
+            for (const k of stuckKeys) execFileSync('tmux', ['send-keys', '-t', target, k], { timeout: 5_000 });
+            fastify.log.warn({ session_id: s.session_id, keys: stuckKeys, attempts },
+              stuckKeys[0] === 'Enter' ? 'retrying submit of a stuck /compact' : 'clearing a /compact Codex never submitted');
+          } catch { /* pane gone */ }
+          continue; // let the next poll see the result
+        }
+      }
+
       // Codex has no lifecycle hooks, so the pane is the only signal that a turn
       // ran and ended: it shows the interrupt hint while working and the
       // composer when done. A long stretch between the two is worth announcing.
@@ -3509,12 +3573,13 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
         });
         codexCompactArmed.set(s.session_id, armed);
         if (compact) {
-          try {
-            const target = ptyManager.exactTarget(s.tmux_target);
-            execFileSync('tmux', ['send-keys', '-t', target, '-l', '/compact'], { timeout: 5_000 });
-            execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 5_000 });
-            fastify.log.info({ session_id: s.session_id, pct: Math.round(pct), threshold }, 'sent /compact to Codex');
-          } catch { /* pane gone */ }
+          const target = ptyManager.exactTarget(s.tmux_target);
+          codexStuckAttempts.delete(s.session_id);
+          // Fire and forget: the helper waits between typing and Enter, and this
+          // poller must not block the event loop while it does.
+          sendCodexLine(target, CODEX_COMPACT_COMMAND)
+            .then(() => fastify.log.info({ session_id: s.session_id, pct: Math.round(pct), threshold }, 'sent /compact to Codex'))
+            .catch(() => { /* pane gone */ });
         }
       }
     }

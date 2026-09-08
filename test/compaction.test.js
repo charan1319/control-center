@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 const tmpDir = mkdtempSync(join(tmpdir(), 'cc-compact-'));
 process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
-const { buildServer, codexCompactDecision, codexPaneState } = await import('../server.js');
+const { buildServer, codexCompactDecision, codexPaneState, codexComposerText, codexStuckCommandDecision } = await import('../server.js');
 
 describe('claude auto-compact window (config)', () => {
   // config.js reads the environment once at import, so each case needs its own process.
@@ -130,5 +130,113 @@ describe('PATCH compact_threshold', () => {
     assert.equal(r.json().compact_threshold, 0); // 0 = explicitly off
     r = await app.inject({ method: 'PATCH', url: '/api/sessions/p1', payload: { compact_threshold: 999 } });
     assert.equal(r.statusCode, 400);
+  });
+});
+
+// Real captures from two Codex panes where an automatic /compact was typed but
+// never submitted: Enter arrived while the TUI was still catching up and landed
+// as a newline. The command then sat in the composer, which is worse than it
+// looks — with text in it Codex stops showing "Ask Codex to do anything", so
+// codexPaneState never reports idle again and auto-compact is dead for good.
+const STUCK_WORKING = [
+  '• Ran python - <<\'PY\'',
+  '  └ (no output)',
+  '',
+  '• Working (50m 57s • esc to interrupt)',
+  '',
+  '',
+  '› /compact',
+  '',
+  '',
+  '  tab to queue message            26% context left',
+].join('\n');
+
+const STUCK_IDLE = [
+  '• Completed `/root/planner_browser_extractor`',
+  '',
+  '',
+  '› /compact',
+  '',
+  '',
+  '  gpt-6-astra xhigh · ~/Charan/control-center · Main [default]',
+].join('\n');
+
+const CLEAN_IDLE = [
+  '• Completed something',
+  '',
+  '› Ask Codex to do anything',
+  '',
+  '  gpt-6-astra xhigh · ~/Charan/control-center · Main [default]',
+].join('\n');
+
+describe('codexComposerText', () => {
+  it('reads a command left sitting in the composer', () => {
+    assert.equal(codexComposerText(STUCK_IDLE), '/compact');
+    assert.equal(codexComposerText(STUCK_WORKING), '/compact');
+  });
+
+  it('reads the placeholder of an empty composer', () => {
+    assert.equal(codexComposerText(CLEAN_IDLE), 'Ask Codex to do anything');
+  });
+
+  it('returns null when no composer is on screen', () => {
+    assert.equal(codexComposerText('• Working\n  building the thing\n'), null);
+    assert.equal(codexComposerText(''), null);
+  });
+
+  it('ignores a marker scrolled far above the composer', () => {
+    const old = ['› an old prompt', ...Array(12).fill('  output line')].join('\n');
+    assert.equal(codexComposerText(old), null);
+  });
+});
+
+describe('codexStuckCommandDecision', () => {
+  const base = { composer: '/compact', command: '/compact', busy: false, attempts: 0 };
+
+  it('presses Enter again when the command is still sitting there', () => {
+    assert.deepEqual(codexStuckCommandDecision(base), { keys: ['Enter'], attempts: 1 });
+    assert.deepEqual(codexStuckCommandDecision({ ...base, attempts: 1 }), { keys: ['Enter'], attempts: 2 });
+  });
+
+  // Measured against Codex 0.153.4: Escape and C-u both leave the text sitting
+  // in the composer, so the clear has to be home-then-kill-to-end-of-line.
+  it('clears with C-a C-k rather than leaving it to prefix the next message', () => {
+    assert.deepEqual(codexStuckCommandDecision({ ...base, attempts: 2 }), { keys: ['C-a', 'C-k'], attempts: 3 });
+  });
+
+  it('gives up once it has cleared, instead of hammering the pane', () => {
+    assert.deepEqual(codexStuckCommandDecision({ ...base, attempts: 3 }), { keys: [], attempts: 3 });
+  });
+
+  it('waits while a turn is running, since typing is queued then', () => {
+    assert.deepEqual(codexStuckCommandDecision({ ...base, busy: true }), { keys: [], attempts: 0 });
+  });
+
+  it('leaves the user\'s own typing alone', () => {
+    assert.deepEqual(codexStuckCommandDecision({ ...base, composer: 'what did you change?' }), { keys: [], attempts: 0 });
+    assert.deepEqual(codexStuckCommandDecision({ ...base, composer: 'Ask Codex to do anything' }), { keys: [], attempts: 0 });
+    // A half-typed command is not ours either.
+    assert.deepEqual(codexStuckCommandDecision({ ...base, composer: '/comp' }), { keys: [], attempts: 0 });
+  });
+
+  it('does nothing when there is no composer to read', () => {
+    assert.deepEqual(codexStuckCommandDecision({ ...base, composer: null }), { keys: [], attempts: 0 });
+  });
+
+  it('resets the count once the command finally goes', () => {
+    assert.deepEqual(codexStuckCommandDecision({ ...base, composer: 'Ask Codex to do anything', attempts: 2 }),
+      { keys: [], attempts: 0 });
+  });
+});
+
+describe('a stuck /compact and the idle signal', () => {
+  it('is why recovery must come first: the pane cannot read as idle', () => {
+    // The exact reason auto-compact died silently on both live sessions.
+    assert.equal(codexPaneState(STUCK_IDLE).idle, false);
+    assert.equal(codexPaneState(CLEAN_IDLE).idle, true);
+    // And so the decision would refuse to fire, however full the context got.
+    assert.equal(codexCompactDecision({
+      pct: 95, threshold: 50, idle: false, busy: false, hasPrompt: false, armed: true,
+    }).compact, false);
   });
 });
