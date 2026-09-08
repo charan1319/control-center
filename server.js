@@ -424,6 +424,11 @@ const _hookBuckets = new Map(); // ip → timestamp[]
 const HOOK_RATE_MAX = 120;
 const HOOK_RATE_WINDOW_MS = 60_000;
 
+// Most bytes a transcript request will scan back through. Codex rollouts reach
+// tens of megabytes, so the widening read needs a stop: past this the response
+// says there is more, and scrolling up asks for it.
+const MAX_TRANSCRIPT_SCAN = 8 * 1024 * 1024;
+
 function hookRateLimited(ip) {
   // Hook scripts always call from localhost — only rate-limit external IPs
   // to guard against network-level abuse while never blocking legitimate hooks.
@@ -1999,6 +2004,7 @@ export async function buildServer(opts = {}) {
         readFull = readBytes >= fileSize;
         if (readFull) break;
         if (olderThanCursor(allEntries).length >= limit) break;
+        if (readBytes >= MAX_TRANSCRIPT_SCAN) break; // a rollout can be tens of MB
         readBytes = Math.min(readBytes * 2, fileSize);
       } while (true);
 
@@ -2006,9 +2012,20 @@ export async function buildServer(opts = {}) {
       entries = filtered.slice(-limit);
       hasMore = !readFull || filtered.length > limit;
     } else {
-      // Initial load: read from the tail
-      const allEntries = readTranscriptStructured(session.transcript, baseBytes);
-      const readFull = baseBytes >= fileSize;
+      // Initial load: read from the tail, widening until there are enough
+      // entries. Bytes are a poor proxy for entries in a Codex rollout, where a
+      // single tool result can be hundreds of KB: a fixed window returned a
+      // couple of tool records and none of the conversation, so re-opening a
+      // Codex session showed almost no history.
+      let readBytes = baseBytes;
+      let allEntries = [];
+      let readFull = false;
+      do {
+        allEntries = readTranscriptStructured(session.transcript, readBytes);
+        readFull = readBytes >= fileSize;
+        if (readFull || allEntries.length >= limit || readBytes >= MAX_TRANSCRIPT_SCAN) break;
+        readBytes = Math.min(readBytes * 2, fileSize);
+      } while (true);
       entries = allEntries.slice(-limit);
       hasMore = !readFull || allEntries.length > limit;
     }

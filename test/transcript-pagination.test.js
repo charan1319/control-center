@@ -62,3 +62,40 @@ describe('Transcript pagination with shared timestamps', () => {
     assert.deepEqual(seen, lines.map((_, i) => `msg ${i}`), 'in file order');
   });
 });
+
+// A Codex rollout writes enormous tool results — a single record can be
+// hundreds of KB. The initial read window is sized in bytes, so a fixed window
+// held a couple of tool records and none of the conversation: re-opening a
+// Codex session showed almost no history.
+describe('Codex transcript: huge tool records must not crowd out the conversation', () => {
+  let app;
+  const codexFile = join(tmpDir, 'codex-big.jsonl');
+
+  before(async () => {
+    const lines = [];
+    const big = 'x'.repeat(120 * 1024); // one tool result larger than the old window
+    let t = Date.parse('2026-09-01T00:00:00Z');
+    const ts = () => new Date(t += 1000).toISOString();
+    for (let i = 0; i < 6; i++) {
+      lines.push(JSON.stringify({ timestamp: ts(), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'user question ' + i }] } }));
+      lines.push(JSON.stringify({ timestamp: ts(), type: 'response_item', payload: { type: 'custom_tool_call', name: 'shell', input: 'run something ' + i } }));
+      lines.push(JSON.stringify({ timestamp: ts(), type: 'response_item', payload: { type: 'custom_tool_call_output', output: big } }));
+      lines.push(JSON.stringify({ timestamp: ts(), type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'assistant reply ' + i }] } }));
+    }
+    writeFileSync(codexFile, lines.join('\n') + '\n');
+    app = await buildServer({ logger: false });
+    await app.ready();
+    await app.inject({ method: 'POST', url: '/api/hooks', payload: { event: 'SessionStart', session_id: 'codex-big', cwd: '/tmp/cb', transcript_path: codexFile, tmux_session: 'cctest-none', cli_type: 'codex' } });
+  });
+  after(async () => { await app.close(); });
+
+  it('returns the conversation, not just the tail tool output', async () => {
+    const res = await app.inject({ method: 'GET', url: '/api/sessions/codex-big/transcript?limit=100' });
+    assert.equal(res.statusCode, 200);
+    const entries = res.json().entries;
+    const users = entries.filter(e => e.type === 'user');
+    const assistants = entries.filter(e => e.type === 'assistant');
+    assert.ok(users.length >= 5, `expected the user turns, got ${users.length} of 6 (entries: ${entries.length})`);
+    assert.ok(assistants.length >= 5, `expected the assistant turns, got ${assistants.length} of 6`);
+  });
+});
