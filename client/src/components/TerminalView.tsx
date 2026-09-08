@@ -176,6 +176,12 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
     }
   }, [sessionId, showScrollback]);
 
+  // Held in a ref so the wheel handler installed once with the terminal always
+  // calls the current one, without the terminal being torn down and rebuilt
+  // every time this callback is re-made.
+  const enterScrollbackRef = useRef<(() => void) | null>(null);
+  useEffect(() => { enterScrollbackRef.current = enterScrollback; }, [enterScrollback]);
+
   // Escape leaves scrollback (topmost layer while it is shown); typing anything
   // else does too, except keys used to move around or to reach other controls.
   useEscape(exitScrollback, showScrollback);
@@ -212,6 +218,25 @@ export function TerminalView({ sessionId, tmuxTarget, onWsReady }: TerminalViewP
     term.loadAddon(fitAddon);
     try { term.loadAddon(new WebLinksAddon()); } catch {}
     term.open(container);
+
+    // An agent's TUI draws on the alternate screen buffer, which has no
+    // scrollback, and xterm.js answers a wheel event on such a buffer by
+    // synthesizing one Up/Down arrow per line scrolled and sending it to the
+    // application — xterm's alternateScroll behaviour, unconditional in 5.5.
+    // In a full-screen agent that types arrow keys at it: scrolling over a
+    // permission or trust dialog moves the selection, so an idle flick of the
+    // wheel can change the answer. Nothing here is scrollable anyway; the real
+    // history lives in the PTY buffer behind the History button.
+    //
+    // So: swallow the wheel while there is nothing to scroll, and treat a
+    // scroll up — which is someone asking to see what came before — as a
+    // request for exactly that view. Returning false stops xterm handling it.
+    term.attachCustomWheelEventHandler(ev => {
+      if (term.buffer.active.type !== 'alternate') return true; // a plain shell scrolls normally
+      if (ev.deltaY < 0) enterScrollbackRef.current?.();
+      return false;
+    });
+
     term.options.theme = { ...TERM_THEME, extendedAnsi: EXTENDED_PALETTE };
     // Force default foreground to white via OSC 10 — theme.foreground doesn't work in xterm.js 5.5
     term.write('\x1b]10;#cdd6f4\x07');
