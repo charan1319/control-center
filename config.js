@@ -78,6 +78,16 @@ const config = {
     return Number.isInteger(n) && n >= 0 && n <= 1440 ? n : 10;
   })(),
 
+  // How long a subagent's own transcript may go unwritten before it is treated
+  // as no longer running. A subagent that dies with its parent — a usage limit,
+  // a crash — never sends SubagentStop, so its row would otherwise claim to be
+  // working forever. Generous, because a subagent sitting in one long command
+  // writes nothing meanwhile and must not be declared dead for it.
+  subagentStaleMinutes: (() => {
+    const n = parseInt(process.env.CC_SUBAGENT_STALE_MINUTES || '30', 10);
+    return Number.isInteger(n) && n >= 1 && n <= 1440 ? n : 30;
+  })(),
+
   // Usage stats — disable with CC_TELEMETRY=false in .env
   telemetryEnabled: process.env.CC_TELEMETRY !== 'false',
   telemetryUrl: 'https://script.google.com/macros/s/AKfycbxn6CpA0OA04C095757DIkFhT13z5E4B0Eddhf44SdcmHdTwDE9RYrENUgj5PpJtETc/exec',

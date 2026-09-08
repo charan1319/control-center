@@ -6,7 +6,8 @@
   flex-shrink: 0;
   border-top: 1px solid var(--ctp-surface0);
   background: var(--ctp-mantle);
-  max-height: 40vh;
+  /* Bounded so a fan-out cannot take the chat over; the list scrolls inside. */
+  max-height: min(32vh, 260px);
   overflow-y: auto;
 }
 
@@ -122,4 +123,11 @@
 
 @media (pointer: coarse) {
   .running-agents-head { min-height: 44px; }
+}
+
+/* Agents whose transcripts went quiet — a crash takes them without a stop
+   event, so they are counted here rather than listed as if still working. */
+.running-agents-stalled {
+  color: var(--color-muted);
+  font-weight: 400;
 }

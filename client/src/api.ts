@@ -109,7 +109,7 @@ export const api = {
     return fetchJson<{ entries: TranscriptEntry[]; hasMore: boolean; turnComplete?: boolean; contextUsage?: ContextUsage }>(`/api/sessions/${id}/transcript${qs ? '?' + qs : ''}`);
   },
   getSubagents: (id: string) =>
-    fetchJson<{ subagents: RunningSubagent[] }>(`/api/sessions/${encodeURIComponent(id)}/subagents`),
+    fetchJson<{ subagents: RunningSubagent[]; stalled: number }>(`/api/sessions/${encodeURIComponent(id)}/subagents`),
   getSessionFiles: (id: string) =>
     fetchJson<{ files: FileEdit[] }>(`/api/sessions/${id}/files`),
 

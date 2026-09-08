@@ -460,6 +460,29 @@ export function pendingLaunchState({ createdAt, now, paneAlive, backstopMs, stal
   return { keep: true, stalled: now - createdAt >= stallMs };
 }
 
+// Whether a subagent is still working, judged by its own transcript.
+//
+// A subagent ends properly with SubagentStop, but one that dies with its parent
+// — Claude Code hitting a usage limit, a crash — sends nothing at all, and its
+// row goes on claiming to be active indefinitely. Five such rows sat in this
+// dashboard for over two hours saying "working" while their transcripts had not
+// been touched since the moment they died.
+//
+// The parent is no help: it survives a usage limit and keeps heartbeating. The
+// subagent's own transcript is the signal — the dead ones had been silent for
+// 133+ minutes while the live ones were being written that second.
+//
+// The threshold is deliberately generous. A subagent sitting inside one long
+// command writes nothing while it waits, and calling that dead would be worse
+// than showing a crashed one a while longer.
+export function subagentLiveness({ mtimeMs, now, startedMs, staleAfterMs }) {
+  // No transcript yet: it has only just been spawned, so judge it by its age.
+  const lastSign = Number.isFinite(mtimeMs) ? mtimeMs : startedMs;
+  if (!Number.isFinite(lastSign)) return { running: true, quietMs: 0 };
+  const quietMs = Math.max(0, now - lastSign);
+  return { running: quietMs < staleAfterMs, quietMs };
+}
+
 const CODEX_COMPACT_COMMAND = '/compact';
 
 // Type a line into a Codex pane and submit it.
@@ -572,7 +595,20 @@ function cleanupZombies() {
     if (s.tmux_target && liveTmuxNames.has(s.tmux_target)) continue;
 
     const createdMs = s.created_at ? new Date(s.created_at.replace(' ', 'T') + 'Z').getTime() : now;
-    if (s.tmux_target) {
+    if (s.parent_session_id) {
+      // A subagent has no pane of its own and never heartbeats, and one that
+      // died with its parent sends no SubagentStop — so counting silence from
+      // creation would reap a healthy long-running agent and keep a dead one.
+      // Its transcript is the only real sign of life.
+      let mtimeMs = NaN;
+      const file = listSubagentTranscripts(s.transcript)
+        .find(f => basename(f.path) === `agent-${s.session_id}.jsonl`);
+      if (file) { try { mtimeMs = statSync(file.path).mtimeMs; } catch { /* vanished */ } }
+      const { running } = subagentLiveness({
+        mtimeMs, now, startedMs: createdMs, staleAfterMs: config.subagentStaleMinutes * 60_000,
+      });
+      if (running) continue;
+    } else if (s.tmux_target) {
       // Launched or linked through tmux: once the pane is gone, so is the
       // agent (exit, Ctrl-C, host reboot). A short grace after creation covers
       // a pane that is still being set up.
@@ -2714,6 +2750,11 @@ export async function buildServer(opts = {}) {
       // The meta file carries the label the delegating agent wrote for the job;
       // reconstructing one from the prompt is only the fallback.
       const meta = file ? readSubagentMeta(file) : null;
+      let mtimeMs = NaN;
+      if (file) { try { mtimeMs = statSync(file).mtimeMs; } catch { /* vanished */ } }
+      const { running, quietMs } = subagentLiveness({
+        mtimeMs, now, startedMs, staleAfterMs: config.subagentStaleMinutes * 60_000,
+      });
       return {
         session_id: r.session_id,
         model: meta?.model || r.model || null,
@@ -2722,9 +2763,18 @@ export async function buildServer(opts = {}) {
         running_seconds: Number.isFinite(startedMs) ? Math.max(0, Math.round((now - startedMs) / 1000)) : null,
         task: meta?.description || (file ? readSubagentTask(file) : ''),
         activity: file ? readSubagentActivity(file) : null,
+        running,
+        quiet_seconds: Math.round(quietMs / 1000),
       };
     });
-    return { subagents };
+
+    // An agent that stopped writing is not working, whatever its row says. It is
+    // reported as a count rather than listed, so a crash that took six of them
+    // does not fill the chat with things that are not happening.
+    return {
+      subagents: subagents.filter(s => s.running),
+      stalled: subagents.filter(s => !s.running).length,
+    };
   });
 
   // ──────────────────────────────────────────────
