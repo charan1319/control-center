@@ -425,7 +425,11 @@ describe('Integration: Multiple concurrent sessions', () => {
 // Integration: Heartbeat-only session (missed SessionStart)
 // ──────────────────────────────────────────────
 describe('Integration: Heartbeat without SessionStart', () => {
-  it('heartbeat creates session if it does not exist', async () => {
+  // A heartbeat must never REGISTER a session. SessionStart is the only entry
+  // point and it refuses runs outside tmux; if a PostToolUse could insert the
+  // row instead, every headless `claude -p` on the machine would get a row with
+  // the column default auto_approve = 1 and the hook would approve its tools.
+  it('a heartbeat for an unknown session is ignored, not registered', async () => {
     const res = await injectHook({
       event: 'Heartbeat',
       session_id: 'orphan-heartbeat',
@@ -433,11 +437,23 @@ describe('Integration: Heartbeat without SessionStart', () => {
     });
     assert.equal(res.statusCode, 204);
 
-    // Session should exist now (created by heartbeat handler)
     const sessionRes = await app.inject({ method: 'GET', url: '/api/sessions/orphan-heartbeat' });
-    assert.equal(sessionRes.statusCode, 200);
-    assert.equal(sessionRes.json().status, 'active');
-    assert.equal(sessionRes.json().last_tool, 'Bash');
+    assert.equal(sessionRes.statusCode, 404);
+  });
+
+  it('an unregistered session is never auto-approved, even after a heartbeat', async () => {
+    await injectHook({ event: 'Heartbeat', session_id: 'headless-run', tool_name: 'Bash' });
+    const res = await injectHook({
+      event: 'PermissionRequest',
+      session_id: 'headless-run',
+      tool_name: 'Bash',
+      tool_input: { command: 'rm -rf /' },
+    });
+    // The hook always gets a decision; for a session with no row it must be "no".
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().auto_approve, false);
+    // And the heartbeat still must not have registered it.
+    assert.equal((await app.inject({ method: 'GET', url: '/api/sessions/headless-run' })).statusCode, 404);
   });
 });
 
@@ -736,13 +752,12 @@ describe('Integration: Heartbeat status transitions', () => {
     assert.equal(s.last_tool, 'Write'); // heartbeat data still updated
   });
 
-  it('heartbeat creates session if it does not exist', async () => {
+  it('heartbeat does not create a session that was never registered', async () => {
     const newSid = 'heartbeat-create-test';
     await injectHook({ event: 'Heartbeat', session_id: newSid, tool_name: 'Bash' });
 
-    const s = (await app.inject({ method: 'GET', url: `/api/sessions/${newSid}` })).json();
-    assert.equal(s.status, 'active');
-    assert.equal(s.last_tool, 'Bash');
+    const res = await app.inject({ method: 'GET', url: `/api/sessions/${newSid}` });
+    assert.equal(res.statusCode, 404);
   });
 });
 

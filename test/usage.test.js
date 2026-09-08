@@ -9,7 +9,7 @@ process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
 process.env.CC_PRICING_REFRESH = 'false'; // no network; bundled fallback prices
 const { buildServer } = await import('../server.js');
-const { sumTranscriptUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readContextUsage } = await import('../transcript.js');
+const { sumTranscriptUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readContextUsage, readClaudeCostState, sumBuckets } = await import('../transcript.js');
 
 // A Claude transcript: usage is per-assistant-message and disjoint.
 const claudeT = join(tmpDir, 'claude.jsonl');
@@ -103,15 +103,15 @@ describe('incremental Claude reads (readClaudeUsageDelta)', () => {
     const f = join(tmpDir, 'grow.jsonl');
     writeFileSync(f, JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 5, cache_read_input_tokens: 10, output_tokens: 3 } } }) + '\n');
     const first = readClaudeUsageDelta(f, 0);
-    assert.equal(first.buckets.uncachedInput, 5);
-    assert.equal(first.buckets.output, 3);
+    assert.equal(sumBuckets(first.byModel).uncachedInput, 5);
+    assert.equal(sumBuckets(first.byModel).output, 3);
     assert.equal(first.offset, first.size); // consumed up to the trailing newline
 
     // Append a second line; reading from the stored offset sees only the new one.
     appendFileSync(f, JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 7, cache_read_input_tokens: 0, output_tokens: 2 } } }) + '\n');
     const second = readClaudeUsageDelta(f, first.offset);
-    assert.equal(second.buckets.uncachedInput, 7);
-    assert.equal(second.buckets.output, 2);
+    assert.equal(sumBuckets(second.byModel).uncachedInput, 7);
+    assert.equal(sumBuckets(second.byModel).output, 2);
     assert.equal(second.offset, second.size);
   });
 
@@ -120,23 +120,23 @@ describe('incremental Claude reads (readClaudeUsageDelta)', () => {
     const usage = { input_tokens: 5, cache_read_input_tokens: 10, output_tokens: 3 };
     writeFileSync(f, JSON.stringify({ type: 'assistant', message: { id: 'msg_S', usage } }) + '\n');
     const first = readClaudeUsageDelta(f, 0);
-    assert.equal(first.buckets.output, 3);
-    assert.equal(first.lastId, 'msg_S');
+    assert.equal(sumBuckets(first.byModel).output, 3);
+    assert.deepEqual(first.last, { id: 'msg_S', output: 3 });
     // The message's second content block is written later, then a new message.
     appendFileSync(f,
       JSON.stringify({ type: 'assistant', message: { id: 'msg_S', usage } }) + '\n' +
       JSON.stringify({ type: 'assistant', message: { id: 'msg_T', usage: { input_tokens: 1, output_tokens: 7 } } }) + '\n');
-    const second = readClaudeUsageDelta(f, first.offset, first.lastId);
-    assert.equal(second.buckets.output, 7); // msg_S not counted again
-    assert.equal(second.buckets.uncachedInput, 1);
-    assert.equal(second.lastId, 'msg_T');
+    const second = readClaudeUsageDelta(f, first.offset, first.last);
+    assert.equal(sumBuckets(second.byModel).output, 7); // msg_S not counted again
+    assert.equal(sumBuckets(second.byModel).uncachedInput, 1);
+    assert.deepEqual(second.last, { id: 'msg_T', output: 7 });
   });
 
   it('does not consume a half-written final line', () => {
     const f = join(tmpDir, 'partial.jsonl');
     writeFileSync(f, JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { output_tokens: 1 } } }) + '\n' + '{"type":"assistant","message":{"usage":{"output_tokens":9');
     const r = readClaudeUsageDelta(f, 0);
-    assert.equal(r.buckets.output, 1); // only the complete line counted
+    assert.equal(sumBuckets(r.byModel).output, 1); // only the complete line counted
     assert.ok(r.offset < r.size); // the partial line is left for next time
   });
 });

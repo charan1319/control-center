@@ -12,7 +12,7 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts } from './transcript.js';
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
@@ -373,8 +373,10 @@ export function parseCodexPrompt(screen) {
     }
     tool_input = parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 500) || null;
   }
+  // Wording taken from the Codex 0.153.4 binary: "Would you like to run the
+  // following command?" and "Would you like to make the following edits?".
   const tool_name = /run the following command/i.test(screen) ? 'exec'
-    : /apply the following (changes|patch)/i.test(screen) ? 'apply_patch'
+    : /make the following edits/i.test(screen) ? 'apply_patch'
     : 'approval';
   return { tool_name, tool_input };
 }
@@ -402,9 +404,13 @@ export function codexCompactDecision({ pct, threshold, idle, busy, hasPrompt, ar
 // Detect Codex's composer state from a captured pane. Kept next to the
 // decision so both are covered by the same tests when Codex's wording drifts.
 export function codexPaneState(screen) {
+  // Only the composer at the bottom of the pane says what Codex is doing;
+  // matching the whole capture would let agent output that quotes either phrase
+  // ("press Esc to interrupt…") flip the state.
+  const tail = (screen || '').split('\n').filter(l => l.trim()).slice(-4).join('\n');
   return {
-    idle: /Ask Codex to do anything/.test(screen || ''),
-    busy: /to interrupt/.test(screen || ''),
+    idle: /Ask Codex to do anything/.test(tail),
+    busy: /to interrupt/.test(tail),
   };
 }
 
@@ -817,52 +823,19 @@ export async function buildServer(opts = {}) {
     return best ? best.path : null;
   }
 
-  // Watch a Codex session's rollout for tool calls (heartbeats, file edits) and
-  // escalation requests (permission prompts).
+  // Watch a Codex session's rollout for tool calls (heartbeats, file edits).
+  // Approval prompts come from the pane poller (pollCodexPrompts), not here:
+  // current Codex records no approval request in its rollout.
   function armCodexWatcher(sessionId, transcriptPath) {
     codexWatcher.startWatching(sessionId, transcriptPath, (hb) => {
       db.upsertHeartbeat({ session_id: sessionId, tool_name: hb.tool_name });
       if (hb.file_path) db.insertFileEdit(sessionId, hb.file_path, hb.tool_name);
       const cur = db.getSession(sessionId);
-      // The heartbeat for an escalation's own function_call arrives right after
-      // the permission signal and must not downgrade waiting_permission.
+      // A heartbeat for the very call that is awaiting approval must not
+      // downgrade waiting_permission.
       if (cur && cur.status !== 'stopped' && cur.status !== 'waiting_permission') {
         db.updateStatus(sessionId, 'active');
         broadcastSessionUpdate(db.getSession(sessionId));
-      }
-    }, (perm) => {
-      if (perm.waiting) {
-        const sess = db.getSession(sessionId);
-        const willAutoApprove = shouldAutoApprove(
-          { tool_name: perm.tool_name, tool_input: perm.tool_input, cli_type: 'codex' },
-          sess
-        );
-        if (willAutoApprove && sess?.tmux_target && /^[a-zA-Z0-9_-]+$/.test(sess.tmux_target)) {
-          // Auto-approve: send Enter to the Codex TUI permission prompt after a short delay
-          const target = ptyManager.exactTarget(sess.tmux_target);
-          setTimeout(() => {
-            try {
-              execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 5_000 });
-            } catch { /* tmux pane may be gone */ }
-          }, 800);
-          // Don't set waiting_permission — it was auto-approved
-        } else if (!willAutoApprove) {
-          db.updateStatus(sessionId, 'waiting_permission');
-          db.setPendingPermission(sessionId, perm.tool_name || null, perm.tool_input || null);
-          const updated = db.getSession(sessionId);
-          if (updated) {
-            broadcastSessionUpdate(updated);
-            broadcastEvent({ session_id: sessionId, event: 'PermissionRequest', tool_name: perm.tool_name });
-          }
-        }
-      } else {
-        // Escalation resolved (approved or denied in TUI)
-        const cur = db.getSession(sessionId);
-        if (cur?.status === 'waiting_permission') {
-          db.updateStatus(sessionId, 'active');
-          db.clearPendingPermission(sessionId);
-          broadcastSessionUpdate(db.getSession(sessionId));
-        }
       }
     });
   }
@@ -1453,10 +1426,12 @@ export async function buildServer(opts = {}) {
       db.setLastIdleSignal(session_id, new Date().toISOString());
     }
 
-    // 1f. Handle SessionEnd — mark stopped and run end-of-session logic
+    // 1f. Handle SessionEnd — mark stopped and run end-of-session logic.
+    // No tmux_target requirement: a session whose auto-link failed would
+    // otherwise never stop, lingering until the 4h silence rule.
     if (event === 'SessionEnd') {
       const sess = db.getSession(session_id);
-      if (sess && sess.tmux_target) {
+      if (sess) {
         if (sess.status !== 'stopped') {
           db.updateStatus(session_id, 'stopped');
         }
@@ -1501,9 +1476,14 @@ export async function buildServer(opts = {}) {
 
     // 3. Handle heartbeats (lightweight — skip event log)
     if (event === 'Heartbeat') {
-      // Ensure session row exists for FK (uses INSERT ... ON CONFLICT DO NOTHING
-      // so it won't overwrite status on existing sessions — avoids resetting
-      // 'waiting_permission' back to 'active' if a late heartbeat arrives)
+      // A heartbeat must never REGISTER a session. SessionStart is the only
+      // entry point and it refuses runs outside tmux; letting a PostToolUse
+      // insert the row instead would give every headless `claude -p` on this
+      // machine a row with the column default auto_approve = 1 (full), and the
+      // PermissionRequest hook would then approve its every tool.
+      if (!db.getSession(session_id)) return reply.status(204).send();
+      // Keeps an existing row's status honest without clobbering
+      // 'waiting_permission'/'stopped' (see db.ensureSession).
       db.ensureSession(session_id);
       db.upsertHeartbeat({ session_id, tool_name: payload.tool_name });
       if (payload.file_path) {
@@ -1806,7 +1786,8 @@ export async function buildServer(opts = {}) {
         // Codex's Rust TUI needs text typed via send-keys -l (not paste-buffer, which
         // uses bracketed paste sequences that Codex ignores). A delay between text and
         // Enter lets the TUI finish processing input before submission.
-        execFileSync('tmux', ['send-keys', '-t', target, '-l', text], { timeout: 10_000 });
+        // "--" so a message starting with "-" is not parsed as a tmux option.
+        execFileSync('tmux', ['send-keys', '-t', target, '-l', '--', text], { timeout: 10_000 });
         await new Promise(resolve => setTimeout(resolve, 200));
         execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 10_000 });
       } else {
@@ -2126,56 +2107,115 @@ export async function buildServer(opts = {}) {
   // Claude usage is summed only over bytes added since last time, and Codex's
   // cumulative total is read from the file tail — a large transcript is never
   // re-read whole, keeping this off the event-loop hot path.
+  const bucketTotal = (b) => (b.uncachedInput || 0) + (b.cacheRead || 0) + (b.cacheWrite || 0) + (b.cacheWrite1h || 0) + (b.output || 0);
+
+  // The last-counted-message marker is stored as JSON; rows written before it
+  // held a bare message id.
+  const parseLast = (v) => {
+    if (!v) return null;
+    if (typeof v === 'object') return v;
+    try { const o = JSON.parse(v); return o && typeof o === 'object' ? o : { id: String(v), output: 0 }; }
+    catch { return { id: String(v), output: 0 }; }
+  };
+
   function refreshSessionCost(sessionLike) {
     if (!sessionLike?.session_id) return null;
     const session = db.getSession(sessionLike.session_id) || sessionLike;
     if (!session.transcript) return null;
-    if (session.parent_session_id) return null; // subagent tokens are part of the parent transcript
+    if (session.parent_session_id) return null; // a subagent's cost is in its parent's ledger
     let size;
     try { size = statSync(session.transcript).size; } catch { return null; }
-    const model = session.model && session.model !== '<synthetic>' ? session.model : null;
+    const sessionModel = session.model && session.model !== '<synthetic>' ? session.model : null;
 
-    // Nothing appended since we last read it → recompute cost from stored
-    // buckets only (in case prices changed), no file read.
-    const priorTotal = (session.cost_uncached_input || 0) + (session.cost_cache_read || 0) + (session.cost_cache_write || 0) + (session.cost_output || 0);
-    if (session.cost_updated_at && size === (session.cost_src_size || 0) && priorTotal > 0) {
-      const buckets = {
-        uncachedInput: session.cost_uncached_input, cacheRead: session.cost_cache_read,
-        cacheWrite: session.cost_cache_write, output: session.cost_output,
-      };
-      const { costUsd, priced, model: pricedModel } = pricing.costFor(buckets, model);
-      db.updateSessionCost(session.session_id, { ...buckets, costUsd, priced, model: pricedModel || model, srcOffset: session.cost_src_offset || 0, srcSize: size, srcLastId: session.cost_src_last_id });
-      return { ...buckets, totalTokens: priorTotal, costUsd, priced, model: pricedModel || model };
+    // Usage lines that name no model (older transcript formats) fall back to
+    // the model the session registered with, rather than counting as unknown.
+    // Returns a fresh map: merging into the caller's bucket objects would
+    // double-count when this runs twice on the same input (price, then store).
+    const named = (byModel) => {
+      if (!byModel.unknown || !sessionModel || sessionModel === 'unknown') return byModel;
+      const { unknown, ...rest } = byModel;
+      return mergeByModel(mergeByModel({}, rest), { [sessionModel]: unknown });
+    };
+
+    // Persist a {model: buckets} map with its cost; returns the payload shape.
+    const store = (raw, { costUsd, priced, source, offset, lastId, subState, subSize }) => {
+      const byModel = named(raw);
+      const totals = sumBuckets(byModel);
+      if (totals.totalTokens === 0) return null;
+      const dominant = Object.entries(byModel).sort((a, b) => bucketTotal(b[1]) - bucketTotal(a[1]))[0]?.[0] || sessionModel;
+      db.updateSessionCost(session.session_id, {
+        ...totals, costUsd, priced, model: dominant, byModel, source,
+        srcOffset: offset, srcSize: size, srcLastId: lastId ? JSON.stringify(lastId) : null,
+        subState: subState ?? (session.cost_sub_state ? JSON.parse(session.cost_sub_state) : null),
+        subSize: subSize ?? (session.cost_sub_size || 0),
+      });
+      return { ...totals, byModel, costUsd, priced, model: dominant, source };
+    };
+
+    const stored = session.cost_by_model ? (() => { try { return JSON.parse(session.cost_by_model); } catch { return null; } })() : null;
+    // A session's subagents write their own transcripts; their growth counts as
+    // a change just like the parent file's.
+    const subFiles = session.cli_type === 'codex' ? [] : listSubagentTranscripts(session.transcript);
+    const subSize = subFiles.reduce((a, f) => a + f.size, 0);
+    const unchanged = session.cost_updated_at && size === (session.cost_src_size || 0) && subSize === (session.cost_sub_size || 0);
+
+    // Claude Code writes its own ledger (a "cost-state" line) when a session
+    // ends. It is the tool's own accounting — correct cache-write tier, one
+    // figure per model, and it includes the subagent transcripts and the small
+    // Haiku side calls that never appear in this file. Always prefer it.
+    if (session.cli_type !== 'codex') {
+      if (unchanged && session.cost_source === 'ledger' && stored) {
+        return { ...sumBuckets(stored), byModel: stored, costUsd: session.cost_usd || 0, priced: !!session.cost_priced, model: session.cost_model, source: 'ledger' };
+      }
+      const ledger = readClaudeCostState(session.transcript);
+      if (ledger) {
+        // Keep each model's own figure from the ledger so the by-model view
+        // adds up to the same total.
+        const byModel = ledger.byModel;
+        return store(byModel, {
+          costUsd: ledger.costUsd, priced: !ledger.hasUnknownModelCost, source: 'ledger',
+          offset: size, lastId: parseLast(session.cost_src_last_id),
+        });
+      }
     }
 
-    let buckets, offset, lastId = null;
+    // No ledger (a live session, or Codex): reconstruct from usage blocks.
+    if (unchanged && stored && bucketTotal(sumBuckets(stored)) > 0) {
+      // Nothing appended; only re-price, in case the price table changed.
+      const { costUsd, priced } = pricing.costForByModel(named(stored));
+      return store(stored, { costUsd, priced, source: 'computed', offset: session.cost_src_offset || 0, lastId: parseLast(session.cost_src_last_id) });
+    }
+
+    let byModel, offset, lastId = null, subState;
     if (session.cli_type === 'codex') {
       const r = readCodexUsageAbsolute(session.transcript); // cumulative → absolute from the tail
       if (!r) return null;
-      buckets = r.buckets;
+      byModel = { [sessionModel || 'unknown']: r.buckets };
       offset = r.size;
     } else {
       // A shrunk file means it was rotated/truncated — restart from zero.
       const from = size < (session.cost_src_offset || 0) ? 0 : (session.cost_src_offset || 0);
-      const base = from === 0
-        ? { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
-        : { uncachedInput: session.cost_uncached_input || 0, cacheRead: session.cost_cache_read || 0, cacheWrite: session.cost_cache_write || 0, output: session.cost_output || 0 };
-      const delta = readClaudeUsageDelta(session.transcript, from, from === 0 ? null : session.cost_src_last_id);
+      const delta = readClaudeUsageDelta(session.transcript, from, from === 0 ? null : parseLast(session.cost_src_last_id));
       if (!delta) return null;
-      buckets = {
-        uncachedInput: base.uncachedInput + delta.buckets.uncachedInput,
-        cacheRead: base.cacheRead + delta.buckets.cacheRead,
-        cacheWrite: base.cacheWrite + delta.buckets.cacheWrite,
-        output: base.output + delta.buckets.output,
-      };
+      const fresh = from === 0;
+      byModel = fresh ? {} : mergeByModel({}, stored || {});
+      mergeByModel(byModel, delta.byModel);
       offset = delta.offset;
-      lastId = delta.lastId;
+      lastId = delta.last;
+      // Add each subagent transcript's new bytes, tracking a read offset per file.
+      const prevSub = (!fresh && session.cost_sub_state) ? (() => { try { return JSON.parse(session.cost_sub_state); } catch { return {}; } })() : {};
+      subState = {};
+      for (const f of subFiles) {
+        const prev = prevSub[f.path];
+        const subFrom = prev && f.size >= prev.o ? prev.o : 0;
+        const d = readClaudeUsageDelta(f.path, subFrom, subFrom === 0 ? null : prev?.l);
+        if (!d) continue;
+        mergeByModel(byModel, d.byModel);
+        subState[f.path] = { o: d.offset, l: d.last };
+      }
     }
-    const total = buckets.uncachedInput + buckets.cacheRead + buckets.cacheWrite + buckets.output;
-    if (total === 0) return null;
-    const { costUsd, priced, model: pricedModel } = pricing.costFor(buckets, model);
-    db.updateSessionCost(session.session_id, { ...buckets, costUsd, priced, model: pricedModel || model, srcOffset: offset, srcSize: size, srcLastId: lastId });
-    return { ...buckets, totalTokens: total, costUsd, priced, model: pricedModel || model };
+    const { costUsd, priced } = pricing.costForByModel(named(byModel));
+    return store(byModel, { costUsd, priced, source: 'computed', offset, lastId, subState, subSize });
   }
   fastify.decorate('refreshSessionCost', refreshSessionCost);
 
@@ -2184,19 +2224,26 @@ export async function buildServer(opts = {}) {
       uncachedInput: session.cost_uncached_input || 0,
       cacheRead: session.cost_cache_read || 0,
       cacheWrite: session.cost_cache_write || 0,
+      cacheWrite1h: session.cost_cache_write_1h || 0,
       output: session.cost_output || 0,
       costUsd: session.cost_usd || 0,
       priced: !!session.cost_priced,
       model: session.cost_model || session.model || null,
+      source: session.cost_source || null,
     };
-    const total = u.uncachedInput + u.cacheRead + u.cacheWrite + u.output;
+    const total = u.uncachedInput + u.cacheRead + u.cacheWrite + u.cacheWrite1h + u.output;
     return {
       session_id: session.session_id,
       model: u.model,
       cli_type: session.cli_type,
       priced: u.priced,
       costUsd: u.costUsd,
-      tokens: { uncachedInput: u.uncachedInput, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, output: u.output, total },
+      // 'ledger' = the CLI's own figure, 'computed' = our reconstruction
+      source: u.source || null,
+      tokens: {
+        uncachedInput: u.uncachedInput, cacheRead: u.cacheRead,
+        cacheWrite: (u.cacheWrite || 0) + (u.cacheWrite1h || 0), output: u.output, total,
+      },
     };
   }
 
@@ -2209,13 +2256,17 @@ export async function buildServer(opts = {}) {
   // Aggregate cost/token view. ?days=N (default 30, 0 = all time).
   fastify.get('/api/usage', async (request) => {
     const days = clampInt(request.query.days, 30, 0, 3650);
-    const sinceIso = days === 0 ? '1970-01-01' : new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+    // created_at is 'YYYY-MM-DD HH:MM:SS' (UTC), so compare against a full
+    // timestamp — a date-only bound would include the whole of the Nth day back
+    // and make ?days=1 cover up to 48 hours.
+    const sinceIso = days === 0 ? '1970-01-01 00:00:00'
+      : new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 19).replace('T', ' ');
     // Price any session not costed yet so it appears in the totals right away
     // (the periodic sweep would otherwise be the first to reach it), yielding
     // between files so a first-open of many large transcripts never blocks.
     await priceSessionsSpread(db.getUnpricedSessionsWithTranscript());
     const totals = db.getUsageTotals(sinceIso);
-    const grandTokens = totals.uncachedInput + totals.cacheRead + totals.cacheWrite + totals.output;
+    const grandTokens = totals.uncachedInput + totals.cacheRead + totals.cacheWrite + totals.cacheWrite1h + totals.output;
     return {
       days,
       pricing: pricing.pricingMeta(),
@@ -2223,23 +2274,53 @@ export async function buildServer(opts = {}) {
         costUsd: totals.costUsd,
         tokens: {
           uncachedInput: totals.uncachedInput, cacheRead: totals.cacheRead,
-          cacheWrite: totals.cacheWrite, output: totals.output, total: grandTokens,
+          cacheWrite: totals.cacheWrite + totals.cacheWrite1h, output: totals.output, total: grandTokens,
         },
         unpricedSessions: totals.unpricedSessions || 0,
       },
       byDay: db.getUsageByDay(sinceIso),
-      byModel: db.getUsageByModel(sinceIso).map(m => ({
-        model: m.model, cli_type: m.cli_type, sessions: m.sessions, costUsd: m.costUsd,
-        tokens: m.uncachedInput + m.cacheRead + m.cacheWrite + m.output,
-        priced: !!m.allPriced,
-      })),
+      byModel: aggregateByModel(db.getUsageRowsForModels(sinceIso)),
       topSessions: db.getTopSessionsByCost(sinceIso, 15),
     };
   });
 
+  // Roll the per-session {model: buckets} maps up into one row per model. A
+  // session that used several models contributes to each of them, which a SQL
+  // GROUP BY on a single model column could not express.
+  function aggregateByModel(rows) {
+    const acc = new Map();
+    for (const r of rows) {
+      let byModel = null;
+      if (r.byModel) { try { byModel = JSON.parse(r.byModel); } catch { /* fall through */ } }
+      if (!byModel) {
+        // Rows priced before the per-model breakdown existed.
+        byModel = { [r.cost_model || r.model || 'unknown']: {
+          uncachedInput: r.uncachedInput, cacheRead: r.cacheRead,
+          cacheWrite: r.cacheWrite, cacheWrite1h: r.cacheWrite1h, output: r.output,
+        } };
+      }
+      for (const [model, b] of Object.entries(byModel)) {
+        const cur = acc.get(model) || { model, cli_type: r.cli_type, sessions: 0, costUsd: 0, tokens: 0, priced: true };
+        // A ledger row carries the CLI's own per-model figure; only reconstruct
+        // a price when it does not.
+        const fromLedger = typeof b.costUsd === 'number';
+        const { costUsd, priced } = fromLedger ? { costUsd: b.costUsd, priced: true } : pricing.costFor(b, model);
+        cur.sessions += 1;
+        cur.costUsd += costUsd;
+        cur.tokens += bucketTotal(b);
+        if (!priced) cur.priced = false;
+        acc.set(model, cur);
+      }
+    }
+    return [...acc.values()].sort((a, b) => b.costUsd - a.costUsd);
+  }
+
   // Manual pricing refresh (the table also refreshes on startup and daily).
+  // Clearing cost_updated_at makes the next aggregate re-price every session at
+  // the new rates; without it a price change would never reach historical rows.
   fastify.post('/api/usage/refresh-pricing', async () => {
     const changed = await pricing.refreshPricing({ force: true });
+    if (changed) db.clearComputedCostTimestamps();
     return { refreshed: changed, pricing: pricing.pricingMeta() };
   });
 
@@ -3139,21 +3220,33 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       } catch { continue; } // pane gone: the reaper handles it
       const prompt = parseCodexPrompt(screen);
       const key = prompt ? `${prompt.tool_name}:${prompt.tool_input || ''}` : null;
-      const seen = codexPrompts.get(s.session_id);
-      if (key && key !== seen) {
-        codexPrompts.set(s.session_id, key);
+      const seen = codexPrompts.get(s.session_id); // { key, answeredAt } | undefined
+      // Approval prompts take "y" (option 1, "Yes, proceed"); onboarding dialogs
+      // only take Enter (their default is "Yes").
+      const answerPrompt = () => {
+        try {
+          const answer = (prompt.tool_name === 'trust_directory' || prompt.tool_name === 'dialog') ? 'Enter' : 'y';
+          execFileSync('tmux', ['send-keys', '-t', ptyManager.exactTarget(s.tmux_target), answer], { timeout: 5_000 });
+          return true;
+        } catch { return false; } // pane gone
+      };
+      // The same prompt still on screen well after we answered it means either
+      // the keystroke never landed or a second identical prompt followed within
+      // one poll interval, so the pane is blocked on an answer nobody will give.
+      const unanswered = key && seen?.key === key && seen.answeredAt && (Date.now() - seen.answeredAt) > 15_000;
+      if (unanswered) {
+        answerPrompt();
+        codexPrompts.set(s.session_id, { key, answeredAt: Date.now() });
+      } else if (key && key !== seen?.key) {
         const autoApproved = shouldAutoApprove({ tool_name: prompt.tool_name, tool_input: prompt.tool_input, cli_type: 'codex' }, s);
+        codexPrompts.set(s.session_id, { key, answeredAt: autoApproved ? Date.now() : null });
         const inserted = db.insertEvent({
           session_id: s.session_id, event: 'PermissionRequest',
           tool_name: prompt.tool_name, tool_input: prompt.tool_input,
           raw: JSON.stringify({ source: 'codex-tui', auto_approved: autoApproved }),
         });
         if (autoApproved) {
-          try {
-            // Approval prompts take "y"; onboarding dialogs only take Enter (their default is "Yes")
-            const answer = (prompt.tool_name === 'trust_directory' || prompt.tool_name === 'dialog') ? 'Enter' : 'y';
-            execFileSync('tmux', ['send-keys', '-t', ptyManager.exactTarget(s.tmux_target), answer], { timeout: 5_000 });
-          } catch { /* pane gone */ }
+          answerPrompt();
         } else {
           db.updateStatus(s.session_id, 'waiting_permission');
           db.setPendingPermission(s.session_id, prompt.tool_name, prompt.tool_input);

@@ -52,6 +52,13 @@ describe('codexPaneState', () => {
   it('detects a running turn', () => {
     assert.equal(codexPaneState(BUSY).busy, true);
   });
+  it('ignores the markers when they appear in agent output rather than the composer', () => {
+    // Only the composer block at the bottom describes the session's state.
+    const chatter = 'The docs say to press Esc to interrupt a run.\n'.repeat(20)
+      + '────────\n› Ask Codex to do anything\n  gpt-6-astra xhigh · /tmp/x\n  ? for shortcuts';
+    assert.deepEqual(codexPaneState(chatter), { idle: true, busy: false });
+  });
+
   it('a running turn is never treated as idle-only', () => {
     // Even if both markers appear, busy must win at the decision layer.
     const both = IDLE + '\n' + BUSY;

@@ -54,8 +54,12 @@ const config = {
   claudeAutocompact: (() => {
     const v = (process.env.CC_CLAUDE_AUTOCOMPACT || 'auto').trim().toLowerCase();
     if (v === 'auto' || v === '') return 'auto';
-    const n = parseInt(v, 10);
-    return Number.isInteger(n) && n >= 100_000 && n <= 1_000_000 ? n : 'auto';
+    // Accept the same shorthand Claude Code's own flag documents: "500k", "1m".
+    const m = /^(\d+(?:\.\d+)?)\s*([km]?)$/.exec(v);
+    if (!m) return 'auto';
+    const scale = m[2] === 'k' ? 1_000 : m[2] === 'm' ? 1_000_000 : 1;
+    const n = Math.round(parseFloat(m[1]) * scale);
+    return Number.isFinite(n) && n >= 100_000 && n <= 1_000_000 ? n : 'auto';
   })(),
   // Codex has no window flag, so the server sends `/compact` to a launched
   // Codex session when its context passes this percent (0 = off, max 95).

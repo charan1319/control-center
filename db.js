@@ -54,6 +54,17 @@ try { db.exec("ALTER TABLE sessions ADD COLUMN cost_src_size INTEGER DEFAULT 0")
 // The Claude message.id counted last, so a response whose content-block lines
 // straddle two incremental reads is still counted once.
 try { db.exec("ALTER TABLE sessions ADD COLUMN cost_src_last_id TEXT"); } catch { /* already exists */ }
+// Token buckets per model, as JSON: a session that switches models must be
+// billed per model, and the by-model view aggregates these.
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_by_model TEXT"); } catch { /* already exists */ }
+// 1-hour-TTL cache writes, billed at 2x base input (5-minute writes at 1.25x).
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_cache_write_1h INTEGER DEFAULT 0"); } catch { /* already exists */ }
+// 'ledger' when the figure is Claude Code's own cost-state line, else 'computed'.
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_source TEXT"); } catch { /* already exists */ }
+// Per-file read state for the session's subagent transcripts (JSON), and their
+// combined size, so growth in a subagent file is noticed like the parent's.
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_sub_state TEXT"); } catch { /* already exists */ }
+try { db.exec("ALTER TABLE sessions ADD COLUMN cost_sub_size INTEGER DEFAULT 0"); } catch { /* already exists */ }
 // Codex auto-compact: send /compact when context reaches this percent (NULL = use the global default, 0 = off).
 try { db.exec("ALTER TABLE sessions ADD COLUMN compact_threshold INTEGER DEFAULT NULL"); } catch { /* already exists */ }
 
@@ -255,13 +266,18 @@ const stmts = {
       cost_uncached_input = @uncachedInput,
       cost_cache_read = @cacheRead,
       cost_cache_write = @cacheWrite,
+      cost_cache_write_1h = @cacheWrite1h,
       cost_output = @output,
       cost_usd = @costUsd,
       cost_priced = @priced,
       cost_model = @model,
+      cost_by_model = @byModel,
+      cost_source = @source,
       cost_src_offset = @srcOffset,
       cost_src_size = @srcSize,
       cost_src_last_id = @srcLastId,
+      cost_sub_state = @subState,
+      cost_sub_size = @subSize,
       cost_updated_at = datetime('now')
     WHERE session_id = @session_id
   `),
@@ -550,19 +566,24 @@ export function updateSessionTokens(session_id, inputTokens, outputTokens) {
   return stmts.updateSessionTokens.run({ session_id, input: inputTokens, output: outputTokens });
 }
 
-export function updateSessionCost(session_id, { uncachedInput, cacheRead, cacheWrite, output, costUsd, priced, model, srcOffset, srcSize, srcLastId }) {
+export function updateSessionCost(session_id, { uncachedInput, cacheRead, cacheWrite, cacheWrite1h, output, costUsd, priced, model, byModel, source, srcOffset, srcSize, srcLastId, subState, subSize }) {
   return stmts.updateSessionCost.run({
     session_id,
     uncachedInput: Math.round(uncachedInput || 0),
     cacheRead: Math.round(cacheRead || 0),
     cacheWrite: Math.round(cacheWrite || 0),
+    cacheWrite1h: Math.round(cacheWrite1h || 0),
     output: Math.round(output || 0),
     costUsd: costUsd || 0,
     priced: priced ? 1 : 0,
     model: model || null,
+    byModel: byModel ? JSON.stringify(byModel) : null,
+    source: source || null,
     srcOffset: Math.round(srcOffset || 0),
     srcSize: Math.round(srcSize || 0),
     srcLastId: srcLastId || null,
+    subState: subState ? JSON.stringify(subState) : null,
+    subSize: Math.round(subSize || 0),
   });
 }
 
@@ -588,7 +609,7 @@ export function getUsageByDay(sinceIso) {
     SELECT date(created_at) AS day,
            COUNT(*) AS sessions,
            COALESCE(SUM(cost_usd),0) AS costUsd,
-           COALESCE(SUM(cost_uncached_input + cost_cache_read + cost_cache_write + cost_output),0) AS tokens,
+           COALESCE(SUM(cost_uncached_input + cost_cache_read + cost_cache_write + cost_cache_write_1h + cost_output),0) AS tokens,
            SUM(CASE WHEN cost_priced = 0 AND (cost_uncached_input + cost_output) > 0 THEN 1 ELSE 0 END) AS unpriced
     FROM sessions
     WHERE parent_session_id IS NULL AND created_at >= @since
@@ -596,21 +617,23 @@ export function getUsageByDay(sinceIso) {
   `).all({ since: sinceIso });
 }
 
-export function getUsageByModel(sinceIso) {
+// Force a re-price of every reconstructed session (the CLI's own ledger figures
+// are unaffected by our price table, so those rows keep their timestamp).
+export function clearComputedCostTimestamps() {
+  return db.prepare("UPDATE sessions SET cost_updated_at = NULL WHERE cost_source IS NULL OR cost_source != 'ledger'").run();
+}
+
+// Rows carrying the per-model breakdown, for the by-model view. Aggregating in
+// JS rather than SQL because one session can hold several models (cost_by_model
+// is JSON), so a GROUP BY on a single cost_model column would misattribute it.
+export function getUsageRowsForModels(sinceIso) {
   return db.prepare(`
-    SELECT COALESCE(cost_model, model, 'unknown') AS model,
-           MAX(cli_type) AS cli_type,
-           COUNT(*) AS sessions,
-           COALESCE(SUM(cost_usd),0) AS costUsd,
-           COALESCE(SUM(cost_uncached_input),0) AS uncachedInput,
-           COALESCE(SUM(cost_cache_read),0) AS cacheRead,
-           COALESCE(SUM(cost_cache_write),0) AS cacheWrite,
-           COALESCE(SUM(cost_output),0) AS output,
-           MIN(cost_priced) AS allPriced
+    SELECT cli_type, cost_model, model, cost_usd AS costUsd, cost_priced AS priced, cost_by_model AS byModel,
+           cost_uncached_input AS uncachedInput, cost_cache_read AS cacheRead,
+           cost_cache_write AS cacheWrite, cost_cache_write_1h AS cacheWrite1h, cost_output AS output
     FROM sessions
     WHERE parent_session_id IS NULL AND created_at >= @since
-      AND (cost_uncached_input + cost_cache_read + cost_cache_write + cost_output) > 0
-    GROUP BY COALESCE(cost_model, model, 'unknown') ORDER BY costUsd DESC
+      AND (cost_uncached_input + cost_cache_read + cost_cache_write + cost_cache_write_1h + cost_output) > 0
   `).all({ since: sinceIso });
 }
 
@@ -631,10 +654,10 @@ export function getTopSessionsByCost(sinceIso, limit = 15) {
   return db.prepare(`
     SELECT session_id, label, project, cli_type, cost_model AS model, status, created_at,
            cost_usd AS costUsd, cost_priced AS priced,
-           (cost_uncached_input + cost_cache_read + cost_cache_write + cost_output) AS tokens
+           (cost_uncached_input + cost_cache_read + cost_cache_write + cost_cache_write_1h + cost_output) AS tokens
     FROM sessions
     WHERE parent_session_id IS NULL AND created_at >= @since
-      AND (cost_uncached_input + cost_cache_read + cost_cache_write + cost_output) > 0
+      AND (cost_uncached_input + cost_cache_read + cost_cache_write + cost_cache_write_1h + cost_output) > 0
     ORDER BY cost_usd DESC, tokens DESC LIMIT @limit
   `).all({ since: sinceIso, limit });
 }
@@ -826,7 +849,7 @@ export function getStats() {
   const tokenTotals = db.prepare('SELECT COALESCE(SUM(total_input_tokens),0) as totalInput, COALESCE(SUM(total_output_tokens),0) as totalOutput FROM sessions WHERE total_input_tokens > 0').get();
   // Real per-model cost from the pricing table (populated by the cost sweep).
   // Fall back to a crude Sonnet estimate only while nothing has been priced yet.
-  const costRow = db.prepare("SELECT COALESCE(SUM(cost_usd),0) AS c, COALESCE(SUM(cost_uncached_input + cost_cache_read + cost_cache_write + cost_output),0) AS t FROM sessions WHERE parent_session_id IS NULL").get();
+  const costRow = db.prepare("SELECT COALESCE(SUM(cost_usd),0) AS c, COALESCE(SUM(cost_uncached_input + cost_cache_read + cost_cache_write + cost_cache_write_1h + cost_output),0) AS t FROM sessions WHERE parent_session_id IS NULL").get();
   let estimatedCostUsd;
   if (costRow.c > 0) {
     estimatedCostUsd = Math.round(costRow.c * 100) / 100;

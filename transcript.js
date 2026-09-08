@@ -1,4 +1,4 @@
-import { openSync, closeSync, readSync, fstatSync, existsSync } from 'node:fs';
+import { openSync, closeSync, readSync, fstatSync, existsSync, statSync, readdirSync } from 'node:fs';
 import { contextWindowForModel } from './pricing.js';
 
 /**
@@ -405,7 +405,7 @@ export function sumTranscriptTokens(filePath) {
   if (!filePath || !existsSync(filePath)) return null;
   const u = claudeUsage(filePath); // same reader as the cost view: one count per message
   if (!u) return null;
-  const inputTokens = u.uncachedInput + u.cacheRead + u.cacheWrite;
+  const inputTokens = u.uncachedInput + u.cacheRead + u.cacheWrite + u.cacheWrite1h;
   if (inputTokens === 0 && u.output === 0) return null;
   return { inputTokens, outputTokens: u.output };
 }
@@ -435,35 +435,91 @@ export function sumTranscriptUsage(filePath, cliType = 'claude') {
 // across 30 real transcripts: identical every time). A message is therefore
 // counted once, keyed by message.id; `lastId` carries that key across
 // incremental reads so a response split by the read boundary is not counted twice.
-function newClaudeAcc(lastId = null) {
-  return { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, seen: false, seenIds: new Set(lastId ? [lastId] : []), lastId };
+//
+// Tokens are accumulated PER MODEL: a long session can switch models (a real
+// one here ran 47M tokens on one and 489M on another), and billing the whole
+// session at the model it started on was 86% out on that session.
+export const EMPTY_BUCKETS = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, output: 0 };
+
+// `last` = {id, output} of the message counted last, carried across incremental
+// reads so a response split by a read boundary is neither counted twice nor
+// left with a partial output count.
+function newClaudeAcc(last = null) {
+  const seenIds = new Map();
+  if (last?.id) seenIds.set(last.id, last.output || 0);
+  return { byModel: {}, seen: false, seenIds, last: last || null };
 }
 
 function addClaudeUsage(acc, obj) {
   if (obj.type !== 'assistant' || !obj.message?.usage) return;
-  const id = obj.message.id;
-  if (typeof id === 'string') {
-    if (acc.seenIds.has(id)) return; // another content block of a message already counted
-    acc.seenIds.add(id);
-    acc.lastId = id;
-  }
+  if (obj.message.model === '<synthetic>') return; // Claude Code's own error notices
   const u = obj.message.usage;
-  acc.uncachedInput += u.input_tokens || 0;
-  acc.cacheRead += u.cache_read_input_tokens || 0;
-  acc.cacheWrite += u.cache_creation_input_tokens || 0;
-  acc.output += u.output_tokens || 0;
+  const model = obj.message.model || 'unknown';
+  const b = acc.byModel[model] || (acc.byModel[model] = { ...EMPTY_BUCKETS });
+  const output = u.output_tokens || 0;
+  const id = obj.message.id;
+
+  // Every content-block line of a response repeats the same input/cache counts,
+  // so those are taken once. Output, though, is written as the response streams
+  // (7, 7, … then the final total in subagent transcripts), so the largest
+  // value wins and later lines only top up the difference.
+  if (typeof id === 'string' && acc.seenIds.has(id)) {
+    const counted = acc.seenIds.get(id);
+    if (output > counted) {
+      b.output += output - counted;
+      acc.seenIds.set(id, output);
+      if (acc.last?.id === id) acc.last = { id, output };
+    }
+    return;
+  }
+  if (typeof id === 'string') {
+    acc.seenIds.set(id, output);
+    acc.last = { id, output };
+  }
+  // Anthropic charges a 1-hour cache write at 2x base input and a 5-minute one
+  // at 1.25x. cache_creation_input_tokens is the authoritative total; the
+  // cache_creation object says how much of it used the 1-hour TTL.
+  const writeTotal = u.cache_creation_input_tokens || 0;
+  const write1h = Math.min(writeTotal, u.cache_creation?.ephemeral_1h_input_tokens || 0);
+  b.uncachedInput += u.input_tokens || 0;
+  b.cacheRead += u.cache_read_input_tokens || 0;
+  b.cacheWrite += writeTotal - write1h;
+  b.cacheWrite1h += write1h;
+  b.output += output;
   acc.seen = true;
 }
 
-function bucketsOf(acc) {
-  return { uncachedInput: acc.uncachedInput, cacheRead: acc.cacheRead, cacheWrite: acc.cacheWrite, output: acc.output };
+// Flatten {model: buckets} to one set of totals for display/storage.
+export function sumBuckets(byModel) {
+  const t = { ...EMPTY_BUCKETS };
+  for (const b of Object.values(byModel || {})) {
+    t.uncachedInput += b.uncachedInput || 0;
+    t.cacheRead += b.cacheRead || 0;
+    t.cacheWrite += b.cacheWrite || 0;
+    t.cacheWrite1h += b.cacheWrite1h || 0;
+    t.output += b.output || 0;
+  }
+  return { ...t, totalTokens: t.uncachedInput + t.cacheRead + t.cacheWrite + t.cacheWrite1h + t.output };
+}
+
+// Add `from` into `into` in place, per model.
+export function mergeByModel(into, from) {
+  for (const [model, b] of Object.entries(from || {})) {
+    const t = into[model] || (into[model] = { ...EMPTY_BUCKETS });
+    t.uncachedInput += b.uncachedInput || 0;
+    t.cacheRead += b.cacheRead || 0;
+    t.cacheWrite += b.cacheWrite || 0;
+    t.cacheWrite1h += b.cacheWrite1h || 0;
+    t.output += b.output || 0;
+  }
+  return into;
 }
 
 function claudeUsage(filePath) {
   const acc = newClaudeAcc();
   eachJsonl(filePath, (obj) => addClaudeUsage(acc, obj));
   if (!acc.seen) return null;
-  return { ...bucketsOf(acc), totalTokens: acc.uncachedInput + acc.cacheRead + acc.cacheWrite + acc.output };
+  return { ...sumBuckets(acc.byModel), byModel: acc.byModel };
 }
 
 function codexTotalToBuckets(total) {
@@ -474,6 +530,7 @@ function codexTotalToBuckets(total) {
     uncachedInput,
     cacheRead: cached,
     cacheWrite: total.cache_write_input_tokens || 0,
+    cacheWrite1h: 0, // OpenAI has no separate 1-hour cache tier
     output: total.output_tokens || 0, // already includes reasoning_output_tokens
     totalTokens: total.total_tokens || (uncachedInput + cached + (total.output_tokens || 0)),
   };
@@ -507,24 +564,90 @@ const CODEX_TAIL_BYTES = 2 * 1024 * 1024;
 // half-written final line is left for next time), `size` (the file size) and
 // `lastId`, the message.id counted last — pass it back on the next call so the
 // remaining content-block lines of that message are not counted again.
-export function readClaudeUsageDelta(filePath, fromOffset = 0, lastId = null) {
-  const empty = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+export function readClaudeUsageDelta(filePath, fromOffset = 0, last = null) {
   try {
     const fd = openSync(filePath, 'r');
     try {
       const { size } = fstatSync(fd);
-      if (size <= fromOffset) return { buckets: empty, offset: fromOffset, size, lastId };
+      if (size <= fromOffset) return { byModel: {}, offset: fromOffset, size, last };
       const len = size - fromOffset;
       const buf = Buffer.allocUnsafe(len);
       readSync(fd, buf, 0, len, fromOffset);
       const lastNl = buf.lastIndexOf(0x0a); // byte-accurate newline boundary (UTF-8 safe)
-      if (lastNl === -1) return { buckets: empty, offset: fromOffset, size, lastId }; // no complete line yet
-      const acc = newClaudeAcc(lastId);
+      if (lastNl === -1) return { byModel: {}, offset: fromOffset, size, last }; // no complete line yet
+      const acc = newClaudeAcc(last);
       for (const line of buf.subarray(0, lastNl).toString('utf8').split('\n')) {
         const t = line.trim();
         if (t) { try { addClaudeUsage(acc, JSON.parse(t)); } catch { /* skip */ } }
       }
-      return { buckets: bucketsOf(acc), offset: fromOffset + lastNl + 1, size, lastId: acc.lastId };
+      return { byModel: acc.byModel, offset: fromOffset + lastNl + 1, size, last: acc.last };
+    } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
+// A Claude session's subagents get their own transcripts, in a directory named
+// after the parent session: "<transcript-without-.jsonl>/subagents/**/agent-*.jsonl".
+// Their usage is NOT in the parent file (checked on a real session: 1,547 parent
+// message ids vs 4,310 subagent ids, zero overlap), so a session that delegates
+// work reads far too cheap until its ledger appears. Returns [{path, size}].
+export function listSubagentTranscripts(parentPath) {
+  if (!parentPath || !parentPath.endsWith('.jsonl')) return [];
+  const root = parentPath.slice(0, -'.jsonl'.length) + '/subagents';
+  const out = [];
+  const walk = (dir, depth) => {
+    if (depth > 4) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = `${dir}/${e.name}`;
+      if (e.isDirectory()) walk(p, depth + 1);
+      else if (e.isFile() && e.name.startsWith('agent-') && e.name.endsWith('.jsonl')) {
+        try { out.push({ path: p, size: statSync(p).size }); } catch { /* vanished */ }
+      }
+    }
+  };
+  walk(root, 0);
+  return out;
+}
+
+// Claude Code writes its own cost ledger as the last line of a transcript when
+// a session ends: {"type":"cost-state", totalCostUSD, modelUsage:{model:{…}}}.
+// That is the tool's own accounting — it uses the right cache-write tier, bills
+// each model separately, and includes both the subagent transcripts (which live
+// in a sibling directory) and the small Haiku side calls that appear in no
+// transcript at all. Prefer it whenever it is there; only a live session lacks it.
+export function readClaudeCostState(filePath, maxBytes = 256 * 1024) {
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const { size } = fstatSync(fd);
+      if (size === 0) return null;
+      const readSize = Math.min(maxBytes, size);
+      const buf = Buffer.allocUnsafe(readSize);
+      readSync(fd, buf, 0, readSize, size - readSize);
+      const text = buf.toString('utf8');
+      const lines = text.split('\n');
+      for (let i = lines.length - 1; i >= (size > readSize ? 1 : 0); i--) {
+        const t = lines[i].trim();
+        if (!t || t.indexOf('"cost-state"') === -1) continue;
+        let obj;
+        try { obj = JSON.parse(t); } catch { continue; }
+        if (obj.type !== 'cost-state' || typeof obj.totalCostUSD !== 'number') continue;
+        const byModel = {};
+        for (const [model, m] of Object.entries(obj.modelUsage || {})) {
+          byModel[model] = {
+            uncachedInput: m.inputTokens || 0,
+            cacheRead: m.cacheReadInputTokens || 0,
+            cacheWrite: 0,
+            cacheWrite1h: m.cacheCreationInputTokens || 0,
+            output: m.outputTokens || 0,
+            costUsd: typeof m.costUSD === 'number' ? m.costUSD : null,
+          };
+        }
+        return { costUsd: obj.totalCostUSD, byModel, hasUnknownModelCost: !!obj.hasUnknownModelCost };
+      }
+      return null;
     } finally { closeSync(fd); }
   } catch { return null; }
 }
@@ -689,12 +812,30 @@ export function isLastTurnComplete(filePath, maxBytes = 262144) {
  */
 export function readContextUsage(filePath, model) {
   if (!filePath || !existsSync(filePath)) return null;
+  // A 32KB tail is usually plenty, but a long final turn (big tool results) can
+  // push the last usage-bearing line further back: measured on real files, 11%
+  // of Claude transcripts and 3% of Codex rollouts have none in the last 32KB,
+  // and the meter then showed nothing at all (and Codex auto-compaction, which
+  // reads this, silently stopped). Widen the window until one is found.
+  for (const window of [32 * 1024, 128 * 1024, 512 * 1024, 4 * 1024 * 1024]) {
+    const r = readContextUsageWindow(filePath, model, window);
+    if (r) return r;
+    if (r === null && windowCoversFile(filePath, window)) break; // whole file scanned
+  }
+  return null;
+}
+
+function windowCoversFile(filePath, window) {
+  try { return statSync(filePath).size <= window; } catch { return true; }
+}
+
+function readContextUsageWindow(filePath, model, maxBytes) {
   try {
     const fd = openSync(filePath, 'r');
     try {
       const { size } = fstatSync(fd);
       if (size === 0) return null;
-      const readSize = Math.min(32768, size);
+      const readSize = Math.min(maxBytes, size);
       const buf = Buffer.allocUnsafe(readSize);
       readSync(fd, buf, 0, readSize, size - readSize);
       const lines = buf.toString('utf8').split('\n');

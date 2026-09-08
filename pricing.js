@@ -32,6 +32,10 @@ function ratesFromLiteLLM(entry) {
     // OpenAI models have no cache-creation cost (cache writes are free) — absent → 0.
     cache_read: typeof entry.cache_read_input_token_cost === 'number' ? entry.cache_read_input_token_cost : entry.input_cost_per_token,
     cache_write: typeof entry.cache_creation_input_token_cost === 'number' ? entry.cache_creation_input_token_cost : 0,
+    // Anthropic bills a 1-hour cache write at 2x base input, a 5-minute one at
+    // 1.25x. Claude Code uses the 1-hour TTL for almost everything it writes,
+    // so this is the rate that actually applies.
+    cache_write_1h: typeof entry.cache_creation_input_token_cost_above_1hr === 'number' ? entry.cache_creation_input_token_cost_above_1hr : null,
     context_window: typeof entry.max_input_tokens === 'number' ? entry.max_input_tokens : null,
   };
 }
@@ -44,6 +48,7 @@ function ratesFromCompact(entry) {
     output: entry.output,
     cache_read: typeof entry.cache_read === 'number' ? entry.cache_read : entry.input,
     cache_write: typeof entry.cache_write === 'number' ? entry.cache_write : 0,
+    cache_write_1h: typeof entry.cache_write_1h === 'number' ? entry.cache_write_1h : null,
     context_window: typeof entry.context_window === 'number' ? entry.context_window : null,
   };
 }
@@ -122,7 +127,17 @@ export function normalizeModel(model) {
   const stripPrefix = m.replace(/^(anthropic\.|azure\/|openrouter\/openai\/|vertex_ai\/|bedrock\/|[a-z]{2}\.anthropic\.)/, '');
   if (stripPrefix !== m) candidates.push(stripPrefix);
   for (const c of [...candidates]) {
-    const noDate = c.replace(/-\d{8}(-v\d+:\d+|@\d{8})?$/, '').replace(/-v\d+:\d+$/, '');
+    // Claude Code marks a long-context session as "claude-fable-5-1[1m]"; the
+    // suffix says which window is in force, not which model is billed.
+    const noWindow = c.replace(/\[\d+m\]$/, '');
+    if (noWindow !== c) candidates.push(noWindow);
+  }
+  for (const c of [...candidates]) {
+    // Dated releases: Anthropic's "-20250929", OpenAI's "-2026-01-01".
+    const noDate = c
+      .replace(/-\d{8}(-v\d+:\d+|@\d{8})?$/, '')
+      .replace(/-\d{4}-\d{2}-\d{2}$/, '')
+      .replace(/-v\d+:\d+$/, '');
     if (noDate !== c) candidates.push(noDate);
   }
   for (const c of candidates) if (table[c]) return c;
@@ -143,17 +158,34 @@ export function contextWindowForModel(model) {
 }
 
 // Given disjoint token buckets, return the dollar cost and whether it is priced.
-// uncachedInput/cacheRead/cacheWrite/output are counts; a model with no known
-// rate yields priced:false and cost 0 so the UI can flag it rather than lie.
+// Counts are uncachedInput/cacheRead/cacheWrite (5-minute TTL)/cacheWrite1h/
+// output; a model with no known rate yields priced:false and cost 0 so the UI
+// can flag it rather than lie.
 export function costFor(tokens, model) {
   const rates = priceForModel(model);
   if (!rates) return { costUsd: 0, priced: false, model: model || null };
+  const write1h = typeof rates.cache_write_1h === 'number' ? rates.cache_write_1h : rates.cache_write;
   const cost =
     (tokens.uncachedInput || 0) * rates.input +
     (tokens.cacheRead || 0) * rates.cache_read +
     (tokens.cacheWrite || 0) * rates.cache_write +
+    (tokens.cacheWrite1h || 0) * write1h +
     (tokens.output || 0) * rates.output;
   return { costUsd: cost, priced: true, model: rates.key };
+}
+
+// Sum costFor() over a {model: buckets} map — a session that switches models
+// must be billed per model, not entirely at the one it started on.
+export function costForByModel(byModel) {
+  let costUsd = 0;
+  let priced = true;
+  let unpriced = [];
+  for (const [model, tokens] of Object.entries(byModel || {})) {
+    const r = costFor(tokens, model);
+    costUsd += r.costUsd;
+    if (!r.priced) { priced = false; unpriced.push(model); }
+  }
+  return { costUsd, priced, unpriced };
 }
 
 export function pricingMeta() {
