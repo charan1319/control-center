@@ -38,7 +38,7 @@
   gap: 10px;
 }
 
-.btn-history, .btn-usage {
+.btn-history, .btn-usage, .btn-notify {
   padding: 8px 14px;
   min-height: 44px;
   border-radius: 8px;
@@ -53,12 +53,12 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-.btn-history:hover, .btn-usage:hover {
+.btn-history:hover, .btn-usage:hover, .btn-notify:hover:not(:disabled):not(.unavailable) {
   border-color: var(--color-info);
   color: var(--ctp-text);
 }
 
-.btn-history:active, .btn-usage:active {
+.btn-history:active, .btn-usage:active, .btn-notify:active:not(.unavailable) {
   opacity: 0.75;
   transform: scale(0.96);
 }
@@ -241,7 +241,7 @@
     gap: 6px;
   }
 
-  .btn-history, .btn-usage {
+  .btn-history, .btn-usage, .btn-notify {
     min-height: unset;
     padding: 6px 14px;
   }
@@ -254,4 +254,19 @@
   .update-btn {
     min-height: unset;
   }
+}
+
+/* Notifications enrol per device and per origin, so this reflects the browser
+   it is shown in, not a server-wide setting. */
+.btn-notify.on {
+  border-color: var(--color-success);
+  color: var(--color-success);
+}
+.btn-notify:disabled { opacity: 0.6; cursor: default; }
+.btn-notify.unavailable {
+  display: inline-flex;
+  align-items: center;
+  cursor: default;
+  opacity: 0.65;
+  color: var(--color-muted);
 }

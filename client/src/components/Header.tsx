@@ -2,10 +2,47 @@ import { useCallback, useMemo } from 'react';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { useSessions } from '../hooks/useSessions';
 import { useApi } from '../hooks/useApi';
+import { usePushNotifications } from '../hooks/usePushNotifications';
 import { api } from '../api';
 import { useToast } from './Toast';
 import type { Stats, VersionInfo } from '../types';
 import './Header.css';
+
+// Enrols this browser for push, which is per device and per origin: a phone
+// has to do it once itself, and only over the https address.
+function NotificationToggle() {
+  const { state, detail, enable, disable } = usePushNotifications();
+  const { showToast } = useToast();
+
+  const onClick = useCallback(async () => {
+    if (state === 'on') {
+      await disable();
+      showToast('Notifications off for this device', 'info');
+    } else {
+      const ok = await enable();
+      showToast(ok ? 'Notifications on for this device' : 'Could not turn notifications on', ok ? 'success' : 'error');
+    }
+  }, [state, enable, disable, showToast]);
+
+  // Nothing to offer where push cannot work; say why rather than show a button
+  // that would fail.
+  if (state === 'insecure' || state === 'unavailable' || state === 'blocked') {
+    return <span className="btn-notify unavailable" title={detail}>{state === 'blocked' ? 'Alerts blocked' : 'Alerts n/a'}</span>;
+  }
+
+  return (
+    <button
+      type="button"
+      className={`btn-notify${state === 'on' ? ' on' : ''}`}
+      onClick={onClick}
+      disabled={state === 'working'}
+      title={detail || 'Get a notification when a long run finishes'}
+      aria-pressed={state === 'on'}
+    >
+      {state === 'working' ? '…' : state === 'on' ? 'Alerts on' : 'Alerts off'}
+    </button>
+  );
+}
 
 interface HeaderProps {
   onNewSession: () => void;
@@ -72,6 +109,7 @@ export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps
         />
       </div>
       <div className="header-right">
+        <NotificationToggle />
         <button type="button" className="btn-usage" onClick={onUsageOpen}>
           Cost
         </button>
