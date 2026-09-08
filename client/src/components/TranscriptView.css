@@ -646,3 +646,98 @@
     min-height: unset;
   }
 }
+
+/* ─── Files travelling out of the machine ───
+   A download the agent offered, either on the tool entry that wrote the file
+   or as a chip in its message. */
+
+/* The download sits beside the tool card, not inside its <summary>: a link
+   nested in a disclosure control is unreachable for a screen reader. A flex row
+   keeps it on the first line without magic offsets. */
+.tx-tool-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.tx-tool-wrap > .tx-tool {
+  flex: 1;
+  min-width: 0;
+}
+
+.tx-tool-download {
+  /* Aligns with the tool card's 6px top margin, centred on its ~34px header. */
+  margin-top: 7px;
+  flex-shrink: 0;
+  /* A comfortable tap target on a phone without inflating the 8px-padded row. */
+  min-width: 32px;
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  color: var(--color-muted);
+  text-decoration: none;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.tx-tool-download:hover,
+.tx-tool-download:focus-visible {
+  background: var(--ctp-surface1);
+  color: var(--color-primary);
+}
+
+.tx-download {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin: 6px 0;
+  padding: 8px 12px;
+  min-height: 44px;
+  box-sizing: border-box;
+  border: 1px solid var(--ctp-surface1);
+  border-radius: 6px;
+  background: var(--ctp-mantle);
+  color: var(--ctp-text);
+  text-decoration: none;
+  font-size: 13px;
+}
+
+a.tx-download:hover,
+a.tx-download:focus-visible {
+  border-color: var(--color-primary);
+  background: var(--ctp-surface0);
+}
+
+.tx-download-icon {
+  flex-shrink: 0;
+  color: var(--color-primary);
+  font-size: 15px;
+}
+
+.tx-download-name {
+  font-family: 'Fira Code', 'Cascadia Code', 'JetBrains Mono', 'SF Mono', 'Consolas', monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tx-download-size,
+.tx-download-note {
+  flex-shrink: 0;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+/* Named but not there any more: still say which file, without offering a
+   button that would only fail. */
+.tx-download-gone {
+  border-style: dashed;
+  color: var(--color-muted);
+}
+
+.tx-download-gone .tx-download-icon {
+  color: var(--color-muted);
+}

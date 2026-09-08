@@ -53,6 +53,17 @@ export interface FileEdit {
   last_edited: string;
 }
 
+// A file on the server that the browser may pull down. `exists` is false when
+// the agent named a path that has since been moved or deleted.
+export interface FileInfo {
+  path: string;
+  name: string;
+  exists: boolean;
+  size?: number;
+  modified?: string;
+  reason?: 'missing' | 'denied' | 'directory' | 'not-a-file';
+}
+
 export interface TranscriptEntry {
   type: 'user' | 'assistant' | 'tool_use' | 'tool_result' | 'thinking' | 'system';
   subtype?: 'task_notification' | 'compact' | 'local_command';

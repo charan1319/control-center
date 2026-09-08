@@ -1,5 +1,5 @@
 import type {
-  Session, SessionEvent, TranscriptEntry, ContextUsage, FileEdit,
+  Session, SessionEvent, TranscriptEntry, ContextUsage, FileEdit, FileInfo,
   Todo, PulseDocument, ProjectPreset, SessionTemplate,
   ServerInfo, VersionInfo, Stats,
   Pulse, PulseEntry, TeamTemplate, TeamInstance,
@@ -110,6 +110,13 @@ export const api = {
   },
   getSessionFiles: (id: string) =>
     fetchJson<{ files: FileEdit[] }>(`/api/sessions/${id}/files`),
+
+  // Files travelling the other way: out of the machine and onto this device.
+  // The URL is handed to an <a download>, so the browser does the transfer.
+  downloadUrl: (id: string, path: string) =>
+    `/api/sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(path)}`,
+  getFileInfo: (id: string, path: string) =>
+    fetchJson<FileInfo>(`/api/sessions/${encodeURIComponent(id)}/file-info?path=${encodeURIComponent(path)}`),
   getEvents: (limit?: number) =>
     fetchJson<SessionEvent[]>(`/api/events${limit ? '?limit=' + limit : ''}`),
   getSessionEvents: (id: string, limit?: number, offset?: number) => {

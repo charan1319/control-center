@@ -3,7 +3,7 @@ import { useTranscript } from '../hooks/useTranscript';
 import { api } from '../api';
 import { useToast } from './Toast';
 import { formatToolDetail, getStatusClass } from '../utils';
-import type { TranscriptEntry, Session } from '../types';
+import type { TranscriptEntry, Session, FileInfo } from '../types';
 import './TranscriptView.css';
 
 // ─── Inline text formatting (no markdown library) ───
@@ -190,7 +190,98 @@ function safeString(val: unknown): string {
   return JSON.stringify(val, null, 2);
 }
 
-function renderEntry({ entry, result }: PairedEntry, index: number) {
+// ─── Files coming back out of the machine ───
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+// An agent offers a file by putting `Download: <path>` on its own line — the
+// mirror of the `Attached file:` line a message carries in. Lines inside a
+// fenced code block are left alone, since an agent demonstrating the convention
+// is not offering that file.
+const DOWNLOAD_MARKER = /^[ \t]*(?:[-*]\s+)?Download:[ \t]*(\S.*?)[ \t]*$/;
+
+type AssistantSegment =
+  | { kind: 'text'; text: string }
+  | { kind: 'download'; path: string };
+
+export function splitDownloadMarkers(text: string): AssistantSegment[] {
+  const segments: AssistantSegment[] = [];
+  let buffer: string[] = [];
+  let inFence = false;
+
+  const flush = () => {
+    if (buffer.length) segments.push({ kind: 'text', text: buffer.join('\n') });
+    buffer = [];
+  };
+
+  for (const line of text.split('\n')) {
+    if (line.trimStart().startsWith('```')) inFence = !inFence;
+    const match = inFence ? null : line.match(DOWNLOAD_MARKER);
+    if (match) {
+      flush();
+      // Agents like to wrap a path in backticks or quotes.
+      segments.push({ kind: 'download', path: match[1].replace(/^[`'"]+|[`'"]+$/g, '').trim() });
+    } else {
+      buffer.push(line);
+    }
+  }
+  flush();
+  return segments;
+}
+
+function DownloadChip({ sessionId, path }: { sessionId: string; path: string }) {
+  const [info, setInfo] = useState<FileInfo | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getFileInfo(sessionId, path)
+      .then(i => { if (!cancelled) setInfo(i); })
+      .catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [sessionId, path]);
+
+  const name = info?.name || path.split('/').pop() || path;
+
+  // Only grey out once the lookup has actually told us it would fail; a chip
+  // that starts disabled and lights up later reads as broken.
+  if (failed || (info && !info.exists)) {
+    return (
+      <div className="tx-download tx-download-gone" title={path}>
+        <span className="tx-download-icon" aria-hidden="true">{'⊘'}</span>
+        <span className="tx-download-name">{name}</span>
+        <span className="tx-download-note">
+          {info?.reason === 'denied' ? 'not readable'
+            : info?.reason === 'directory' ? 'is a folder'
+            : 'no longer there'}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <a className="tx-download" href={api.downloadUrl(sessionId, path)} download={name} title={path}>
+      <span className="tx-download-icon" aria-hidden="true">{'↓'}</span>
+      <span className="tx-download-name">{name}</span>
+      {info?.size !== undefined && <span className="tx-download-size">{formatBytes(info.size)}</span>}
+    </a>
+  );
+}
+
+// The path an edit tool wrote to. `summarizeToolInput` already reduces these
+// tools' input to exactly that path, so there is nothing to parse.
+function editedPath(entry: TranscriptEntry): string | null {
+  if (!EDIT_TOOLS.has(entry.tool_name || '')) return null;
+  const path = (entry.tool_input_summary || '').trim();
+  return path.startsWith('/') ? path : null;
+}
+
+function renderEntry({ entry, result }: PairedEntry, index: number, sessionId: string) {
   switch (entry.type) {
     case 'user':
       return (
@@ -208,19 +299,38 @@ function renderEntry({ entry, result }: PairedEntry, index: number) {
         </div>
       );
 
-    case 'assistant':
+    case 'assistant': {
+      const segments = splitDownloadMarkers(safeString(entry.content));
+      // The overwhelmingly common case: no offered file, one block of HTML.
+      if (segments.length <= 1 && segments[0]?.kind !== 'download') {
+        return (
+          <div
+            key={index}
+            className="tx-entry tx-assistant"
+            dangerouslySetInnerHTML={{ __html: formatAssistantHtml(segments[0]?.text ?? '') }}
+          />
+        );
+      }
       return (
-        <div
-          key={index}
-          className="tx-entry tx-assistant"
-          dangerouslySetInnerHTML={{ __html: formatAssistantHtml(safeString(entry.content)) }}
-        />
+        <div key={index} className="tx-entry tx-assistant">
+          {segments.map((seg, i) => seg.kind === 'download'
+            ? <DownloadChip key={i} sessionId={sessionId} path={seg.path} />
+            : seg.text.trim()
+              ? <div key={i} dangerouslySetInnerHTML={{ __html: formatAssistantHtml(seg.text) }} />
+              : null
+          )}
+        </div>
       );
+    }
 
     case 'tool_use': {
       const icon = TOOL_ICONS[entry.tool_name || ''] || '\u2699';
-      return (
-        <details key={index} className="tx-entry tx-tool">
+      const wrote = editedPath(entry);
+      const details = (
+        // <summary> is itself a control, so the download link may not live
+        // inside it \u2014 that is a nested-interactive violation and a screen
+        // reader cannot reach the link. It goes beside the card instead.
+        <details key={index} className={wrote ? 'tx-tool' : 'tx-entry tx-tool'}>
           <summary>
             <span className="tx-tool-summary-inner">
               <span className="tx-tool-icon">{icon}</span>
@@ -248,6 +358,23 @@ function renderEntry({ entry, result }: PairedEntry, index: number) {
             </div>
           )}
         </details>
+      );
+
+      if (!wrote) return details;
+
+      return (
+        <div key={index} className="tx-entry tx-tool-wrap">
+          {details}
+          <a
+            className="tx-tool-download"
+            href={api.downloadUrl(sessionId, wrote)}
+            download
+            title={`Download ${wrote}`}
+            aria-label={`Download ${wrote.split('/').pop()}`}
+          >
+            {'\u2193'}
+          </a>
+        </div>
       );
     }
 
@@ -547,7 +674,7 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
           <div className="transcript-empty-inline">No transcript entries yet</div>
         )}
 
-        {paired.map((p, i) => renderEntry(p, i))}
+        {paired.map((p, i) => renderEntry(p, i, sessionId))}
 
         {/* Queued messages — shown until real entry appears in transcript */}
         {visibleQueued.map((msg) => (

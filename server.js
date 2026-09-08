@@ -3,10 +3,10 @@ import fastifyStatic from '@fastify/static';
 import fastifyWebSocket from '@fastify/websocket';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, basename, resolve, isAbsolute } from 'node:path';
-import { hostname } from 'node:os';
+import { hostname, homedir } from 'node:os';
 import { execFileSync, execFile, execSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { readFileSync, writeFileSync, existsSync, watch, openSync, readSync, fstatSync, closeSync, readdirSync, statSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, watch, openSync, readSync, fstatSync, closeSync, readdirSync, statSync, mkdirSync, createReadStream } from 'node:fs';
 import webpush from 'web-push';
 import config from './config.js';
 import * as db from './db.js';
@@ -1872,6 +1872,82 @@ export async function buildServer(opts = {}) {
       request.log.error({ err }, 'attachment write failed');
       return reply.status(500).send({ error: 'Could not save the attachment' });
     }
+  });
+
+  // ──────────────────────────────────────────────
+  // REST: Download a file the session produced
+  // ──────────────────────────────────────────────
+
+  // The mirror of attachments: a file travels out to the browser instead of in.
+  // Any path the server user can read is served, deliberately — the terminal tab
+  // already hands these same clients an interactive shell, so a narrower rule
+  // here would be a fence with no field around it. Read-only; it opens a file
+  // and never executes one.
+
+  function resolveRequestedFile(session, raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    // Agents habitually dress a path up as code or wrap it in quotes.
+    let path = raw.trim().replace(/^[`'"]+|[`'"]+$/g, '').trim();
+    if (!path) return null;
+    if (path === '~' || path.startsWith('~/')) path = join(homedir(), path.slice(1));
+    // A relative path means "from where this session works", which is what an
+    // agent means when it prints one.
+    return resolve(session.cwd || process.cwd(), path);
+  }
+
+  function statRequestedFile(target) {
+    try {
+      // Follows symlinks, so a link to a real file downloads the file.
+      const st = statSync(target);
+      if (st.isDirectory()) return { error: 'directory' };
+      if (!st.isFile()) return { error: 'not-a-file' };
+      return { size: st.size, modified: st.mtime.toISOString() };
+    } catch (err) {
+      return { error: err.code === 'EACCES' || err.code === 'EPERM' ? 'denied' : 'missing' };
+    }
+  }
+
+  // RFC 6266: an ASCII form every client understands, plus the UTF-8 form for
+  // names that need one.
+  function contentDisposition(name) {
+    const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+    return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+  }
+
+  // Lets a download chip show a size, and say so when the file is already gone
+  // rather than offering a button that fails.
+  fastify.get('/api/sessions/:id/file-info', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    const target = resolveRequestedFile(session, request.query.path);
+    if (!target) return reply.status(400).send({ error: 'Missing path' });
+    const info = statRequestedFile(target);
+    const base = { path: target, name: basename(target) };
+    return info.error
+      ? { ...base, exists: false, reason: info.error }
+      : { ...base, exists: true, size: info.size, modified: info.modified };
+  });
+
+  fastify.get('/api/sessions/:id/download', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    const target = resolveRequestedFile(session, request.query.path);
+    if (!target) return reply.status(400).send({ error: 'Missing path' });
+
+    const info = statRequestedFile(target);
+    if (info.error === 'directory') return reply.status(400).send({ error: 'That path is a directory, not a file' });
+    if (info.error === 'not-a-file') return reply.status(400).send({ error: 'Not a regular file' });
+    if (info.error === 'denied') return reply.status(403).send({ error: 'Not readable by the server' });
+    if (info.error) return reply.status(404).send({ error: 'File not found' });
+
+    reply
+      .header('Content-Type', 'application/octet-stream')
+      .header('Content-Length', info.size)
+      .header('Content-Disposition', contentDisposition(basename(target)))
+      // A generated file changes between downloads; never let a cache hand back
+      // the previous one.
+      .header('Cache-Control', 'no-store');
+    return reply.send(createReadStream(target));
   });
 
   fastify.post('/api/sessions/:id/input', async (request, reply) => {
