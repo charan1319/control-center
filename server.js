@@ -2182,8 +2182,15 @@ export async function buildServer(opts = {}) {
         // Keep each model's own figure from the ledger so the by-model view
         // adds up to the same total.
         const byModel = ledger.byModel;
+        // "Priced" means we have a dollar figure to show, which for a ledger row
+        // is true when the CLI costed every model in it. (Its own
+        // hasUnknownModelCost flag can be set while every entry still carries a
+        // cost, and flagging those would contradict the figure on screen.)
+        const models = Object.values(byModel);
         return store(byModel, {
-          costUsd: ledger.costUsd, priced: !ledger.hasUnknownModelCost, source: 'ledger',
+          costUsd: ledger.costUsd,
+          priced: models.length > 0 && models.every(b => typeof b.costUsd === 'number'),
+          source: 'ledger',
           offset: size, lastId: parseLast(session.cost_src_last_id),
         });
       }

@@ -85,6 +85,38 @@ describe('sumTranscriptUsage: Codex', () => {
   });
 });
 
+describe('readClaudeCostState (the CLI\'s own ledger)', () => {
+  const f = join(tmpDir, 'ledger.jsonl');
+  writeFileSync(f, [
+    JSON.stringify({ type: 'assistant', message: { id: 'l1', model: 'claude-sonnet-4-6', usage: { input_tokens: 10, output_tokens: 5 } } }),
+    JSON.stringify({ type: 'cost-state', sessionId: 'l', totalCostUSD: 3.05, hasUnknownModelCost: true,
+      modelUsage: {
+        'claude-fable-5-1[1m]': { inputTokens: 2191, outputTokens: 21888, cacheReadInputTokens: 417799, cacheCreationInputTokens: 91483, costUSD: 3.0504 },
+        'claude-haiku-4-5-20251001': { inputTokens: 1874, outputTokens: 27, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.002 },
+      } }),
+  ].join('\n') + '\n');
+
+  it('reads the total and the per-model breakdown from the last line', () => {
+    const l = readClaudeCostState(f);
+    assert.equal(l.costUsd, 3.05);
+    assert.equal(Object.keys(l.byModel).length, 2);
+    assert.equal(l.byModel['claude-fable-5-1[1m]'].cacheWrite1h, 91483);
+  });
+
+  it('is used verbatim, and counts as priced when every model carries a cost', async () => {
+    const app = await buildServer({ logger: false });
+    await app.ready();
+    await app.inject({ method: 'POST', url: '/api/hooks', payload: { event: 'SessionStart', session_id: 'u-ledger', cwd: '/tmp/l', transcript_path: f, tmux_session: 'cctest-none', model: 'claude-fable-5-1' } });
+    const j = (await app.inject({ method: 'GET', url: '/api/sessions/u-ledger/usage' })).json();
+    assert.equal(j.source, 'ledger');
+    assert.equal(j.costUsd, 3.05);
+    // The CLI set hasUnknownModelCost, but it priced every model, so flagging
+    // this as unpriced would contradict the figure shown next to it.
+    assert.equal(j.priced, true);
+    await app.close();
+  });
+});
+
 describe('readCodexModel', () => {
   it('reads the model from the rollout when the session row has none', () => {
     const f = join(tmpDir, 'codex-model.jsonl');
