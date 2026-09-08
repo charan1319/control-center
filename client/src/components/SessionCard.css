@@ -470,3 +470,9 @@ button.card-label {
   border-color: var(--color-accent);
   box-shadow: inset 3px 0 0 var(--color-accent), 0 0 0 1px var(--color-accent);
 }
+
+/* Subagents run inside a session and have no card of their own — they used to
+   appear as nameless duplicates of their parent. This is where they count. */
+.card-subagents {
+  color: var(--ctp-mauve);
+}

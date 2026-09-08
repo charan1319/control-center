@@ -16,6 +16,8 @@ interface ProjectGroupProps {
   onSelectRight?: (id: string) => void;
   serverInfo: ServerInfo;
   recentEvents: SessionEvent[];
+  /** Subagents running inside each session, keyed by session id. */
+  subagentCounts?: Map<string, number>;
 }
 
 export function ProjectGroup({
@@ -27,6 +29,7 @@ export function ProjectGroup({
   onSelectRight,
   serverInfo,
   recentEvents,
+  subagentCounts,
 }: ProjectGroupProps) {
   const color = projectColor(projectName);
   const [pulseOpen, setPulseOpen] = useState(false);
@@ -70,6 +73,7 @@ export function ProjectGroup({
             onSelect={() => onSelectSession(s.session_id)}
             onSelectRight={onSelectRight ? () => onSelectRight(s.session_id) : undefined}
             recentEvents={recentEvents}
+            subagentCount={subagentCounts?.get(s.session_id) ?? 0}
           />
         ))}
       </div>

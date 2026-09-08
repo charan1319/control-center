@@ -4,12 +4,32 @@ import { getStatusClass, groupByProject } from '../utils';
 import { api } from '../api';
 
 export function useSessions() {
-  const { sessions, recentEvents } = useWebSocket();
+  const { sessions: allSessions, recentEvents } = useWebSocket();
   const [projectOrder, setProjectOrder] = useState<string[]>([]);
 
   useEffect(() => {
     api.getProjects().then(projects => setProjectOrder(projects.map(p => p.name))).catch(() => {});
   }, []);
+
+  // A subagent is work happening *inside* a session, not a session of its own.
+  // Its row has no tmux pane and no label, and it carries the parent's
+  // transcript path, so as a card it renders as a nameless duplicate of the
+  // session that spawned it — which is exactly how it looked: eleven mystery
+  // cards in one project, all showing the parent's conversation, and every one
+  // of them counted in the active/idle totals and the closed list.
+  //
+  // They are not dropped, they are attributed: `subagentCounts` puts them back
+  // on the parent, where "2 agents" is the thing worth knowing.
+  const sessions = useMemo(() => allSessions.filter(s => !s.parent_session_id), [allSessions]);
+
+  const subagentCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of allSessions) {
+      if (!s.parent_session_id || s.status === 'stopped') continue;
+      counts.set(s.parent_session_id, (counts.get(s.parent_session_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [allSessions]);
 
   const activeCount = useMemo(() => sessions.filter(s => getStatusClass(s) === 'active').length, [sessions]);
   const waitingCount = useMemo(() => sessions.filter(s => getStatusClass(s) === 'waiting').length, [sessions]);
@@ -28,5 +48,8 @@ export function useSessions() {
     [sessions]
   );
 
-  return { sessions, recentEvents, activeCount, waitingCount, idleCount, byProject, pendingSessions, stoppedSessions };
+  return {
+    sessions, allSessions, subagentCounts, recentEvents,
+    activeCount, waitingCount, idleCount, byProject, pendingSessions, stoppedSessions,
+  };
 }

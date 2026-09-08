@@ -16,7 +16,7 @@ interface SessionListProps {
 }
 
 export function SessionList({ selectedSessionId, selectedRightId, onSelectSession, onSelectRight, serverInfo }: SessionListProps) {
-  const { sessions, recentEvents, byProject, pendingSessions, stoppedSessions } = useSessions();
+  const { sessions, recentEvents, byProject, pendingSessions, stoppedSessions, subagentCounts } = useSessions();
   const { initialized, connectionStatus, pendingLaunches } = useWebSocket();
 
   // 15s tick for age refresh
@@ -92,6 +92,7 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
                   onSelect={() => onSelectSession(s.session_id)}
                   onSelectRight={onSelectRight ? () => onSelectRight(s.session_id) : undefined}
                   recentEvents={recentEvents}
+                  subagentCount={subagentCounts.get(s.session_id) ?? 0}
                 />
               ))}
             </div>
@@ -110,6 +111,7 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
               onSelectRight={onSelectRight}
               serverInfo={serverInfo}
               recentEvents={recentEvents}
+              subagentCounts={subagentCounts}
             />
           ))
         ) : (
@@ -136,6 +138,7 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
                   onSelect={() => onSelectSession(s.session_id)}
                   onSelectRight={onSelectRight ? () => onSelectRight(s.session_id) : undefined}
                   recentEvents={recentEvents}
+                  subagentCount={subagentCounts.get(s.session_id) ?? 0}
                 />
               ))}
             </div>

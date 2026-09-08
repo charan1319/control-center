@@ -21,9 +21,11 @@ interface SessionCardProps {
   onSelect: () => void;
   onSelectRight?: () => void;
   recentEvents: SessionEvent[];
+  /** Subagents running inside this session. They have no cards of their own. */
+  subagentCount?: number;
 }
 
-function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, onSelect, onSelectRight, recentEvents }: SessionCardProps) {
+function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, onSelect, onSelectRight, recentEvents, subagentCount = 0 }: SessionCardProps) {
   const { showToast } = useToast();
   const { pulseMemberships } = useWebSocket();
   const [editOpen, setEditOpen] = useState(false);
@@ -220,6 +222,11 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
         {toolCount > 0 && (
           <span className="card-tool-count">
             {toolCount} tool{toolCount !== 1 ? 's' : ''}
+          </span>
+        )}
+        {subagentCount > 0 && (
+          <span className="card-subagents" title={`${subagentCount} subagent${subagentCount !== 1 ? 's' : ''} running inside this session`}>
+            {subagentCount} agent{subagentCount !== 1 ? 's' : ''}
           </span>
         )}
       </div>
