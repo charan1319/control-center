@@ -23,6 +23,14 @@ function MicIcon() {
   );
 }
 
+function PaperclipIcon() {
+  return (
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+    </svg>
+  );
+}
+
 function StopIcon() {
   return (
     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
@@ -33,7 +41,11 @@ function StopIcon() {
 
 export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBarProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState('');
+  const [attachments, setAttachments] = useState<Array<{ path: string; name: string; size: number }>>([]);
+  const [uploading, setUploading] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const spaceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const spaceHeldRef = useRef(false);
   const { showToast } = useToast();
@@ -112,16 +124,54 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBa
     }
   }, [mode, terminalWs, sessionId, showToast]);
 
+  // Attachments: the file is uploaded when you add it, and the message carries
+  // the path it was saved to. Nothing binary travels through the tmux pane.
+  const addFiles = useCallback(async (files: File[]) => {
+    const usable = files.filter(f => f && f.size > 0);
+    if (!usable.length) return;
+    setUploading(true);
+    for (const file of usable) {
+      try {
+        const saved = await api.uploadAttachment(sessionId, file);
+        setAttachments(prev => [...prev, saved]);
+      } catch (err) {
+        showToast(`Could not attach ${file.name}: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      }
+    }
+    setUploading(false);
+    textareaRef.current?.focus();
+  }, [sessionId, showToast]);
+
+  const handlePaste = useCallback((e: React.ClipboardEvent) => {
+    const files = Array.from(e.clipboardData?.files || []);
+    if (files.length) {
+      e.preventDefault(); // a pasted screenshot is a file, not text
+      addFiles(files);
+    }
+  }, [addFiles]);
+
+  const handleDrop = useCallback((e: React.DragEvent) => {
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (!files.length) return;
+    e.preventDefault();
+    setDragging(false);
+    addFiles(files);
+  }, [addFiles]);
+
   const handleSend = useCallback(() => {
     const text = value.trim();
-    if (!text) return;
-    sendText(text);
+    if (!text && attachments.length === 0) return;
+    // Each path on its own line, labelled, so the agent knows to open it.
+    const lines = attachments.map(a => `Attached file: ${a.path}`);
+    const message = [text, ...lines].filter(Boolean).join('\n');
+    sendText(message);
     setValue('');
+    setAttachments([]);
     if (isListening) clearTranscript();
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
-  }, [value, sendText, isListening, clearTranscript]);
+  }, [value, attachments, sendText, isListening, clearTranscript]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -187,7 +237,45 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBa
       {isListening && interimText && (
         <div className="voice-interim" aria-live="polite">{interimText}</div>
       )}
-      <div className="input-bar">
+      {(attachments.length > 0 || uploading) && (
+        <div className="input-bar-attachments" aria-label="Attached files">
+          {attachments.map(a => (
+            <span key={a.path} className="input-attachment" title={a.path}>
+              {a.name.replace(/^\d+-/, '')}
+              <button
+                type="button"
+                onClick={() => setAttachments(prev => prev.filter(x => x.path !== a.path))}
+                aria-label={`Remove ${a.name}`}
+              >
+                {'×'}
+              </button>
+            </span>
+          ))}
+          {uploading && <span className="input-attachment uploading">attaching…</span>}
+        </div>
+      )}
+      <div
+        className={`input-bar${dragging ? ' dragging' : ''}`}
+        onDragOver={e => { if (e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); setDragging(true); } }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={handleDrop}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          hidden
+          onChange={e => { addFiles(Array.from(e.target.files || [])); e.target.value = ''; }}
+        />
+        <button
+          type="button"
+          className="input-bar-attach"
+          onClick={() => fileInputRef.current?.click()}
+          title="Attach an image or file — the agent opens it from disk"
+          aria-label="Attach a file"
+        >
+          <PaperclipIcon />
+        </button>
         <textarea
           ref={textareaRef}
           className="input-bar-textarea"
@@ -196,6 +284,7 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBa
           onChange={handleChange}
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
+          onPaste={handlePaste}
           placeholder={placeholder}
           aria-label="Message to session"
         />

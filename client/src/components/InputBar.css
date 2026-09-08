@@ -35,7 +35,8 @@
   color: var(--color-muted);
 }
 
-.input-bar-mic {
+.input-bar-mic,
+.input-bar-attach {
   padding: 8px;
   min-height: 44px;
   min-width: 44px;
@@ -186,4 +187,53 @@
   .input-bar-quick {
     display: none;
   }
+}
+
+/* Attachments. The file is uploaded on drop/paste/pick and the message carries
+   its path, so what is shown here is what the agent will be told to open. */
+.input-bar.dragging {
+  outline: 2px dashed var(--color-accent);
+  outline-offset: -4px;
+}
+
+.input-bar-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px 0;
+}
+
+.input-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ctp-surface1);
+  background: var(--ctp-surface0);
+  color: var(--ctp-text);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.input-attachment.uploading { color: var(--ctp-subtext0); font-style: italic; }
+
+.input-attachment button {
+  min-width: 24px;
+  min-height: 24px;
+  border: none;
+  background: none;
+  color: var(--ctp-subtext0);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+.input-attachment button:hover { color: var(--color-error); }
+
+@media (pointer: coarse) {
+  .input-attachment button { min-width: 32px; min-height: 32px; }
 }

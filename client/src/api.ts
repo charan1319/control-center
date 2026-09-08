@@ -78,6 +78,20 @@ export const api = {
     post<{ success: boolean; tmux_target: string }>('/api/sessions/launch', data),
   sendInput: (id: string, text: string) =>
     post<{ ok: boolean }>(`/api/sessions/${id}/input`, { text }),
+  // Stores a file next to the session and returns the path to put in a message:
+  // the agent opens it from disk, since the tmux pane can only carry text.
+  uploadAttachment: async (id: string, file: File): Promise<{ path: string; name: string; size: number }> => {
+    const res = await fetch(`/api/sessions/${id}/attachments?name=${encodeURIComponent(file.name || 'file')}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({}));
+      throw new Error(detail.error || `Upload failed (${res.status})`);
+    }
+    return res.json();
+  },
   killSession: (id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${id}/kill`),
   grantPermission: (id: string) =>

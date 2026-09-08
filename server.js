@@ -2,11 +2,11 @@ import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import fastifyWebSocket from '@fastify/websocket';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { dirname, join, basename } from 'node:path';
+import { dirname, join, basename, resolve, isAbsolute } from 'node:path';
 import { hostname } from 'node:os';
 import { execFileSync, execFile, execSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { readFileSync, writeFileSync, existsSync, watch, openSync, readSync, fstatSync, closeSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, watch, openSync, readSync, fstatSync, closeSync, readdirSync, statSync, mkdirSync } from 'node:fs';
 import webpush from 'web-push';
 import config from './config.js';
 import * as db from './db.js';
@@ -550,6 +550,10 @@ export async function buildServer(opts = {}) {
   // ──────────────────────────────────────────────
 
   await fastify.register(fastifyWebSocket);
+
+  // Attachments arrive as a raw body, so a file needs no encoding detour and no
+  // multipart dependency. The per-route bodyLimit is what actually bounds it.
+  fastify.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
 
   // Runs for WebSocket upgrades too, so a cross-site page cannot open the
   // terminal or event sockets either.
@@ -1824,6 +1828,51 @@ export async function buildServer(opts = {}) {
   // SECURITY: Uses tmux load-buffer + paste-buffer to avoid shell injection.
   // The text never touches a shell interpreter.
   // ──────────────────────────────────────────────
+
+  // ──────────────────────────────────────────────
+  // Attachments
+  //
+  // A message reaches an agent by being typed into its tmux pane, which carries
+  // text and nothing else — an image cannot travel that way. So the file is
+  // stored on this machine instead and the message carries its path: Claude
+  // Code opens images and files with Read, Codex with view_image and the shell.
+  // ──────────────────────────────────────────────
+  const ATTACHMENT_LIMIT = 25 * 1024 * 1024;
+
+  // One directory per session, beside the database like the other data. The
+  // path must be ABSOLUTE: the agent resolves it from its own project
+  // directory, not from wherever this server was started.
+  function attachmentDir(sessionId) {
+    return resolve(dirname(config.dbPath), 'attachments', sessionId.replace(/[^A-Za-z0-9_-]/g, '_'));
+  }
+
+  // Keep the name recognisable to the agent reading it, without letting it
+  // escape the directory or bring shell metacharacters along.
+  function safeAttachmentName(name) {
+    const base = basename(String(name || 'file')).replace(/[^\w.\- ]+/g, '_').replace(/^\.+/, '').trim();
+    const trimmed = (base || 'file').slice(0, 80);
+    return `${Date.now()}-${trimmed}`;
+  }
+
+  fastify.post('/api/sessions/:id/attachments', { bodyLimit: ATTACHMENT_LIMIT }, async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    const body = request.body;
+    if (!Buffer.isBuffer(body) || body.length === 0) {
+      return reply.status(400).send({ error: 'Expected a file body (Content-Type: application/octet-stream)' });
+    }
+    const name = safeAttachmentName(request.query.name);
+    const dir = attachmentDir(session.session_id);
+    try {
+      mkdirSync(dir, { recursive: true });
+      const path = join(dir, name);
+      writeFileSync(path, body);
+      return { path, name, size: body.length };
+    } catch (err) {
+      request.log.error({ err }, 'attachment write failed');
+      return reply.status(500).send({ error: 'Could not save the attachment' });
+    }
+  });
 
   fastify.post('/api/sessions/:id/input', async (request, reply) => {
     const session = db.getSession(request.params.id);
