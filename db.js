@@ -684,6 +684,15 @@ export function getAllSessions() {
   return stmts.getAllSessions.all();
 }
 
+// When this session last reached the given event, as an ISO-ish UTC string, or
+// null. Used to measure how long the turn that just ended had been running.
+export function getLastEventTime(session_id, event) {
+  const row = db.prepare(
+    `SELECT created_at FROM events WHERE session_id = @session_id AND event = @event ORDER BY id DESC LIMIT 1`
+  ).get({ session_id, event });
+  return row ? row.created_at : null;
+}
+
 export function getSessionEvents(session_id, limit = 50, offset = 0) {
   return stmts.getSessionEvents.all({ session_id, limit, offset });
 }

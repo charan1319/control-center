@@ -70,6 +70,14 @@ const config = {
     return Number.isInteger(n) && n >= 0 && n <= 95 ? n : 0;
   })(),
 
+  // Push a notification when a session finishes a stretch of work that ran at
+  // least this many minutes. Only long jobs qualify, so a normal back-and-forth
+  // never notifies. 0 disables it.
+  notifyAfterMinutes: (() => {
+    const n = parseInt(process.env.CC_NOTIFY_AFTER_MINUTES || '10', 10);
+    return Number.isInteger(n) && n >= 0 && n <= 1440 ? n : 10;
+  })(),
+
   // Usage stats — disable with CC_TELEMETRY=false in .env
   telemetryEnabled: process.env.CC_TELEMETRY !== 'false',
   telemetryUrl: 'https://script.google.com/macros/s/AKfycbxn6CpA0OA04C095757DIkFhT13z5E4B0Eddhf44SdcmHdTwDE9RYrENUgj5PpJtETc/exec',

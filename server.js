@@ -12,7 +12,7 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readCodexModel } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readCodexModel, lastUserPromptTime } from './transcript.js';
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
@@ -38,6 +38,49 @@ const sessionsEnded = new Set();
 
 // File change debounce for pulse entries (Phase 2)
 const fileChangeDebounce = new Map(); // session_id → { files: Map<path, tool_name>, timer }
+
+// Should a finished stretch of work be announced? Only when it ran long enough
+// that someone would have walked away from it, so ordinary back-and-forth stays
+// silent. `startedAt` is SQLite's 'YYYY-MM-DD HH:MM:SS' (UTC) or a ms epoch.
+export function finishedRunDecision({ startedAt, now = Date.now(), afterMinutes }) {
+  if (!afterMinutes || afterMinutes <= 0) return { notify: false, minutes: 0 };
+  let startMs;
+  if (typeof startedAt === 'number') startMs = startedAt;
+  else if (typeof startedAt === 'string') {
+    const s = startedAt.includes('T') ? startedAt : startedAt.replace(' ', 'T') + 'Z';
+    startMs = Date.parse(s);
+  } else return { notify: false, minutes: 0 };
+  if (!Number.isFinite(startMs) || startMs > now) return { notify: false, minutes: 0 };
+  const minutes = Math.floor((now - startMs) / 60_000);
+  return { notify: minutes >= afterMinutes, minutes };
+}
+
+function formatRunLength(minutes) {
+  if (minutes < 60) return `${minutes} min`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+// Announce that a session finished a long stretch of work. One notification per
+// session tag, so a later finish replaces the earlier one rather than stacking.
+function notifySessionFinished(session, startedAt) {
+  if (!session?.session_id) return;
+  const { notify, minutes } = finishedRunDecision({ startedAt, afterMinutes: config.notifyAfterMinutes });
+  if (!notify) return;
+  const label = session.label || session.session_id.slice(0, 12);
+  let summary = '';
+  try {
+    if (session.transcript) summary = (getLastAssistantText(session.transcript) || '').replace(/\s+/g, ' ').trim();
+  } catch { /* transcript unreadable */ }
+  const body = `Ran ${formatRunLength(minutes)}${summary ? ` · ${summary.slice(0, 90)}` : ''}`;
+  sendPushNotification(
+    `Finished — ${label}`,
+    body,
+    `done-${session.session_id}`,
+    `/?session=${encodeURIComponent(session.session_id)}`,
+  ).catch(() => {});
+}
 
 async function sendPushNotification(title, body, tag = 'cc', url = '/') {
   if (!config.pushEnabled) return;
@@ -1453,9 +1496,17 @@ export async function buildServer(opts = {}) {
       // waiting for a PermissionRequest. Only set 'active' if we're not waiting —
       // PermissionRequest may have already fired and set 'waiting_permission'.
       // Also don't revert a killed session (status=stopped) back to active.
-      const currentStatus = db.getSession(session_id)?.status;
-      if (currentStatus !== 'waiting_permission' && currentStatus !== 'stopped') {
+      const stopping = db.getSession(session_id);
+      if (stopping?.status !== 'waiting_permission' && stopping?.status !== 'stopped') {
         db.updateStatus(session_id, 'active');
+        // Measure the turn from the prompt that started it. Falling back to the
+        // previous Stop would count idle time between turns as work.
+        notifySessionFinished(
+          stopping,
+          (stopping?.transcript && lastUserPromptTime(stopping.transcript))
+            || db.getLastEventTime(session_id, 'SessionStart')
+            || stopping?.created_at,
+        );
       }
     } else if (event === 'PermissionRequest') {
       recentGrants.delete(session_id); // a new prompt must not be answered by an earlier click
@@ -3244,6 +3295,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
   // ──────────────────────────────────────────────
   const codexPrompts = new Map(); // session_id → key of the prompt currently on screen
   const codexCompactArmed = new Map(); // session_id → whether an auto-/compact may fire
+  const codexBusySince = new Map();    // session_id → when the running turn started
   function pollCodexPrompts() {
     for (const s of db.getActiveSessions()) {
       if (s.cli_type !== 'codex' || !s.tmux_target) continue;
@@ -3309,12 +3361,24 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
         }
       }
 
+      const { idle, busy } = codexPaneState(screen);
+
+      // Codex has no lifecycle hooks, so the pane is the only signal that a turn
+      // ran and ended: it shows the interrupt hint while working and the
+      // composer when done. A long stretch between the two is worth announcing.
+      if (busy) {
+        if (!codexBusySince.has(s.session_id)) codexBusySince.set(s.session_id, Date.now());
+      } else if (idle && codexBusySince.has(s.session_id)) {
+        const startedAt = codexBusySince.get(s.session_id);
+        codexBusySince.delete(s.session_id);
+        notifySessionFinished(s, startedAt);
+      }
+
       // Option 2: auto-compact Codex by sending /compact at a context threshold.
       const threshold = s.compact_threshold ?? config.codexCompactAt;
       if (threshold > 0) {
         const usage = s.transcript ? readContextUsage(s.transcript, s.model) : null;
         const pct = usage?.contextWindow ? (usage.used / usage.contextWindow) * 100 : null;
-        const { idle, busy } = codexPaneState(screen);
         const { compact, armed } = codexCompactDecision({
           pct, threshold, idle, busy, hasPrompt: !!key, armed: codexCompactArmed.get(s.session_id) ?? true,
         });

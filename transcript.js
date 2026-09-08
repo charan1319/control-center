@@ -735,6 +735,23 @@ function eachJsonl(filePath, fn) {
 }
 
 /**
+ * Timestamp of the most recent real user prompt, or null.
+ *
+ * This is when the turn that is ending actually began. Measuring instead from
+ * the previous turn's end would count the hours a session sat idle waiting for
+ * you, and announce a thirty-second reply as a five-hour run. System-injected
+ * text is classified as 'system', not 'user', so it cannot be mistaken for one.
+ */
+export function lastUserPromptTime(filePath, maxBytes = 128 * 1024) {
+  if (!filePath) return null;
+  const entries = readTranscriptStructured(filePath, maxBytes);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].type === 'user' && entries[i].timestamp) return entries[i].timestamp;
+  }
+  return null;
+}
+
+/**
  * Return the byte size of a transcript file, or 0 if it doesn't exist.
  */
 export function getTranscriptSize(filePath) {
