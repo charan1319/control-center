@@ -12,7 +12,7 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readCodexModel } from './transcript.js';
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
@@ -2132,7 +2132,10 @@ export async function buildServer(opts = {}) {
     if (session.parent_session_id) return null; // a subagent's cost is in its parent's ledger
     let size;
     try { size = statSync(session.transcript).size; } catch { return null; }
-    const sessionModel = session.model && session.model !== '<synthetic>' ? session.model : null;
+    // A Codex session whose row carries no model still names it in its rollout;
+    // without that its tokens would be counted but never priced.
+    const sessionModel = (session.model && session.model !== '<synthetic>' ? session.model : null)
+      ?? (session.cli_type === 'codex' ? readCodexModel(session.transcript) : null);
 
     // Usage lines that name no model (older transcript formats) fall back to
     // the model the session registered with, rather than counting as unknown.

@@ -584,6 +584,33 @@ export function readClaudeUsageDelta(filePath, fromOffset = 0, last = null) {
   } catch { return null; }
 }
 
+// A Codex rollout names its model in the first turn_context record; session_meta
+// does not carry it. A session registered without a model (the launcher did not
+// record one) is otherwise unpriceable, which on this machine left hundreds of
+// millions of tokens costed at zero. Reads only the head of the file.
+export function readCodexModel(filePath, maxBytes = 512 * 1024) {
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const { size } = fstatSync(fd);
+      if (size === 0) return null;
+      const len = Math.min(maxBytes, size);
+      const buf = Buffer.allocUnsafe(len);
+      readSync(fd, buf, 0, len, 0);
+      for (const line of buf.toString('utf8').split('\n')) {
+        const t = line.trim();
+        if (!t || t.indexOf('turn_context') === -1) continue;
+        try {
+          const obj = JSON.parse(t);
+          if (obj.type === 'turn_context' && typeof obj.payload?.model === 'string') return obj.payload.model;
+        } catch { /* a truncated final line */ }
+      }
+      return null;
+    } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
 // A Claude session's subagents get their own transcripts, in a directory named
 // after the parent session: "<transcript-without-.jsonl>/subagents/**/agent-*.jsonl".
 // Their usage is NOT in the parent file (checked on a real session: 1,547 parent

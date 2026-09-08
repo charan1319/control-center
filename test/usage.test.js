@@ -9,7 +9,7 @@ process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
 process.env.CC_PRICING_REFRESH = 'false'; // no network; bundled fallback prices
 const { buildServer } = await import('../server.js');
-const { sumTranscriptUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readContextUsage, readClaudeCostState, sumBuckets } = await import('../transcript.js');
+const { sumTranscriptUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readContextUsage, readClaudeCostState, sumBuckets, readCodexModel } = await import('../transcript.js');
 
 // A Claude transcript: usage is per-assistant-message and disjoint.
 const claudeT = join(tmpDir, 'claude.jsonl');
@@ -82,6 +82,36 @@ describe('sumTranscriptUsage: Codex', () => {
     assert.equal(r.buckets.uncachedInput, 400);
     assert.equal(r.buckets.output, 40);
     assert.equal(sumTranscriptUsage(f, 'codex').output, 40);
+  });
+});
+
+describe('readCodexModel', () => {
+  it('reads the model from the rollout when the session row has none', () => {
+    const f = join(tmpDir, 'codex-model.jsonl');
+    writeFileSync(f, [
+      JSON.stringify({ type: 'session_meta', payload: { session_id: 'x', cwd: '/tmp', context_window: 258400 } }),
+      JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6-astra', cwd: '/tmp' } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 7 } } } }),
+    ].join('\n') + '\n');
+    assert.equal(readCodexModel(f), 'gpt-6-astra');
+    assert.equal(readCodexModel(join(tmpDir, 'nope.jsonl')), null);
+  });
+
+  it('prices such a session instead of leaving it at zero', async () => {
+    const f = join(tmpDir, 'codex-unnamed.jsonl');
+    writeFileSync(f, [
+      JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-5-codex' } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 100000, cached_input_tokens: 40000, output_tokens: 5000 } } } }),
+    ].join('\n') + '\n');
+    const app = await buildServer({ logger: false });
+    await app.ready();
+    // SessionStart with no model at all, the way these rows were created.
+    await app.inject({ method: 'POST', url: '/api/hooks', payload: { event: 'SessionStart', session_id: 'u-codex-nomodel', cwd: '/tmp/e', transcript_path: f, tmux_session: 'cctest-none', cli_type: 'codex' } });
+    const j = (await app.inject({ method: 'GET', url: '/api/sessions/u-codex-nomodel/usage' })).json();
+    assert.equal(j.priced, true, 'should be priced from the model named in the rollout');
+    assert.equal(j.model, 'gpt-5-codex');
+    assert.ok(j.costUsd > 0);
+    await app.close();
   });
 });
 
