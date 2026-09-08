@@ -181,6 +181,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
       <NewSessionModal
         isOpen={newSessionOpen}
         onClose={() => setNewSessionOpen(false)}
+        claudeAutocompact={serverInfo?.claudeAutocompact}
       />
     </div>
   );

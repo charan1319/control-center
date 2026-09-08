@@ -149,14 +149,6 @@ export function priceForModel(model) {
   return key ? { ...table[key], key } : null;
 }
 
-// The model's context window in tokens, from the same self-updating table, so
-// it can't go stale the way a hardcoded number does. null when unknown.
-export function contextWindowForModel(model) {
-  const key = normalizeModel(model);
-  const w = key ? table[key].context_window : null;
-  return typeof w === 'number' && w > 0 ? w : null;
-}
-
 // Given disjoint token buckets, return the dollar cost and whether it is priced.
 // Counts are uncachedInput/cacheRead/cacheWrite (5-minute TTL)/cacheWrite1h/
 // output; a model with no known rate yields priced:false and cost 0 so the UI

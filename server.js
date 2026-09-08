@@ -2048,9 +2048,16 @@ export async function buildServer(opts = {}) {
   // REST: Server info (used by frontend for protection logic)
   // ──────────────────────────────────────────────
 
-  // codexCompactAt: the server-wide Codex threshold a session with a NULL
-  // compact_threshold inherits, so the detail panel can show the effective value.
-  fastify.get('/api/info', async () => ({ serverCwd: __dirname, aiSummaryEnabled: config.aiSummaryEnabled, codexCompactAt: config.codexCompactAt }));
+  // The two auto-compaction defaults are reported so the UI can show what a
+  // launch will actually do: codexCompactAt is inherited by a Codex session
+  // with no threshold of its own, claudeAutocompact is the window passed to
+  // `claude --autocompact` when a launch does not override it.
+  fastify.get('/api/info', async () => ({
+    serverCwd: __dirname,
+    aiSummaryEnabled: config.aiSummaryEnabled,
+    codexCompactAt: config.codexCompactAt,
+    claudeAutocompact: config.claudeAutocompact,
+  }));
 
   fastify.get('/api/stats', async () => db.getStats());
 

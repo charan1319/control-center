@@ -111,6 +111,8 @@ export interface ServerInfo {
   aiSummaryEnabled: boolean;
   // Server-wide Codex auto-compact threshold (0 = off) inherited by sessions without their own
   codexCompactAt?: number;
+  // Auto-compact window applied to launched Claude sessions ('auto' = model default)
+  claudeAutocompact?: number | 'auto';
 }
 
 export interface VersionInfo {

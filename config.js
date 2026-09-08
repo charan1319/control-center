@@ -51,8 +51,10 @@ const config = {
   // Auto-compaction to fight context rot.
   // Claude: the auto-compact window passed to launched sessions as
   //   `claude --autocompact <tokens>` ('auto' = the model default, or 100k–1M).
+  // Default 500k: half of the 1M window, so a session compacts well before it
+  // fills and the model keeps working from a fresh context.
   claudeAutocompact: (() => {
-    const v = (process.env.CC_CLAUDE_AUTOCOMPACT || 'auto').trim().toLowerCase();
+    const v = (process.env.CC_CLAUDE_AUTOCOMPACT || '500000').trim().toLowerCase();
     if (v === 'auto' || v === '') return 'auto';
     // Accept the same shorthand Claude Code's own flag documents: "500k", "1m".
     const m = /^(\d+(?:\.\d+)?)\s*([km]?)$/.exec(v);

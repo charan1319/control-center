@@ -96,6 +96,25 @@ describe('readContextUsage (context meter)', () => {
     assert.equal(c.used, 5100);
     assert.equal(c.contextWindow, 1_000_000);
   });
+
+  it('assumes the full 1M window for any Claude model', () => {
+    // The "[1m]" marker that distinguishes a 200k session never reaches us, and
+    // every session here runs the full window, so it is assumed rather than
+    // guessed per model.
+    const f = join(tmpDir, 'ctx2.jsonl');
+    writeFileSync(f, JSON.stringify({ type: 'assistant', message: { id: 'm1', model: 'claude-opus-4-8', usage: { input_tokens: 1, output_tokens: 1 } } }) + '\n');
+    assert.equal(readContextUsage(f, 'claude-opus-4-8').contextWindow, 1_000_000);
+    assert.equal(readContextUsage(f, 'some-unreleased-model').contextWindow, 1_000_000);
+    assert.equal(readContextUsage(f, null).contextWindow, null);
+  });
+
+  it('still uses the window Codex reports for itself', () => {
+    const f = join(tmpDir, 'ctx-codex.jsonl');
+    writeFileSync(f, JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 24522, output_tokens: 10 }, model_context_window: 258400 } } }) + '\n');
+    const c = readContextUsage(f, 'gpt-6-astra');
+    assert.equal(c.contextWindow, 258400);
+    assert.equal(c.used, 24522);
+  });
 });
 
 describe('incremental Claude reads (readClaudeUsageDelta)', () => {

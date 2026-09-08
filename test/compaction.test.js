@@ -1,6 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -8,6 +9,28 @@ const tmpDir = mkdtempSync(join(tmpdir(), 'cc-compact-'));
 process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
 const { buildServer, codexCompactDecision, codexPaneState } = await import('../server.js');
+
+describe('claude auto-compact window (config)', () => {
+  // config.js reads the environment once at import, so each case needs its own process.
+  const windowFor = (env) => execFileSync(process.execPath,
+    ['--input-type=module', '-e', 'const c=(await import("./config.js")).default; process.stdout.write(String(c.claudeAutocompact));'],
+    { cwd: new URL('..', import.meta.url).pathname, env: { ...process.env, ...env }, encoding: 'utf8' });
+
+  it('defaults to 500k, half of the 1M window', () => {
+    const { CC_CLAUDE_AUTOCOMPACT, ...rest } = process.env; // eslint-disable-line no-unused-vars
+    assert.equal(execFileSync(process.execPath,
+      ['--input-type=module', '-e', 'const c=(await import("./config.js")).default; process.stdout.write(String(c.claudeAutocompact));'],
+      { cwd: new URL('..', import.meta.url).pathname, env: rest, encoding: 'utf8' }), '500000');
+  });
+
+  it('accepts the shorthand Claude Code documents, and rejects out-of-range values', () => {
+    assert.equal(windowFor({ CC_CLAUDE_AUTOCOMPACT: '500k' }), '500000');
+    assert.equal(windowFor({ CC_CLAUDE_AUTOCOMPACT: '1M' }), '1000000');
+    assert.equal(windowFor({ CC_CLAUDE_AUTOCOMPACT: 'auto' }), 'auto');
+    assert.equal(windowFor({ CC_CLAUDE_AUTOCOMPACT: '99k' }), 'auto');
+    assert.equal(windowFor({ CC_CLAUDE_AUTOCOMPACT: '2M' }), 'auto');
+  });
+});
 
 describe('codexCompactDecision', () => {
   const base = { pct: 80, threshold: 75, idle: true, busy: false, hasPrompt: false, armed: true };

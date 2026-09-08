@@ -10,9 +10,12 @@ import './NewSessionModal.css';
 interface NewSessionModalProps {
   isOpen: boolean;
   onClose: () => void;
+  // The server's own auto-compact window for Claude launches ('auto' = the
+  // model default), so the first option can say what it will actually do.
+  claudeAutocompact?: number | 'auto';
 }
 
-export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
+export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessionModalProps) {
   const { showToast } = useToast();
   const overlayRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -25,10 +28,16 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
   const [initialPrompt, setInitialPrompt] = useState('');
   const [autoApprove, setAutoApprove] = useState(1);
   const [cliType, setCliType] = useState('claude');
-  const [autocompact, setAutocompact] = useState<string>('auto'); // Claude window: 'auto' or a token count
+  const [autocompact, setAutocompact] = useState<string>(''); // Claude window: '' = the server's default, else a token count
   const [compactAt, setCompactAt] = useState(0);                  // Codex: compact at this context percent (0 = off)
   const [templateId, setTemplateId] = useState('');
   const [launching, setLaunching] = useState(false);
+
+  // What "leave it to the server" will actually do, so the option is not a
+  // mystery when the server default is not the model default.
+  const serverAutocompactLabel = typeof claudeAutocompact === 'number'
+    ? `Server default (${claudeAutocompact >= 1_000_000 ? '1M' : `${Math.round(claudeAutocompact / 1000)}k`} tokens)`
+    : 'Server default (model default)';
 
   const [projects, setProjects] = useState<ProjectPreset[]>([]);
   const [templates, setTemplates] = useState<SessionTemplate[]>([]);
@@ -120,7 +129,7 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
         initialPrompt: initialPrompt.trim() || undefined,
         project: resolvedProject || project.trim() || undefined,
         cli_type: cliType,
-        autocompact: cliType === 'claude' && autocompact !== 'auto' ? Number(autocompact) : undefined,
+        autocompact: cliType === 'claude' && autocompact !== '' ? Number(autocompact) : undefined,
         // Always send an explicit value for Codex (0 = off) so the choice wins
         // over any non-zero server default rather than falling through to it.
         compactAt: cliType === 'codex' ? compactAt : undefined,
@@ -293,11 +302,13 @@ export function NewSessionModal({ isOpen, onClose }: NewSessionModalProps) {
                 value={autocompact}
                 onChange={e => setAutocompact(e.target.value)}
               >
-                <option value="auto">Model default</option>
+                <option value="">{serverAutocompactLabel}</option>
                 <option value="100000">100k tokens (most aggressive)</option>
-                <option value="150000">150k tokens</option>
                 <option value="200000">200k tokens</option>
                 <option value="300000">300k tokens</option>
+                <option value="500000">500k tokens</option>
+                <option value="750000">750k tokens</option>
+                <option value="1000000">1M tokens (no early compaction)</option>
               </select>
             </div>
           )}

@@ -1,5 +1,4 @@
 import { openSync, closeSync, readSync, fstatSync, existsSync, statSync, readdirSync } from 'node:fs';
-import { contextWindowForModel } from './pricing.js';
 
 /**
  * Read the last `maxBytes` of a JSONL transcript and return parsed user/assistant turns.
@@ -907,15 +906,17 @@ export function extractContextUsage(parsedLines, model) {
   return result;
 }
 
-/** Map model string to context window size in tokens.
- *  Sourced from the self-updating model table (pricing.js), so it tracks real
- *  windows instead of a hardcoded guess. Codex is unaffected here — it reports
- *  its own window via token_count events. Returns null when unknown, and the
- *  meter then shows raw token usage without a percentage. */
+// Claude sessions on this machine run the full 1M window. Claude Code decides
+// between 200k and 1M by looking for a "[1m]" marker in the model id, but that
+// marker never reaches us: the transcript's message.model and the hook payload
+// both carry the plain name. Rather than guess per model, assume the full
+// window (a deliberate choice — see the Context meter note in CLAUDE.md).
+// Codex is unaffected: it reports its own window in its token_count events.
+const CLAUDE_CONTEXT_WINDOW = 1_000_000;
+
+/** Context window in tokens for a Claude-family session, or null if unknown. */
 function getContextWindow(model) {
-  if (!model) return null;
-  if (model.includes('[1m]')) return 1_000_000; // explicit long-context marker wins
-  return contextWindowForModel(model);
+  return model ? CLAUDE_CONTEXT_WINDOW : null;
 }
 
 /**
