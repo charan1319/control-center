@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, useCallback, type ReactNode } from 'react';
 import React from 'react';
-import type { Session, SessionEvent, TranscriptEntry, ContextUsage, PulseMembership, WSIncoming, WSOutgoing } from '../types';
+import type { Session, SessionEvent, TranscriptEntry, ContextUsage, PulseMembership, PendingLaunch, WSIncoming, WSOutgoing } from '../types';
 import { api } from '../api';
 
 export interface TodoStopEvent {
@@ -31,6 +31,10 @@ interface WebSocketState {
   refreshSession: (sessionId: string) => void;
   pulseMemberships: PulseMembership[];
   pulseVersion: number;
+  // Launches that made a pane but whose CLI has not reported in — typically
+  // sitting on a trust dialog. Without these the dashboard shows nothing at all
+  // for a session that is simply waiting to be answered.
+  pendingLaunches: PendingLaunch[];
 }
 
 const WebSocketContext = createContext<WebSocketState | null>(null);
@@ -51,6 +55,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const [todoStopVersion, setTodoStopVersion] = useState(0);
   const [pulseMemberships, setPulseMemberships] = useState<PulseMembership[]>([]);
   const [pulseVersion, setPulseVersion] = useState(0);
+  const [pendingLaunches, setPendingLaunches] = useState<PendingLaunch[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectDelay = useRef(1000);
@@ -143,6 +148,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             setSessions(msg.sessions);
             setRecentEvents(msg.recentEvents);
             if (msg.pulseMemberships) setPulseMemberships(msg.pulseMemberships);
+            setPendingLaunches(msg.pendingLaunches ?? []);
             if (hadInit.current) {
               // Reconnected: open transcript views must catch up on what was
               // written while the socket was down.
@@ -151,6 +157,10 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             }
             hadInit.current = true;
             setInitialized(true);
+            break;
+
+          case 'pending_launches':
+            setPendingLaunches(msg.launches ?? []);
             break;
 
           case 'transcript_ready':
@@ -299,6 +309,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     refreshSession,
     pulseMemberships,
     pulseVersion,
+    pendingLaunches,
   };
 
   return React.createElement(WebSocketContext.Provider, { value }, children);

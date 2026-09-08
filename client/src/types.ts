@@ -236,8 +236,22 @@ export interface TeamInstance {
 
 // ─── WebSocket messages ───
 
+// A launch that created its tmux pane but whose CLI has not reported in yet —
+// usually stopped on a trust dialog waiting for an answer. It has no session
+// row, so it is addressed by the pane the launcher made.
+export interface PendingLaunch {
+  tmux_target: string;
+  label: string;
+  project: string | null;
+  cwd: string | null;
+  waiting_since: string;
+  waiting_seconds: number;
+  pane_tail: string;
+}
+
 export type WSIncoming =
-  | { type: 'init'; sessions: Session[]; recentEvents: SessionEvent[]; pulseMemberships?: PulseMembership[] }
+  | { type: 'init'; sessions: Session[]; recentEvents: SessionEvent[]; pulseMemberships?: PulseMembership[]; pendingLaunches?: PendingLaunch[] }
+  | { type: 'pending_launches'; launches: PendingLaunch[] }
   | { type: 'session_update'; session: Session }
   | { type: 'event'; event: string; session_id: string; tool_name?: string; tool_input?: string; timestamp?: string; auto_approved?: boolean }
   | { type: 'transcript_update'; session_id: string; entries: TranscriptEntry[]; turnComplete?: boolean; contextUsage?: ContextUsage }

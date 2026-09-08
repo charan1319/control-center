@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useSessions } from '../hooks/useSessions';
 import { useWebSocket } from '../hooks/useWebSocket';
+import { PendingLaunchCard } from './PendingLaunchCard';
 import { ProjectGroup } from './ProjectGroup';
 import { SessionCard } from './SessionCard';
 import type { ServerInfo } from '../types';
@@ -16,7 +17,7 @@ interface SessionListProps {
 
 export function SessionList({ selectedSessionId, selectedRightId, onSelectSession, onSelectRight, serverInfo }: SessionListProps) {
   const { sessions, recentEvents, byProject, pendingSessions, stoppedSessions } = useSessions();
-  const { initialized, connectionStatus } = useWebSocket();
+  const { initialized, connectionStatus, pendingLaunches } = useWebSocket();
 
   // 15s tick for age refresh
   const [, setTick] = useState(0);
@@ -38,7 +39,10 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
     );
   }
 
-  if (sessions.length === 0) {
+  // A launch waiting on a trust dialog is not "no sessions yet": telling
+  // someone to go and start one, while the one they started sits unanswered
+  // just below, is the worst thing this screen could say.
+  if (sessions.length === 0 && pendingLaunches.length === 0) {
     return (
       <div className="session-list">
         <div className="empty-state">
@@ -59,6 +63,19 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
   return (
     <div className="session-list">
       <div className="sessions-grid">
+        {pendingLaunches.length > 0 && (
+          <div className="pending-section">
+            <h2 className="pending-heading">
+              Waiting to start ({pendingLaunches.length})
+            </h2>
+            <div className="project-sessions">
+              {pendingLaunches.map(l => (
+                <PendingLaunchCard key={l.tmux_target} launch={l} />
+              ))}
+            </div>
+          </div>
+        )}
+
         {pendingSessions.length > 0 && (
           <div className="pending-section">
             <h2 className="pending-heading">

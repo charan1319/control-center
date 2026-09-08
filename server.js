@@ -444,6 +444,22 @@ export function codexCompactDecision({ pct, threshold, idle, busy, hasPrompt, ar
   return { compact: false, armed };
 }
 
+// Whether a launch that has not reported SessionStart yet is still worth
+// keeping, and whether the dashboard should be showing it as waiting.
+//
+// The pane going away is what says a launch died — not the clock. A CLI can sit
+// on a trust dialog for as long as the human takes to answer it, and the old
+// five-minute timer threw the label, project and launch prompt away when that
+// happened, so the session came up looking hand-started. The backstop only
+// covers the stale case: a pane answered "no" and left at a shell, where
+// delivering the original prompt much later would surprise rather than serve.
+//
+// Pure, because the alternative is testing it by launching a real CLI.
+export function pendingLaunchState({ createdAt, now, paneAlive, backstopMs, stallMs }) {
+  if (!paneAlive || now - createdAt > backstopMs) return { keep: false, stalled: false };
+  return { keep: true, stalled: now - createdAt >= stallMs };
+}
+
 const CODEX_COMPACT_COMMAND = '/compact';
 
 // Type a line into a Codex pane and submit it.
@@ -625,9 +641,20 @@ export async function buildServer(opts = {}) {
   // ──────────────────────────────────────────────
 
   const pendingLabels = new Map();     // tmux_target → { label, createdAt }
-  // Auto-expire: a CLI that has not reported SessionStart within this window is
-  // not coming (trust dialog abandoned, command not found, pane closed).
-  const PENDING_LABEL_TTL_MS = 5 * 60_000;
+  // A launch stays pending for as long as its tmux session is alive, because
+  // "has not reported in yet" does not mean "is not coming": a CLI can sit on a
+  // trust dialog for however long the human takes to answer it. Timing that out
+  // on a five-minute clock silently threw away the label, the project and the
+  // launch prompt, and the session then came up looking like it had been
+  // started by hand. The pane going away is the real signal that a launch died.
+  //
+  // The backstop only guards the stale case — a pane answered "no" and left at
+  // a shell, where delivering the original prompt much later would be a
+  // surprise rather than a service.
+  const PENDING_LAUNCH_BACKSTOP_MS = 2 * 60 * 60_000;
+  // How long a launch may go unregistered before the dashboard shows it as
+  // waiting. Long enough that a normal start never flickers into view.
+  const PENDING_LAUNCH_STALL_MS = 15_000;
 
   // ──────────────────────────────────────────────
   // Pending permission grants
@@ -653,7 +680,11 @@ export async function buildServer(opts = {}) {
     const sessions = db.getAllSessions();
     const recentEvents = db.getRecentEvents(50);
     const pulseMemberships = db.getAllPulseMemberships();
-    socket.send(JSON.stringify({ type: 'init', sessions, recentEvents, pulseMemberships }));
+    // pendingLaunches so a browser opening mid-stall sees the stuck launch too,
+    // not only one that was already connected when it stalled.
+    let pendingLaunches = [];
+    try { pendingLaunches = pendingLaunchList(); } catch { /* tmux unreadable */ }
+    socket.send(JSON.stringify({ type: 'init', sessions, recentEvents, pulseMemberships, pendingLaunches }));
 
     // Track which transcripts this socket is subscribed to (supports multiple for split-screen)
     const subscribedSessions = new Set();
@@ -695,6 +726,15 @@ export async function buildServer(opts = {}) {
 
   function broadcastEvent(payload) {
     const msg = JSON.stringify({ type: 'event', ...payload });
+    for (const client of dashboardClients) {
+      try {
+        if (client.readyState === 1) client.send(msg);
+      } catch { /* client gone */ }
+    }
+  }
+
+  function broadcastPendingLaunches(launches) {
+    const msg = JSON.stringify({ type: 'pending_launches', launches });
     for (const client of dashboardClients) {
       try {
         if (client.readyState === 1) client.send(msg);
@@ -1296,7 +1336,14 @@ export async function buildServer(opts = {}) {
 
   fastify.get('/ws/terminal/:sessionId', { websocket: true }, (socket, request) => {
     const { sessionId } = request.params;
-    const session = db.getSession(sessionId);
+    // A launch that has not registered yet has no row to look up, so it is
+    // addressed by the pane the launcher made: "pending:cc-3". Being able to
+    // reach that terminal is the whole point — a trust dialog can then be
+    // answered from the dashboard instead of only from an attached tmux.
+    // Only a launch actually being waited on resolves this way.
+    const session = sessionId.startsWith('pending:')
+      ? (pendingLabels.has(sessionId.slice(8)) ? { tmux_target: sessionId.slice(8), status: 'active' } : null)
+      : db.getSession(sessionId);
 
     if (!session?.tmux_target) {
       socket.send(JSON.stringify({ type: 'error', message: 'No tmux target linked to this session. Use the dashboard to link a tmux session.' }));
@@ -1400,7 +1447,9 @@ export async function buildServer(opts = {}) {
       }
       if (match) {
         const pending = pendingLabels.get(match.name);
-        const validPending = pending && (Date.now() - pending.createdAt < PENDING_LABEL_TTL_MS);
+        // The CLI is reporting from this pane right now, so the launch plainly
+        // did happen; only the stale backstop can rule it out.
+        const validPending = pending && (Date.now() - pending.createdAt < PENDING_LAUNCH_BACKSTOP_MS);
         const existing = db.getSession(session_id);
         const defaultLabel = (!existing?.label && !validPending)
           ? `${hostname()}:${basename(payload.cwd || process.env.HOME || '~')}`
@@ -1862,6 +1911,7 @@ export async function buildServer(opts = {}) {
         project: project || undefined,
         autoApproveDbVal,
         initialPrompt: promptWithPulse || undefined,
+        cwd: cwd || process.env.HOME,
         createdAt: Date.now(),
       });
       return { success: true, tmux_target: tmuxTarget, label };
@@ -3344,6 +3394,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
         autoApproveDbVal: 1,
         todoId: todo.id,
         initialPrompt: initialPrompt || undefined,
+        cwd,
         createdAt: Date.now(),
       });
 
@@ -3379,14 +3430,78 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
     return reply.status(204).send();
   });
 
-  // Periodically clean up stale pending labels (if SessionStart hook never fired)
-  const labelCleanupTimer = setInterval(() => {
+  // A pending launch is dropped when its pane goes away — the launch really is
+  // not coming then — or when it is old enough that its prompt would surprise
+  // rather than serve. Time alone is not the signal; see PENDING_LAUNCH_BACKSTOP_MS.
+  function sweepPendingLaunches() {
+    if (pendingLabels.size === 0) return new Map();
     const now = Date.now();
-    for (const [target, entry] of pendingLabels) {
-      if (now - entry.createdAt > PENDING_LABEL_TTL_MS) pendingLabels.delete(target);
+    let live;
+    try {
+      live = new Set(ptyManager.listTmuxSessions().map(t => t.name));
+    } catch {
+      return new Map(); // tmux unreadable this tick: keep what we have rather than lose it
     }
-  }, PENDING_LABEL_TTL_MS);
-  labelCleanupTimer.unref(); // don't keep process alive for cleanup
+    const stalled = new Map();
+    for (const [target, entry] of pendingLabels) {
+      const { keep, stalled: isStalled } = pendingLaunchState({
+        createdAt: entry.createdAt,
+        now,
+        paneAlive: live.has(target),
+        backstopMs: PENDING_LAUNCH_BACKSTOP_MS,
+        stallMs: PENDING_LAUNCH_STALL_MS,
+      });
+      if (!keep) pendingLabels.delete(target);
+      else if (isStalled) stalled.set(target, entry);
+    }
+    return stalled;
+  }
+
+  // What the dashboard shows for a launch that started a pane but whose CLI has
+  // not reported in: without this, a session stuck on a trust dialog is
+  // indistinguishable from one that never launched at all — nothing appears
+  // anywhere. The pane's own tail is included rather than a guess at which
+  // dialog it is, so this keeps working when the CLIs change their wording.
+  function pendingLaunchList() {
+    const stalled = sweepPendingLaunches();
+    const now = Date.now();
+    const out = [];
+    for (const [target, entry] of stalled) {
+      let paneTail = '';
+      try {
+        const screen = execFileSync('tmux', ['capture-pane', '-p', '-t', ptyManager.exactTarget(target)],
+          { encoding: 'utf8', timeout: 3_000, stdio: ['ignore', 'pipe', 'ignore'] });
+        paneTail = screen.split('\n').filter(l => l.trim()).slice(-12).join('\n');
+      } catch { continue; } // pane vanished between the sweep and here
+      out.push({
+        tmux_target: target,
+        label: entry.label || target,
+        project: entry.project || null,
+        cwd: entry.cwd || null,
+        waiting_since: new Date(entry.createdAt).toISOString(),
+        waiting_seconds: Math.round((now - entry.createdAt) / 1000),
+        pane_tail: paneTail,
+      });
+    }
+    return out;
+  }
+
+  fastify.get('/api/launches/pending', async () => ({ launches: pendingLaunchList() }));
+
+  // Tell the dashboard when the set changes, so a stalled launch appears (and
+  // disappears once it registers) without the client polling for it.
+  let lastPendingKey = '';
+  const pendingLaunchTimer = setInterval(() => {
+    try {
+      const launches = pendingLaunchList();
+      const key = launches.map(l => `${l.tmux_target}:${l.waiting_seconds > 0}`).join(',');
+      if (key !== lastPendingKey) {
+        lastPendingKey = key;
+        broadcastPendingLaunches(launches);
+      }
+    } catch { /* never let this kill the timer */ }
+  }, 5_000);
+  pendingLaunchTimer.unref();
 
   // SPA fallback — serve index.html for non-API/WS routes
   fastify.setNotFoundHandler((req, reply) => {
