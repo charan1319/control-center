@@ -1,0 +1,125 @@
+/* Work happening inside the session, pinned below the conversation so it stays
+   visible while you read back through it. Deliberately quiet: it sits between
+   the transcript and the input bar and must not compete with either. */
+
+.running-agents {
+  flex-shrink: 0;
+  border-top: 1px solid var(--ctp-surface0);
+  background: var(--ctp-mantle);
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.running-agents-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  min-height: 40px;
+  border: none;
+  background: var(--ctp-mantle);
+  color: var(--ctp-subtext1);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.running-agents-head:hover,
+.running-agents-head:focus-visible {
+  color: var(--ctp-text);
+}
+
+.running-agents-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ctp-mauve);
+  animation: running-agents-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes running-agents-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .running-agents-dot { animation: none; }
+}
+
+.running-agents-count { flex: 1; }
+
+.running-agents-toggle {
+  flex-shrink: 0;
+  color: var(--color-muted);
+}
+
+.running-agents-list {
+  margin: 0;
+  padding: 0 12px 10px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.running-agent {
+  border-left: 2px solid var(--ctp-surface1);
+  padding-left: 10px;
+}
+
+.running-agent-top {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.running-agent-task {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ctp-text);
+  /* Two lines is enough to tell tasks apart without turning this into a wall. */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.running-agent-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.running-agent-activity {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 2px;
+  min-width: 0;
+  font-family: 'Fira Code', 'Cascadia Code', 'JetBrains Mono', 'SF Mono', 'Consolas', monospace;
+  font-size: 11px;
+  color: var(--color-muted);
+}
+
+.running-agent-tool {
+  flex-shrink: 0;
+  color: var(--color-secondary);
+}
+
+.running-agent-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (pointer: coarse) {
+  .running-agents-head { min-height: 44px; }
+}

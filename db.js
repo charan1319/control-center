@@ -492,6 +492,11 @@ const stmts = {
 
   // ── Session columns for subagent/idle ──────────
   setParentSession: db.prepare(`UPDATE sessions SET parent_session_id = @parent_id, updated_at = datetime('now') WHERE session_id = @id`),
+  // Subagents of one session, oldest first — the order they were spawned in.
+  getSubagentsBySession: db.prepare(
+    `SELECT session_id, parent_session_id, status, model, created_at, updated_at
+     FROM sessions WHERE parent_session_id = @parent_id ORDER BY created_at ASC`
+  ),
   setLastIdleSignal: db.prepare(`UPDATE sessions SET last_idle_signal = @ts, updated_at = datetime('now') WHERE session_id = @id`),
 
   // ── Team templates ─────────────────────────────
@@ -682,6 +687,10 @@ export function getSession(session_id) {
 
 export function getAllSessions() {
   return stmts.getAllSessions.all();
+}
+
+export function getSubagentsBySession(parentId) {
+  return stmts.getSubagentsBySession.all({ parent_id: parentId });
 }
 
 // When this session last reached the given event, as an ISO-ish UTC string, or

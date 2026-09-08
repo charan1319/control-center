@@ -616,6 +616,104 @@ export function readCodexModel(filePath, maxBytes = 512 * 1024) {
 // Their usage is NOT in the parent file (checked on a real session: 1,547 parent
 // message ids vs 4,310 subagent ids, zero overlap), so a session that delegates
 // work reads far too cheap until its ledger appears. Returns [{path, size}].
+// ─── What a running subagent is working on ───
+
+// A subagent's opening prompt is the task it was given, but a delegating agent
+// usually repeats the same preamble to every subagent it spawns ("You are a
+// bounded implementation delegate in a … project with strict evidence
+// discipline: …"). Truncating the prompt would therefore show identical,
+// useless text for every agent. Skip a leading "You are …" paragraph, skip
+// markdown headings and label lines, and take the first line that is actually
+// about this piece of work.
+export function summarizeSubagentTask(text, limit = 150) {
+  if (typeof text !== 'string' || !text.trim()) return '';
+  const paras = text.split(/\n\s*\n/);
+  let i = 0;
+  // The role preamble, however many sentences it runs to.
+  if (/^\s*you are\b/i.test(paras[0] || '')) i = 1;
+  for (; i < paras.length; i++) {
+    const lines = paras[i].split('\n').map(l => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      if (/^#{1,6}\s/.test(line)) continue;            // "## Context"
+      if (/^[-*+]\s*$/.test(line)) continue;            // an empty bullet
+      const clean = line.replace(/^[-*+]\s+/, '').replace(/^\d+\.\s+/, '').trim();
+      if (clean.length < 12) continue;                  // "Facts only.", a stray word
+      return clean.length > limit ? clean.slice(0, limit - 1).trimEnd() + '…' : clean;
+    }
+  }
+  // Nothing but preamble: better the preamble than nothing.
+  const flat = text.trim().replace(/\s+/g, ' ');
+  return flat.length > limit ? flat.slice(0, limit - 1) + '…' : flat;
+}
+
+// The task a subagent was handed, from the head of its transcript — its first
+// user message. Bounded, because these files reach hundreds of KB.
+export function readSubagentTask(filePath, maxBytes = 65536) {
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const { size } = fstatSync(fd);
+      if (size === 0) return '';
+      const readSize = Math.min(maxBytes, size);
+      const buf = Buffer.allocUnsafe(readSize);
+      readSync(fd, buf, 0, readSize, 0);
+      for (const line of buf.toString('utf8').split('\n')) {
+        if (!line.trim()) continue;
+        let obj;
+        try { obj = JSON.parse(line); } catch { continue; } // last line may be cut
+        const msg = obj?.message;
+        if (obj?.type !== 'user' || msg?.role !== 'user') continue;
+        const c = msg.content;
+        const text = typeof c === 'string'
+          ? c
+          : Array.isArray(c) ? c.filter(b => b?.type === 'text').map(b => b.text || '').join('\n') : '';
+        if (text.trim()) return summarizeSubagentTask(text);
+      }
+    } finally { closeSync(fd); }
+  } catch { /* unreadable */ }
+  return '';
+}
+
+// What it is doing at this moment: its most recent tool call, else its most
+// recent words. Read from the tail, so file size does not matter.
+export function readSubagentActivity(filePath, maxBytes = 131072) {
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const { size } = fstatSync(fd);
+      if (size === 0) return null;
+      const readSize = Math.min(maxBytes, size);
+      const buf = Buffer.allocUnsafe(readSize);
+      readSync(fd, buf, 0, readSize, size - readSize);
+      const lines = buf.toString('utf8').split('\n');
+      const start = size > maxBytes ? 1 : 0; // first line may be partial
+      let tool = null;
+      let words = null;
+      for (let i = start; i < lines.length; i++) {
+        if (!lines[i].trim()) continue;
+        let obj;
+        try { obj = JSON.parse(lines[i]); } catch { continue; }
+        const content = obj?.message?.content;
+        if (!Array.isArray(content)) continue;
+        for (const b of content) {
+          if (b?.type === 'tool_use') {
+            // Collapsed to one line: a heredoc or a multi-line command would
+            // otherwise break the one-line strip this feeds.
+            const summary = summarizeToolInput(b.name, b.input);
+            const flat = summary ? String(summary).replace(/\s+/g, ' ').trim() : '';
+            tool = { tool: b.name || '', detail: flat.slice(0, 120) };
+          } else if (b?.type === 'text' && (b.text || '').trim()) {
+            words = b.text.trim().replace(/\s+/g, ' ').slice(0, 160);
+          }
+        }
+      }
+      if (tool) return tool;
+      if (words) return { tool: '', detail: words };
+    } finally { closeSync(fd); }
+  } catch { /* unreadable */ }
+  return null;
+}
+
 export function listSubagentTranscripts(parentPath) {
   if (!parentPath || !parentPath.endsWith('.jsonl')) return [];
   const root = parentPath.slice(0, -'.jsonl'.length) + '/subagents';

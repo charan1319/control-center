@@ -2,6 +2,7 @@ import { useRef, useEffect, useLayoutEffect, useState, useCallback, useMemo } fr
 import { useTranscript } from '../hooks/useTranscript';
 import { api } from '../api';
 import { useToast } from './Toast';
+import { RunningAgents } from './RunningAgents';
 import { formatToolDetail, getStatusClass } from '../utils';
 import type { TranscriptEntry, Session, FileInfo } from '../types';
 import './TranscriptView.css';
@@ -687,6 +688,10 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
         {/* Live status indicators */}
         {session && <LiveStatus session={session} entries={entries} turnComplete={turnComplete} />}
       </div>
+
+      {/* Work happening inside this session. Pinned below the conversation, so
+          it stays visible while reading back through it. */}
+      {!hidden && <RunningAgents sessionId={sessionId} />}
 
       {isScrolledUp && !hidden && (
         <button type="button" className="transcript-jump" onClick={jumpToLatest}>

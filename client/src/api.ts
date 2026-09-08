@@ -1,5 +1,5 @@
 import type {
-  Session, SessionEvent, TranscriptEntry, ContextUsage, FileEdit, FileInfo,
+  Session, SessionEvent, TranscriptEntry, ContextUsage, FileEdit, FileInfo, RunningSubagent,
   Todo, PulseDocument, ProjectPreset, SessionTemplate,
   ServerInfo, VersionInfo, Stats,
   Pulse, PulseEntry, TeamTemplate, TeamInstance,
@@ -108,6 +108,8 @@ export const api = {
     const qs = params.toString();
     return fetchJson<{ entries: TranscriptEntry[]; hasMore: boolean; turnComplete?: boolean; contextUsage?: ContextUsage }>(`/api/sessions/${id}/transcript${qs ? '?' + qs : ''}`);
   },
+  getSubagents: (id: string) =>
+    fetchJson<{ subagents: RunningSubagent[] }>(`/api/sessions/${encodeURIComponent(id)}/subagents`),
   getSessionFiles: (id: string) =>
     fetchJson<{ files: FileEdit[] }>(`/api/sessions/${id}/files`),
 

@@ -236,6 +236,17 @@ export interface TeamInstance {
 
 // ─── WebSocket messages ───
 
+// A subagent running inside a session. It has no card of its own, so this is
+// the only place the parent's chat can show that work is happening beneath it.
+export interface RunningSubagent {
+  session_id: string;
+  model: string | null;
+  started_at: string | null;
+  running_seconds: number | null;
+  task: string;
+  activity: { tool: string; detail: string } | null;
+}
+
 // A launch that created its tmux pane but whose CLI has not reported in yet —
 // usually stopped on a trust dialog waiting for an answer. It has no session
 // row, so it is addressed by the pane the launcher made.

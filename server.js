@@ -12,7 +12,7 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readCodexModel, lastUserPromptTime } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readSubagentTask, readSubagentActivity, readCodexModel, lastUserPromptTime } from './transcript.js';
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
@@ -2663,6 +2663,46 @@ export async function buildServer(opts = {}) {
   fastify.get('/api/sessions/:id/files', async (request) => {
     const files = db.getFilesBySession(request.params.id);
     return { files };
+  });
+
+  // Subagents running inside a session, and what each is working on.
+  //
+  // A subagent has no card of its own (it is work inside a session, not a
+  // session), so without this the parent's chat gives no sign that three agents
+  // are off doing things on its behalf — the only trace is a task-notification
+  // once each one finishes. Only the running ones are reported: the finished
+  // ones already appear in the parent's transcript with their summary.
+  //
+  // The task comes from the head of the subagent's own transcript and the
+  // activity from its tail; the row's `transcript` column is the *parent's*
+  // path, so the files are found under the parent's transcript directory.
+  fastify.get('/api/sessions/:id/subagents', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+
+    const rows = db.getSubagentsBySession(session.session_id).filter(r => r.status !== 'stopped');
+    if (rows.length === 0) return { subagents: [] };
+
+    const files = new Map();
+    for (const { path } of listSubagentTranscripts(session.transcript)) {
+      files.set(basename(path), path);
+    }
+
+    const now = Date.now();
+    const subagents = rows.map(r => {
+      // A subagent's row id IS its agent id, and its transcript is agent-<id>.jsonl.
+      const file = files.get(`agent-${r.session_id}.jsonl`) || null;
+      const startedMs = Date.parse((r.created_at || '').replace(' ', 'T') + 'Z');
+      return {
+        session_id: r.session_id,
+        model: r.model || null,
+        started_at: r.created_at || null,
+        running_seconds: Number.isFinite(startedMs) ? Math.max(0, Math.round((now - startedMs) / 1000)) : null,
+        task: file ? readSubagentTask(file) : '',
+        activity: file ? readSubagentActivity(file) : null,
+      };
+    });
+    return { subagents };
   });
 
   // ──────────────────────────────────────────────
