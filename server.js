@@ -2333,11 +2333,11 @@ export async function buildServer(opts = {}) {
   }
 
   // Manual pricing refresh (the table also refreshes on startup and daily).
-  // Clearing cost_updated_at makes the next aggregate re-price every session at
-  // the new rates; without it a price change would never reach historical rows.
+  // Clearing cost_updated_at makes the next aggregate cost every session again;
+  // without it a price change would never reach historical rows.
   fastify.post('/api/usage/refresh-pricing', async () => {
     const changed = await pricing.refreshPricing({ force: true });
-    if (changed) db.clearComputedCostTimestamps();
+    if (changed) db.clearCostTimestamps();
     return { refreshed: changed, pricing: pricing.pricingMeta() };
   });
 

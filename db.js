@@ -617,10 +617,11 @@ export function getUsageByDay(sinceIso) {
   `).all({ since: sinceIso });
 }
 
-// Force a re-price of every reconstructed session (the CLI's own ledger figures
-// are unaffected by our price table, so those rows keep their timestamp).
-export function clearComputedCostTimestamps() {
-  return db.prepare("UPDATE sessions SET cost_updated_at = NULL WHERE cost_source IS NULL OR cost_source != 'ledger'").run();
+// Force every session to be costed again on the next read. Reconstructed rows
+// pick up new rates; ledger rows are re-read too, which is cheap (a tail read)
+// and lets a change in how they are interpreted reach rows already stored.
+export function clearCostTimestamps() {
+  return db.prepare("UPDATE sessions SET cost_updated_at = NULL").run();
 }
 
 // Rows carrying the per-model breakdown, for the by-model view. Aggregating in
