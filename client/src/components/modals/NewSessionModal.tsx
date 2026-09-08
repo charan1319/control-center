@@ -7,6 +7,11 @@ import type { ProjectPreset, SessionTemplate } from '../../types';
 import './ModalBase.css';
 import './NewSessionModal.css';
 
+// Codex compacts itself at a median 87% of its window (measured across 312 real
+// rollouts: 80% at the 10th percentile, 94% at the 90th), so a dashboard
+// threshold only changes anything below roughly 80.
+const CODEX_COMPACT_LEVELS = [30, 40, 50, 60, 70, 80];
+
 interface NewSessionModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -142,7 +147,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
       setProject(projects.length > 0 ? projects[0].name : '');
       setInitialPrompt('');
       setAutoApprove(1);
-      setAutocompact('auto');
+      setAutocompact(''); // back to "server default"
       setCompactAt(0);
       setTemplateId('');
       onClose();
@@ -316,7 +321,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
             <div className="modal-field">
               <label className="modal-label" htmlFor="ns-compactat">
                 Auto-compact at
-                <span className="modal-hint"> — dashboard sends /compact at this context level</span>
+                <span className="modal-hint"> — Codex compacts itself around 87%, so pick lower to act first</span>
               </label>
               <select
                 id="ns-compactat"
@@ -325,10 +330,9 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
                 onChange={e => setCompactAt(Number(e.target.value))}
               >
                 <option value={0}>Off</option>
-                <option value={60}>60% of context</option>
-                <option value={70}>70% of context</option>
-                <option value={80}>80% of context</option>
-                <option value={90}>90% of context</option>
+                {CODEX_COMPACT_LEVELS.map(v => (
+                  <option key={v} value={v}>{v}% of context</option>
+                ))}
               </select>
             </div>
           )}

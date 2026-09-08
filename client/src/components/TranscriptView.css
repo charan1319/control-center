@@ -224,6 +224,15 @@
   margin: 6px 0;
 }
 
+/* The transcript is a column flex container, where an item's automatic minimum
+   size is its content — EXCEPT when it has overflow:hidden, which makes that
+   minimum zero. Tool entries have it (above), so flex was free to squash them
+   flat, and a collapsed tool rendered as a bare 2px line between messages.
+   Entries are content, not flexible space: none of them may shrink. */
+.transcript-view > .tx-entry {
+  flex-shrink: 0;
+}
+
 .tx-tool > summary {
   cursor: pointer;
   padding: 8px 12px;

@@ -49,9 +49,12 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
   }, [tabs, activeTab]);
   // The threshold the poller actually applies: the session's own, else the server default.
   const effectiveCompactAt = session.compact_threshold ?? codexCompactAt ?? 0;
-  const compactOptions = [0, 60, 70, 80, 90].includes(effectiveCompactAt)
-    ? [0, 60, 70, 80, 90]
-    : [0, 60, 70, 80, 90, effectiveCompactAt].sort((a, b) => a - b);
+  // Codex compacts itself around 87% of its window, so only a lower threshold
+  // changes what happens; the range is weighted below that.
+  const COMPACT_LEVELS = [0, 30, 40, 50, 60, 70, 80];
+  const compactOptions = COMPACT_LEVELS.includes(effectiveCompactAt)
+    ? COMPACT_LEVELS
+    : [...COMPACT_LEVELS, effectiveCompactAt].sort((a, b) => a - b);
   const terminalWsRef = useRef<WebSocket | null>(null);
   const [, forceUpdate] = useState(0);
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
@@ -195,7 +198,7 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
             className="sd-auto-approve"
             value={effectiveCompactAt}
             onChange={e => handleCompactThresholdChange(Number(e.target.value))}
-            title="Auto-compact when context reaches this level (sends /compact)"
+            title="Send /compact when context reaches this level. Codex compacts itself around 87%, so lower values are what act first."
             aria-label="Auto-compact threshold"
           >
             {compactOptions.map(v => (

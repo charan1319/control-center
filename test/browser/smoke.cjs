@@ -79,6 +79,14 @@ const scrollTo = (page, top) => page.evaluate((t) => { document.querySelector('.
   const toolSummary = await page.locator('.tx-tool-summary').first().textContent();
   check('tool summary not double-escaped', toolSummary.includes('"foo"') && toolSummary.includes('>'), toolSummary);
   await page.screenshot({ path: path.join(OUT, '02-chat.png') });
+  // A flex column gives an item with overflow:hidden a zero minimum size, so a
+  // collapsed tool entry could be squashed to its borders — a bare line in the chat.
+  const squashed = await page.evaluate(() => {
+    const es = [...document.querySelectorAll('.transcript-view .tx-entry')];
+    return { total: es.length, flat: es.filter(e => e.getBoundingClientRect().height < 6).length };
+  });
+  check('no entry is squashed to a bare line', squashed.flat === 0, `${squashed.flat} of ${squashed.total} flattened`);
+
   check('chat starts scrolled to the bottom', await atBottom(page));
 
   // Scroll-up pagination
