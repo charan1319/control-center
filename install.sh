@@ -3,16 +3,26 @@
 # Supports: Linux (native), WSL2, macOS
 set -euo pipefail
 
-# When run as "curl ... | bash", stdin is the script itself and every prompt
-# would consume the next lines of this file as its answer. Read the terminal.
-if [[ ! -t 0 ]]; then
-  if [[ -r /dev/tty ]]; then
-    exec </dev/tty
-  else
-    echo "install.sh needs a terminal for its prompts (no /dev/tty available)" >&2
-    exit 1
-  fi
+# When run as "curl ... | bash", stdin is this script, so a prompt would eat the
+# next lines of the script as its answer. Read prompts from the terminal on a
+# SEPARATE descriptor: redirecting fd 0 would make bash read the rest of the
+# script from the tty and the install would stop right here.
+ASK_FD=0
+# The group keeps bash's own "no such device" message quiet when there is no tty
+# (stderr must be redirected before the failing redirection is attempted).
+if [[ ! -t 0 ]] && { exec 3</dev/tty; } 2>/dev/null; then
+  ASK_FD=3
 fi
+# ask VAR "prompt" [default]
+ask() {
+  local __var="$1" __prompt="$2" __default="${3-}" __reply=''
+  if [[ $ASK_FD -eq 0 && ! -t 0 ]]; then
+    __reply="$__default"   # no terminal at all: take the default
+  else
+    read -r -u "$ASK_FD" -p "$__prompt" __reply || __reply="$__default"
+  fi
+  printf -v "$__var" '%s' "${__reply:-$__default}"
+}
 
 REPO_URL="https://github.com/charan1319/control-center.git"
 DEFAULT_INSTALL_DIR="$HOME/control-center"
@@ -28,11 +38,9 @@ confirm() {
   local prompt="$1" default="${2:-y}"
   local yn
   if [[ "$default" == "y" ]]; then
-    read -rp "  $prompt [Y/n]: " yn
-    yn="${yn:-y}"
+    ask yn "  $prompt [Y/n]: " y
   else
-    read -rp "  $prompt [y/N]: " yn
-    yn="${yn:-n}"
+    ask yn "  $prompt [y/N]: " n
   fi
   [[ "$yn" =~ ^[Yy] ]]
 }
@@ -185,7 +193,7 @@ fi
 
 # ── Install directory ─────────────────────────────
 echo ""
-read -rp "  Install directory [$DEFAULT_INSTALL_DIR]: " INSTALL_DIR
+ask INSTALL_DIR "  Install directory [$DEFAULT_INSTALL_DIR]: " "$DEFAULT_INSTALL_DIR"
 INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
 INSTALL_DIR="${INSTALL_DIR/#\~/$HOME}"
 
@@ -216,14 +224,14 @@ else
   echo ""
 
   # Port
-  read -rp "  Server port [7700]: " USER_PORT
+  ask USER_PORT "  Server port [7700]: " ""
   USER_PORT="${USER_PORT:-7700}"
 
   # DeepSeek
   echo ""
   echo "  AI summaries use DeepSeek to generate session status overviews."
   echo "  Get a key at: https://platform.deepseek.com"
-  read -rp "  DeepSeek API key (leave blank to skip): " USER_DEEPSEEK_KEY
+  ask USER_DEEPSEEK_KEY "  DeepSeek API key (leave blank to skip): " ""
 
   # Build .env
   cat > "$INSTALL_DIR/.env" <<EOF
@@ -275,9 +283,9 @@ if [[ ! -f "$PROJECTS_FILE" ]]; then
   PROJECTS="["
   PROJECT_COUNT=0
   while true; do
-    read -rp "  Project name (or press Enter to finish): " PROJ_NAME
+    ask PROJ_NAME "  Project name (or press Enter to finish): " ""
     [[ -z "$PROJ_NAME" ]] && break
-    read -rp "  Working directory for '$PROJ_NAME': " PROJ_CWD
+    ask PROJ_CWD "  Working directory for '$PROJ_NAME': " ""
     [[ -z "$PROJ_CWD" ]] && continue
     PROJ_CWD="${PROJ_CWD/#\~/$HOME}"
     [[ $PROJECT_COUNT -gt 0 ]] && PROJECTS+=","
@@ -308,9 +316,13 @@ SETTINGS="$HOME/.claude/settings.json"
 
 info "Deploying hook scripts..."
 mkdir -p "$HOOKS_DIR"
-cp "$INSTALL_DIR/hooks/cc-report.sh"    "$HOOKS_DIR/cc-report.sh"
-cp "$INSTALL_DIR/hooks/cc-heartbeat.sh" "$HOOKS_DIR/cc-heartbeat.sh"
-chmod +x "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh"
+for h in cc-report.sh cc-heartbeat.sh; do
+  # An existing entry may be a symlink into a checkout; copying onto it would
+  # write through the link and modify that checkout's tracked file.
+  rm -f "$HOOKS_DIR/$h"
+  cp "$INSTALL_DIR/hooks/$h" "$HOOKS_DIR/$h"
+  chmod +x "$HOOKS_DIR/$h"
+done
 success "Hook scripts deployed to $HOOKS_DIR"
 
 # If using a non-default port, remind about CC_SERVER_URL
