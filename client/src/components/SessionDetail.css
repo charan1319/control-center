@@ -221,3 +221,16 @@
     display: none;
   }
 }
+
+/* Touch devices keep 44px targets at every width (the tablet rules above
+   shrink them by viewport width, which a touch tablet also matches). */
+@media (pointer: coarse) {
+  .sd-tab,
+  .sd-auto-approve {
+    min-height: 44px;
+  }
+  .sd-close {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

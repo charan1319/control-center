@@ -2067,7 +2067,9 @@ export async function buildServer(opts = {}) {
   // REST: Server info (used by frontend for protection logic)
   // ──────────────────────────────────────────────
 
-  fastify.get('/api/info', async () => ({ serverCwd: __dirname, aiSummaryEnabled: config.aiSummaryEnabled }));
+  // codexCompactAt: the server-wide Codex threshold a session with a NULL
+  // compact_threshold inherits, so the detail panel can show the effective value.
+  fastify.get('/api/info', async () => ({ serverCwd: __dirname, aiSummaryEnabled: config.aiSummaryEnabled, codexCompactAt: config.codexCompactAt }));
 
   fastify.get('/api/stats', async () => db.getStats());
 

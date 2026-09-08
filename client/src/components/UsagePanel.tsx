@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { api } from '../api';
 import { useToast } from './Toast';
 import type { UsageSummary } from '../types';
@@ -24,9 +24,11 @@ function fmtUsd(n: number): string {
 }
 
 function fmtTokens(n: number): string {
-  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(0)}K`;
+  // Thresholds sit where the smaller unit would round up to "1000": 999,999
+  // reads "1.0M", not "1000K".
+  if (n >= 999_950_000) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 999_500) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 999.5) return `${(n / 1e3).toFixed(0)}K`;
   return `${n}`;
 }
 
@@ -56,14 +58,21 @@ export function UsagePanel({ onClose, onSelectSession }: UsagePanelProps) {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
+  // Only the latest request may update the view: a slow response for a range
+  // the user has since switched away from must not overwrite the current one.
+  const loadSeq = useRef(0);
   const load = useCallback(async (d: number) => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      setData(await api.getUsage(d));
+      const result = await api.getUsage(d);
+      if (seq !== loadSeq.current) return;
+      setData(result);
     } catch (err) {
+      if (seq !== loadSeq.current) return;
       showToast(`Failed to load usage: ${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [showToast]);
 
@@ -97,13 +106,13 @@ export function UsagePanel({ onClose, onSelectSession }: UsagePanelProps) {
       </div>
 
       <div className="usage-controls">
-        <div className="usage-range" role="tablist" aria-label="Time range">
+        {/* A filter, not tabs: toggle buttons need no arrow-key pattern */}
+        <div className="usage-range" role="group" aria-label="Time range">
           {RANGES.map(r => (
             <button
               key={r.days}
               type="button"
-              role="tab"
-              aria-selected={days === r.days}
+              aria-pressed={days === r.days}
               className={`usage-range-btn${days === r.days ? ' active' : ''}`}
               onClick={() => setDays(r.days)}
             >
@@ -139,7 +148,7 @@ export function UsagePanel({ onClose, onSelectSession }: UsagePanelProps) {
 
           {data.byDay.length > 0 && (
             <section className="usage-section" aria-labelledby="usage-byday">
-              <h3 id="usage-byday">By day</h3>
+              <h3 id="usage-byday">By day <span className="usage-h-note">(UTC days)</span></h3>
               <div className="usage-bars">
                 {data.byDay.map(d => (
                   <div key={d.day} className="usage-bar-row">

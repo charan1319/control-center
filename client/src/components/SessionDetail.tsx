@@ -14,6 +14,8 @@ import './SessionDetail.css';
 interface SessionDetailProps {
   session: Session;
   onClose: () => void;
+  // Server-wide Codex threshold a session with no threshold of its own inherits
+  codexCompactAt?: number;
 }
 
 type TabId = 'transcript' | 'terminal';
@@ -24,11 +26,32 @@ function formatTokenCount(n: number): string {
   return String(n);
 }
 
-export function SessionDetail({ session, onClose }: SessionDetailProps) {
+export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetailProps) {
   const { showToast } = useToast();
   const { transcriptVersion, getLatestContextUsage } = useWebSocket();
   const hasTmux = !!session.tmux_target;
   const [activeTab, setActiveTab] = useState<TabId>('transcript');
+  const tabs: TabId[] = hasTmux ? ['transcript', 'terminal'] : ['transcript'];
+  const tablistRef = useRef<HTMLDivElement>(null);
+  // Tabs keyboard pattern: arrows/Home/End move and activate; only the active
+  // tab is in the Tab order.
+  const handleTabKey = useCallback((e: React.KeyboardEvent) => {
+    const i = tabs.indexOf(activeTab);
+    let next: TabId | undefined;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = tabs[(i + 1) % tabs.length];
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = tabs[(i - 1 + tabs.length) % tabs.length];
+    else if (e.key === 'Home') next = tabs[0];
+    else if (e.key === 'End') next = tabs[tabs.length - 1];
+    if (!next) return;
+    e.preventDefault();
+    setActiveTab(next);
+    tablistRef.current?.querySelector<HTMLElement>(`[data-tab="${next}"]`)?.focus();
+  }, [tabs, activeTab]);
+  // The threshold the poller actually applies: the session's own, else the server default.
+  const effectiveCompactAt = session.compact_threshold ?? codexCompactAt ?? 0;
+  const compactOptions = [0, 60, 70, 80, 90].includes(effectiveCompactAt)
+    ? [0, 60, 70, 80, 90]
+    : [0, 60, 70, 80, 90, effectiveCompactAt].sort((a, b) => a - b);
   const terminalWsRef = useRef<WebSocket | null>(null);
   const [, forceUpdate] = useState(0);
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
@@ -128,11 +151,13 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
       {/* Tab bar */}
       <div className="sd-tabs">
         {/* Only the tabs live inside the tablist: a tablist may not contain other controls */}
-        <div className="sd-tablist" role="tablist" aria-label="Session view">
+        <div className="sd-tablist" role="tablist" aria-label="Session view" ref={tablistRef} onKeyDown={handleTabKey}>
           <button
             type="button"
             role="tab"
+            data-tab="transcript"
             aria-selected={activeTab === 'transcript'}
+            tabIndex={activeTab === 'transcript' ? 0 : -1}
             className={`sd-tab${activeTab === 'transcript' ? ' active' : ''}`}
             onClick={() => setActiveTab('transcript')}
           >
@@ -142,7 +167,9 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
             <button
               type="button"
               role="tab"
+              data-tab="terminal"
               aria-selected={activeTab === 'terminal'}
+              tabIndex={activeTab === 'terminal' ? 0 : -1}
               className={`sd-tab${activeTab === 'terminal' ? ' active' : ''}`}
               onClick={() => setActiveTab('terminal')}
             >
@@ -166,16 +193,17 @@ export function SessionDetail({ session, onClose }: SessionDetailProps) {
         {session.cli_type === 'codex' && session.status !== 'stopped' && (
           <select
             className="sd-auto-approve"
-            value={session.compact_threshold ?? 0}
+            value={effectiveCompactAt}
             onChange={e => handleCompactThresholdChange(Number(e.target.value))}
             title="Auto-compact when context reaches this level (sends /compact)"
             aria-label="Auto-compact threshold"
           >
-            <option value={0}>No auto-compact</option>
-            <option value={60}>Compact at 60%</option>
-            <option value={70}>Compact at 70%</option>
-            <option value={80}>Compact at 80%</option>
-            <option value={90}>Compact at 90%</option>
+            {compactOptions.map(v => (
+              <option key={v} value={v}>
+                {v === 0 ? 'No auto-compact' : `Compact at ${v}%`}
+                {session.compact_threshold == null && v === effectiveCompactAt && v !== 0 ? ' (server default)' : ''}
+              </option>
+            ))}
           </select>
         )}
         {contextUsage && (

@@ -348,6 +348,7 @@ interface TranscriptViewProps {
 
 export function TranscriptView({ sessionId, session, queuedMessages, hidden }: TranscriptViewProps) {
   const { entries, loading, error, loadOlder, hasMore, turnComplete, prependVersion } = useTranscript(sessionId);
+  const { showToast } = useToast();
   const containerRef = useRef<HTMLDivElement>(null);
   const [isScrolledUp, setIsScrolledUp] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -442,9 +443,10 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
         // Nothing prepended (end of file, or older entries hidden by the
         // cursor): the layout effect never runs, so release the guards here.
         .then(n => { if (n === 0) clearGuards(); })
-        .catch(clearGuards);
+        // A failed page keeps what is on screen; scrolling up again retries.
+        .catch(() => { clearGuards(); showToast('Could not load older messages', 'error'); });
     }
-  }, [hasMore, loadOlder]);
+  }, [hasMore, loadOlder, showToast]);
 
   // Restore scroll position after entries are prepended.
   // useLayoutEffect fires synchronously after React commits DOM mutations,

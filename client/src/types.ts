@@ -109,6 +109,8 @@ export interface SessionTemplate {
 export interface ServerInfo {
   serverCwd: string;
   aiSummaryEnabled: boolean;
+  // Server-wide Codex auto-compact threshold (0 = off) inherited by sessions without their own
+  codexCompactAt?: number;
 }
 
 export interface VersionInfo {
@@ -122,7 +124,7 @@ export interface Stats {
   sessionsThisWeek: number;
   totalEvents: number;
   mostUsedTool: string | null;
-  avgDurationMinutes: number;
+  avgDurationMinutes: number | null; // null until a session has finished
   aiSummaryCalls: number;
   aiCostUsd: number;
   totalInputTokens: number;

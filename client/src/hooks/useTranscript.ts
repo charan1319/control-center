@@ -114,8 +114,17 @@ export function useTranscript(sessionId: string | null) {
       .then(data => {
         if (cancelled) return;
         const queued = getTranscriptUpdates(sessionId).flat();
-        setEntries(prev => mergeNewer(data.entries, [...prev, ...queued]));
-        setHasMore(data.hasMore);
+        // Pages the user had scrolled up to are older than the fetched tail and
+        // still valid (the file is append-only): keep them in front of it.
+        let keptOlder = 0;
+        setEntries(prev => {
+          const head = data.entries.find(e => e.timestamp)?.timestamp;
+          const older = head ? prev.filter(e => e.timestamp && e.timestamp < head) : [];
+          keptOlder = older.length;
+          return mergeNewer([...older, ...data.entries], [...prev, ...queued]);
+        });
+        if (keptOlder === 0) setHasMore(data.hasMore); // else hasMore still describes the oldest kept page
+        setError(null);
         if (data.turnComplete !== undefined) setTurnComplete(data.turnComplete);
         if (data.contextUsage) setContextUsage(data.contextUsage);
       })
@@ -181,18 +190,16 @@ export function useTranscript(sessionId: string | null) {
     const oldest = currentEntries.find(e => e.timestamp);
     if (!oldest) { setHasMore(false); return 0; }
     const skip = currentEntries.filter(e => e.timestamp === oldest.timestamp).length;
-    try {
-      const older = await api.getTranscript(sessionId, 100, oldest.timestamp, skip);
-      if (older.entries.length) {
-        setEntries(prev => [...older.entries, ...prev]);
-        setPrependVersion(v => v + 1);
-      }
-      setHasMore(older.hasMore);
-      return older.entries.length;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      return 0;
+    // A failed page load rejects to the caller (which reports it and releases
+    // its guards); it must not replace the transcript already on screen with an
+    // error view, and hasMore stays so the next scroll-up retries.
+    const older = await api.getTranscript(sessionId, 100, oldest.timestamp, skip);
+    if (older.entries.length) {
+      setEntries(prev => [...older.entries, ...prev]);
+      setPrependVersion(v => v + 1);
     }
+    setHasMore(older.hasMore);
+    return older.entries.length;
   }, [sessionId]);
 
   return { entries, loading, error, loadOlder, hasMore, turnComplete, contextUsage, prependVersion };

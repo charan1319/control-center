@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
 import { useApi } from '../hooks/useApi';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { useEscape } from '../hooks/useEscape';
@@ -50,39 +50,64 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
 
   // Same breakpoint as Layout.css, and it follows window resizes
   const isDesktop = useMediaQuery('(min-width: 1200px)');
-  const hasAnySelection = !!(selectedLeft || selectedRight);
+  // A selection counts only when it resolves to a session: a deep link to an
+  // unknown id must not raise the phone/tablet overlay over an empty panel.
+  const hasAnySelection = !!(selectedSessionLeft || selectedSessionRight);
   const hasSplit = !!(selectedSessionLeft && selectedSessionRight && isDesktop);
 
+  // The full-panel views (history, cost) are opened from header buttons; give
+  // focus back to that button when the view closes, as the dialogs do.
+  const openerRef = useRef<HTMLElement | null>(null);
+  const rememberOpener = () => {
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  };
+  const restoreOpener = () => {
+    const el = openerRef.current;
+    openerRef.current = null;
+    if (el?.isConnected) el.focus();
+  };
+  const closeHistory = useCallback(() => { setHistoryOpen(false); restoreOpener(); }, []);
+  const closeUsage = useCallback(() => { setUsageOpen(false); restoreOpener(); }, []);
+
   // Escape closes right panel first, then left, then an open full-panel view.
-  // This is the bottom layer: any open modal or panel registers above it.
+  // Registered unconditionally so it is always the bottom layer: a session
+  // selected while a modal is open (push-notification deep link) must not push
+  // this handler above the modal.
   const closeTopPanel = useCallback(() => {
     if (selectedRight) onCloseRight();
     else if (selectedLeft) onCloseLeft();
-    else if (historyOpen) setHistoryOpen(false);
-    else if (usageOpen) setUsageOpen(false);
-  }, [selectedLeft, selectedRight, onCloseLeft, onCloseRight, historyOpen, usageOpen]);
-  useEscape(closeTopPanel, hasAnySelection || historyOpen || usageOpen);
+    else if (historyOpen) closeHistory();
+    else if (usageOpen) closeUsage();
+    else return false; // nothing open: leave the key to the browser
+    return true;
+  }, [selectedLeft, selectedRight, onCloseLeft, onCloseRight, historyOpen, usageOpen, closeHistory, closeUsage]);
+  useEscape(closeTopPanel);
 
   const handleNewSession = useCallback(() => {
     setNewSessionOpen(true);
   }, []);
 
   const handleHistoryOpen = useCallback(() => {
+    rememberOpener();
     setUsageOpen(false);
     setHistoryOpen(true);
   }, []);
 
   const handleUsageOpen = useCallback(() => {
+    rememberOpener();
     setHistoryOpen(false);
     setUsageOpen(true);
   }, []);
 
+  // Picking a session hands focus to the detail panel, not back to the button.
   const handleHistorySelect = useCallback((id: string) => {
+    openerRef.current = null;
     setHistoryOpen(false);
     onSelectSession(id);
   }, [onSelectSession]);
 
   const handleUsageSelect = useCallback((id: string) => {
+    openerRef.current = null;
     setUsageOpen(false);
     onSelectSession(id);
   }, [onSelectSession]);
@@ -95,14 +120,15 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
         <div className={`layout-left${hasAnySelection ? ' has-selection' : ''}${hasSplit ? ' has-split' : ''}`}>
           {historyOpen ? (
             <HistoryView
-              onClose={() => setHistoryOpen(false)}
+              onClose={closeHistory}
               onSelectSession={handleHistorySelect}
             />
           ) : usageOpen ? (
             <UsagePanel
-              onClose={() => setUsageOpen(false)}
+              onClose={closeUsage}
               onSelectSession={handleUsageSelect}
             />
+
           ) : (
             <>
               <SessionList
@@ -127,6 +153,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
                 key={selectedSessionLeft.session_id}
                 session={selectedSessionLeft}
                 onClose={onCloseLeft}
+                codexCompactAt={serverInfo?.codexCompactAt}
               />
             </div>
           </div>
@@ -139,6 +166,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
                 key={selectedSessionRight.session_id}
                 session={selectedSessionRight}
                 onClose={onCloseRight}
+                codexCompactAt={serverInfo?.codexCompactAt}
               />
             </div>
           </div>

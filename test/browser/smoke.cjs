@@ -153,7 +153,7 @@ const scrollTo = (page, top) => page.evaluate((t) => { document.querySelector('.
     await page.waitForTimeout(600);
     all.push(...await scan('new session modal'));
     await page.keyboard.press('Escape');
-    for (const [sel, label] of [['.btn-history', 'history view'], ['.btn-pulse', 'pulse panel']]) {
+    for (const [sel, label] of [['.btn-history', 'history view'], ['.btn-usage', 'cost view'], ['.btn-pulse', 'pulse panel']]) {
       const btn = page.locator(sel);
       if (!(await btn.count())) continue;
       await btn.first().click(); await page.waitForTimeout(800);

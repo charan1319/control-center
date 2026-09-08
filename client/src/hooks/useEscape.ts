@@ -8,7 +8,9 @@ import { useEffect, useRef } from 'react';
 //
 // A layer's position is fixed at mount: the latest callback is read through a
 // ref, so a re-render of a lower layer (a parent whose inline callback changed
-// identity) does not move it above an overlay that opened later.
+// identity) does not move it above an overlay that opened later. A layer that
+// is always mounted (the bottom one) returns false when it had nothing to
+// close, so the key is not swallowed from the browser.
 type Handler = (e: KeyboardEvent) => void;
 const stack: Handler[] = [];
 let listening = false;
@@ -22,7 +24,7 @@ function ensureListener() {
   });
 }
 
-export function useEscape(onEscape: (() => void) | null | undefined, active = true) {
+export function useEscape(onEscape: (() => void | boolean) | null | undefined, active = true) {
   const callbackRef = useRef(onEscape);
   callbackRef.current = onEscape;
   const enabled = active && !!onEscape;
@@ -30,8 +32,7 @@ export function useEscape(onEscape: (() => void) | null | undefined, active = tr
     if (!enabled) return;
     ensureListener();
     const handler: Handler = (e) => {
-      e.preventDefault();
-      callbackRef.current?.();
+      if (callbackRef.current?.() !== false) e.preventDefault();
     };
     stack.push(handler);
     return () => {

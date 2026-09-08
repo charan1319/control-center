@@ -295,3 +295,19 @@
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: none; }
 }
+
+/* Touch devices keep 44px targets at every width: the tablet rules above
+   shrink them by viewport width, which a touch tablet also matches. */
+@media (pointer: coarse) {
+  .modal-close {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .modal-input,
+  .modal-textarea,
+  .modal-select,
+  .modal-btn,
+  .modal-checkbox-row {
+    min-height: 44px;
+  }
+}
