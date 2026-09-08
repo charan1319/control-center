@@ -224,6 +224,14 @@ describe('usage API', () => {
     assert.equal(res.statusCode, 200);
     const j = res.json();
     assert.ok(j.totals.costUsd > 0);
+    // Every bucket must be a real number: a column missing from the totals query
+    // makes the sum NaN, which serialises as null and empties the panel.
+    for (const [k, v] of Object.entries(j.totals.tokens)) {
+      assert.equal(typeof v, 'number', `totals.tokens.${k} should be a number, got ${v}`);
+    }
+    const { uncachedInput, cacheRead, cacheWrite, output, total } = j.totals.tokens;
+    assert.equal(total, uncachedInput + cacheRead + cacheWrite + output);
+    assert.ok(total > 0);
     assert.equal(j.totals.unpricedSessions, 1); // the imaginary-model session
     assert.ok(j.byModel.some(m => m.model === 'claude-sonnet-4-6' && m.priced));
     assert.ok(j.byModel.some(m => m.model === 'gpt-5-codex'));

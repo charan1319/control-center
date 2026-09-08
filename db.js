@@ -610,7 +610,7 @@ export function getUsageByDay(sinceIso) {
            COUNT(*) AS sessions,
            COALESCE(SUM(cost_usd),0) AS costUsd,
            COALESCE(SUM(cost_uncached_input + cost_cache_read + cost_cache_write + cost_cache_write_1h + cost_output),0) AS tokens,
-           SUM(CASE WHEN cost_priced = 0 AND (cost_uncached_input + cost_output) > 0 THEN 1 ELSE 0 END) AS unpriced
+           SUM(CASE WHEN cost_priced = 0 AND (cost_uncached_input + cost_cache_read + cost_cache_write + cost_cache_write_1h + cost_output) > 0 THEN 1 ELSE 0 END) AS unpriced
     FROM sessions
     WHERE parent_session_id IS NULL AND created_at >= @since
     GROUP BY day ORDER BY day DESC
@@ -643,8 +643,9 @@ export function getUsageTotals(sinceIso) {
            COALESCE(SUM(cost_uncached_input),0) AS uncachedInput,
            COALESCE(SUM(cost_cache_read),0) AS cacheRead,
            COALESCE(SUM(cost_cache_write),0) AS cacheWrite,
+           COALESCE(SUM(cost_cache_write_1h),0) AS cacheWrite1h,
            COALESCE(SUM(cost_output),0) AS output,
-           SUM(CASE WHEN cost_priced = 0 AND (cost_uncached_input + cost_output) > 0 THEN 1 ELSE 0 END) AS unpricedSessions
+           SUM(CASE WHEN cost_priced = 0 AND (cost_uncached_input + cost_cache_read + cost_cache_write + cost_cache_write_1h + cost_output) > 0 THEN 1 ELSE 0 END) AS unpricedSessions
     FROM sessions
     WHERE parent_session_id IS NULL AND created_at >= @since
   `).get({ since: sinceIso });
