@@ -116,6 +116,23 @@
 }
 
 /* Summary bar */
+/* The counts on the left, the plan limits against the right, sharing the row
+   under the title so neither side of the header is left empty. */
+.header-lower {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.header-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .header-summary {
   width: 100%;
   display: flex;

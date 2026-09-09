@@ -1,37 +1,35 @@
-/* Plan usage on the header itself, wide screens only. Sized and coloured like
-   the stats row it sits under: this is another at-a-glance number, not a
-   feature competing with the buttons. */
+/* Plan usage on the header itself, wide screens only. Two columns — one per
+   CLI — set against the right of the header. Laid out left-aligned in a single
+   row it crowded the left side and left the right of the header empty. */
 
 .header-limits {
-  width: 100%;
+  flex-shrink: 0;
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 18px;
+  align-items: flex-start;
+  gap: 26px;
   font-size: 11.5px;
 }
 
+/* name across the top, then label · bar · percent per window, so the three
+   line up down the column. */
 .li-group {
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: minmax(0, max-content) 46px auto;
   align-items: center;
-  gap: 10px;
-  min-width: 0;
+  gap: 3px 8px;
+}
+
+.li-group-plain {
+  grid-template-columns: minmax(0, 18em);
 }
 
 .li-cli {
-  flex-shrink: 0;
+  grid-column: 1 / -1;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.07em;
   text-transform: uppercase;
   color: var(--ctp-subtext0);
-}
-
-.li-window {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
 }
 
 .li-label {
@@ -42,7 +40,7 @@
   max-width: 11em;
 }
 
-/* Short: this is a glance, not the panel. The bar carries the shape and the
+/* Short: this is a glance, not the panel. The bar carries the shape, the
    number carries the detail. */
 .header-limits .limit-bar {
   width: 46px;
@@ -51,6 +49,7 @@
 }
 
 .li-pct {
+  text-align: right;
   font-variant-numeric: tabular-nums;
   color: var(--ctp-subtext1);
   white-space: nowrap;
@@ -64,7 +63,7 @@
 
 .li-plain {
   color: var(--color-muted);
-  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }

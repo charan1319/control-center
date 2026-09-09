@@ -1,3 +1,4 @@
+import { Fragment } from 'react';
 import { useLimits, limitSeverity, resetsIn } from '../hooks/useLimits';
 import type { PlanLimits } from '../types';
 // The bar and severity colours are shared with the phone's dropdown.
@@ -14,30 +15,33 @@ function Group({ name, data }: { name: string; data: PlanLimits | undefined }) {
       ? `${data.local.hit ? 'limit reached' : 'limit reported'} · ${resetsIn(data.local.resetsAt)}`
       : data.error || 'no usage data';
     return (
-      <span className="li-group">
+      <div className="li-group li-group-plain">
         <span className="li-cli">{name}</span>
         <span className="li-plain" title={data.error || undefined}>{text}</span>
-      </span>
+      </div>
     );
   }
 
+  // One CLI, one column: the name across the top and a row per window. The
+  // cells are emitted straight into the grid rather than wrapped, so label,
+  // bar and percentage line up down the column instead of each row sizing
+  // itself.
   return (
-    <span className="li-group">
+    <div className="li-group">
       <span className="li-cli">{name}</span>
-      {data.limits.map(l => (
-        <span
-          key={`${l.kind}-${l.label}`}
-          className="li-window"
-          title={`${name} · ${l.label} · ${l.percent}% used${l.resetsAt ? ` · ${resetsIn(l.resetsAt)}` : ''}`}
-        >
-          <span className="li-label">{l.label}</span>
-          <span className={`limit-bar limit-${limitSeverity(l.percent)}`} aria-hidden="true">
-            <span className="limit-bar-fill" style={{ width: `${Math.max(0, Math.min(100, l.percent))}%` }} />
-          </span>
-          <span className={`li-pct limit-${limitSeverity(l.percent)}`}>{l.percent}%</span>
-        </span>
-      ))}
-    </span>
+      {data.limits.map(l => {
+        const tip = `${name} · ${l.label} · ${l.percent}% used${l.resetsAt ? ` · ${resetsIn(l.resetsAt)}` : ''}`;
+        return (
+          <Fragment key={`${l.kind}-${l.label}`}>
+            <span className="li-label" title={tip}>{l.label}</span>
+            <span className={`limit-bar limit-${limitSeverity(l.percent)}`} aria-hidden="true">
+              <span className="limit-bar-fill" style={{ width: `${Math.max(0, Math.min(100, l.percent))}%` }} />
+            </span>
+            <span className={`li-pct limit-${limitSeverity(l.percent)}`} title={tip}>{l.percent}%</span>
+          </Fragment>
+        );
+      })}
+    </div>
   );
 }
 

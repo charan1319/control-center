@@ -130,31 +130,36 @@ export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps
         </button>
       </div>
 
-      {/* Summary bar */}
-      {hasSessions && (
-        <div className="header-summary">
-          <span className="sum-active">{activeCount} active</span>
-          <span className="sum-sep">&middot;</span>
-          <span className="sum-waiting">{waitingCount} waiting</span>
-          <span className="sum-sep">&middot;</span>
-          <span className="sum-idle">{idleCount} idle</span>
-        </div>
-      )}
+      {/* The counts and the plan limits share one row: the counts read down the
+          left, the limits sit against the right. Stacked instead, three
+          left-aligned rows crowded the left of the header and left the right
+          empty. */}
+      <div className="header-lower">
+        <div className="header-info">
+          {hasSessions && (
+            <div className="header-summary">
+              <span className="sum-active">{activeCount} active</span>
+              <span className="sum-sep">&middot;</span>
+              <span className="sum-waiting">{waitingCount} waiting</span>
+              <span className="sum-sep">&middot;</span>
+              <span className="sum-idle">{idleCount} idle</span>
+            </div>
+          )}
 
-      {/* Plan usage, on the same at-a-glance row style as the stats below. */}
-      {wideHeader && <LimitsInline />}
-
-      {/* Stats bar */}
-      {statsChips && statsChips.length > 0 && (
-        <div className="header-stats">
-          {statsChips.map((chip, i) => (
-            <span key={i}>
-              {i > 0 && <span className="stat-sep">&middot;</span>}
-              <span className="stat-chip">{chip}</span>
-            </span>
-          ))}
+          {statsChips && statsChips.length > 0 && (
+            <div className="header-stats">
+              {statsChips.map((chip, i) => (
+                <span key={i}>
+                  {i > 0 && <span className="stat-sep">&middot;</span>}
+                  <span className="stat-chip">{chip}</span>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
-      )}
+
+        {wideHeader && <LimitsInline />}
+      </div>
 
       {/* The dashboard's own frontend was rebuilt under this tab. Without this,
           an open page keeps running the JavaScript it loaded and shows none of
