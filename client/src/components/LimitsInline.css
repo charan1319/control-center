@@ -36,14 +36,30 @@
   grid-template-columns: minmax(0, 20em);
 }
 
+/* The CLI's name, and against the far edge of the same row the session
+   window's countdown — the one number here that changes on its own. */
 .li-cli {
   grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
   margin-bottom: 1px;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--ctp-subtext1);
+}
+
+.li-reset {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted);
 }
 
 .li-label {

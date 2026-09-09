@@ -5,6 +5,13 @@ import type { PlanLimits } from '../types';
 import './LimitsMenu.css';
 import './LimitsInline.css';
 
+// The countdown says how long you have; the tooltip says when, because "13h"
+// stops being the useful form once you want to plan around it.
+function resetAtLocal(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : `resets ${d.toLocaleString()}`;
+}
+
 function Group({ name, data }: { name: string; data: PlanLimits | undefined }) {
   if (!data) return null;
 
@@ -22,13 +29,34 @@ function Group({ name, data }: { name: string; data: PlanLimits | undefined }) {
     );
   }
 
+  // One countdown per column, for the window that will actually stop you: the
+  // fullest one, and the soonest to come back among equals. Naming it matters —
+  // "resets in 13h" beside three windows says nothing about which. The scope
+  // suffix is dropped ("weekly · Fable" → "weekly"); the tooltip carries it.
+  const at = (l: { resetsAt: string | null }) => {
+    const t = l.resetsAt ? Date.parse(l.resetsAt) : NaN;
+    return Number.isFinite(t) ? t : Infinity; // a window with no reset never wins a tie
+  };
+  const worst = data.limits.reduce((a, b) => {
+    if (b.percent !== a.percent) return b.percent > a.percent ? b : a;
+    return at(b) < at(a) ? b : a;
+  });
+  const reset = worst.resetsAt ? `${worst.label.split(' · ')[0]} ${resetsIn(worst.resetsAt)}` : '';
+
   // One CLI, one column: the name across the top and a row per window. The
   // cells are emitted straight into the grid rather than wrapped, so label,
   // bar and percentage line up down the column instead of each row sizing
   // itself.
   return (
     <div className="li-group">
-      <span className="li-cli">{name}</span>
+      <span className="li-cli">
+        <span>{name}</span>
+        {reset && (
+          <span className="li-reset" title={`${name} ${worst.label} window ${resetAtLocal(worst.resetsAt!)}`}>
+            {reset}
+          </span>
+        )}
+      </span>
       {data.limits.map(l => {
         const tip = `${name} · ${l.label} · ${l.percent}% used${l.resetsAt ? ` · ${resetsIn(l.resetsAt)}` : ''}`;
         return (
