@@ -1,7 +1,7 @@
 import type {
   Session, SessionEvent, TranscriptEntry, ContextUsage, FileEdit, FileInfo, RunningSubagent,
   Todo, PulseDocument, ProjectPreset, SessionTemplate,
-  ServerInfo, VersionInfo, Stats,
+  ServerInfo, VersionInfo, Stats, PlanLimits,
   Pulse, PulseEntry, TeamTemplate, TeamInstance,
   SessionUsage, UsageSummary,
 } from './types';
@@ -144,6 +144,7 @@ export const api = {
   getInfo: () => fetchJson<ServerInfo>('/api/info'),
   getVersion: () => fetchJson<VersionInfo>('/api/version'),
   getStats: () => fetchJson<Stats>('/api/stats'),
+  getLimits: () => fetchJson<{ claude: PlanLimits; codex: PlanLimits }>('/api/limits'),
   triggerUpdate: () => post<{ status: string }>('/api/update'),
 
   // Cost / token usage

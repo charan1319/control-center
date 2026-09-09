@@ -38,7 +38,7 @@
   gap: 10px;
 }
 
-.btn-history, .btn-usage, .btn-notify {
+.btn-history, .btn-usage, .btn-notify, .btn-limits {
   padding: 8px 14px;
   min-height: 44px;
   border-radius: 8px;
@@ -53,12 +53,12 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-.btn-history:hover, .btn-usage:hover, .btn-notify:hover:not(:disabled):not(.unavailable) {
+.btn-history:hover, .btn-usage:hover, .btn-notify:hover:not(:disabled):not(.unavailable), .btn-limits:hover {
   border-color: var(--color-info);
   color: var(--ctp-text);
 }
 
-.btn-history:active, .btn-usage:active, .btn-notify:active:not(.unavailable) {
+.btn-history:active, .btn-usage:active, .btn-notify:active:not(.unavailable), .btn-limits:active {
   opacity: 0.75;
   transform: scale(0.96);
 }
@@ -241,7 +241,7 @@
     gap: 6px;
   }
 
-  .btn-history, .btn-usage, .btn-notify {
+  .btn-history, .btn-usage, .btn-notify, .btn-limits {
     min-height: unset;
     padding: 6px 14px;
   }

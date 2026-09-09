@@ -16,6 +16,7 @@ import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, get
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
+import * as limits from './limits.js';
 
 // Configure web-push VAPID keys (no-op if keys not set)
 if (config.pushEnabled) {
@@ -2396,6 +2397,20 @@ export async function buildServer(opts = {}) {
     codexCompactAt: config.codexCompactAt,
     claudeAutocompact: config.claudeAutocompact,
   }));
+
+  // Plan usage: how much of each window both CLIs have consumed. Codex records
+  // this itself; Claude's comes from its own usage endpoint, falling back to the
+  // local "limit was hit" record. Read-only, cached in limits.js, and the OAuth
+  // token never leaves the server.
+  fastify.get('/api/limits', async () => {
+    const [claude, codex] = await Promise.all([
+      config.claudeLimitsApi
+        ? limits.readClaudeLimits().catch(() => ({ source: null, limits: [], local: null, error: 'unavailable' }))
+        : Promise.resolve({ source: 'local', limits: [], local: limits.readLocalClaudeLimit(), error: 'disabled (CC_CLAUDE_LIMITS_API=false)' }),
+      Promise.resolve().then(() => limits.readCodexLimits()).catch(() => ({ source: null, limits: [], error: 'unavailable' })),
+    ]);
+    return { claude, codex };
+  });
 
   fastify.get('/api/stats', async () => db.getStats());
 

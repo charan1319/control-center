@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react';
 import { useWebSocket } from '../hooks/useWebSocket';
+import { LimitsMenu } from './LimitsMenu';
 import { useSessions } from '../hooks/useSessions';
 import { useApi } from '../hooks/useApi';
 import { usePushNotifications } from '../hooks/usePushNotifications';
@@ -110,6 +111,7 @@ export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps
       </div>
       <div className="header-right">
         <NotificationToggle />
+        <LimitsMenu />
         <button type="button" className="btn-usage" onClick={onUsageOpen}>
           Cost
         </button>

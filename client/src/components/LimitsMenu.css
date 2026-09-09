@@ -1,0 +1,131 @@
+/* Plan usage, opened from the header. The button carries the worst window's
+   number so the answer is visible without opening anything. */
+
+.limits-menu {
+  position: relative;
+  display: inline-flex;
+}
+
+.btn-limits.limit-warning { color: var(--color-warning); }
+.btn-limits.limit-exhausted {
+  color: var(--color-danger);
+  border-color: var(--color-danger);
+}
+
+/* Fixed and placed from a measurement — see the note in the component. */
+.limits-panel {
+  position: fixed;
+  z-index: 60;
+  padding: 12px 14px;
+  border: 1px solid var(--ctp-surface1);
+  border-radius: 8px;
+  background: var(--ctp-mantle);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.limits-cli-name {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ctp-subtext0);
+}
+
+.limits-plan {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--ctp-surface0);
+  color: var(--color-muted);
+  text-transform: none;
+}
+
+.limits-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* label · bar · percent · reset — the bar takes what is left. */
+.limits-row {
+  display: grid;
+  grid-template-columns: minmax(0, 6.5em) 1fr 2.8em auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.limits-label {
+  color: var(--ctp-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.limit-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--ctp-surface0);
+  overflow: hidden;
+}
+
+.limit-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--ctp-green);
+  transition: width 0.3s ease;
+}
+
+.limit-bar.limit-warning .limit-bar-fill { background: var(--color-warning); }
+.limit-bar.limit-exhausted .limit-bar-fill { background: var(--color-danger); }
+
+.limits-percent {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ctp-subtext1);
+}
+
+.limits-percent.limit-warning { color: var(--color-warning); }
+.limits-percent.limit-exhausted {
+  color: var(--color-danger);
+  font-weight: 600;
+}
+
+.limits-reset,
+.limits-none,
+.limits-note,
+.limits-foot {
+  font-size: 11px;
+  color: var(--color-muted);
+}
+
+.limits-reset { white-space: nowrap; }
+
+/* Shown instead of a gauge when no percentage is actually known — never a
+   fabricated bar. */
+.limits-none { line-height: 1.4; }
+
+.limits-note { margin-top: 6px; font-style: italic; }
+
+.limits-foot {
+  border-top: 1px solid var(--ctp-surface0);
+  padding-top: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .limit-bar-fill { transition: none; }
+}
+

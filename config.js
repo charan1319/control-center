@@ -88,6 +88,12 @@ const config = {
     return Number.isInteger(n) && n >= 1 && n <= 1440 ? n : 30;
   })(),
 
+  // Claude Code publishes no usage percentage locally, so the dashboard asks
+  // the same endpoint its own /usage view uses, with the OAuth token the CLI
+  // already stores. Set CC_CLAUDE_LIMITS_API=false to stop it touching those
+  // credentials; the view then falls back to the local "limit was hit" record.
+  claudeLimitsApi: process.env.CC_CLAUDE_LIMITS_API !== 'false',
+
   // Usage stats — disable with CC_TELEMETRY=false in .env
   telemetryEnabled: process.env.CC_TELEMETRY !== 'false',
   telemetryUrl: 'https://script.google.com/macros/s/AKfycbxn6CpA0OA04C095757DIkFhT13z5E4B0Eddhf44SdcmHdTwDE9RYrENUgj5PpJtETc/exec',

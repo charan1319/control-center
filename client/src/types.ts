@@ -236,6 +236,29 @@ export interface TeamInstance {
 
 // ─── WebSocket messages ───
 
+// One plan-usage window: how much of it is consumed and when it resets.
+export interface PlanLimitWindow {
+  kind: string;
+  group: string | null;
+  label: string;
+  percent: number;
+  severity: string;
+  resetsAt: string | null;
+  scope: string | null;
+}
+
+// Usage for one CLI. `limits` is empty when no percentage is actually known —
+// Claude publishes none locally — in which case `local` may carry the fact that
+// a limit was hit, and `error` says why there is no gauge.
+export interface PlanLimits {
+  source: 'api' | 'rollout' | 'local' | null;
+  limits: PlanLimitWindow[];
+  plan?: string | null;
+  measuredAt?: string | null;
+  local?: { kind: string; label: string; hit: boolean; resetsAt: string } | null;
+  error: string | null;
+}
+
 // A subagent running inside a session. It has no card of its own, so this is
 // the only place the parent's chat can show that work is happening beneath it.
 export interface RunningSubagent {
