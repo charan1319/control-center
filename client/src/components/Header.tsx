@@ -58,9 +58,12 @@ const fetchVersion = () => api.getVersion();
 
 export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps) {
   const { connectionStatus, newVersionReady } = useWebSocket();
-  // The same 768px the header's own CSS uses to reveal the stats row, so the
-  // two decisions cannot drift apart.
-  const wideHeader = useMediaQuery('(min-width: 768px)');
+  // 1280px, not the 768px the CSS uses for the stats row. Centring the limits
+  // gives the counts only a third of the width, and below about 1280 the stats
+  // chips wrap hard enough to balloon the header — 243px at 900, 278px at 800,
+  // against 165px above 1280. Narrower than that, the button is the tidier
+  // answer, which is what a phone already gets.
+  const wideHeader = useMediaQuery('(min-width: 1280px)');
   const { sessions, activeCount, waitingCount, idleCount } = useSessions();
   const { showToast } = useToast();
 
@@ -148,10 +151,12 @@ export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps
 
           {statsChips && statsChips.length > 0 && (
             <div className="header-stats">
+              {/* Separator after the chip, not before it: leading it meant a
+                  wrapped line began with a stray "·". */}
               {statsChips.map((chip, i) => (
                 <span key={i}>
-                  {i > 0 && <span className="stat-sep">&middot;</span>}
                   <span className="stat-chip">{chip}</span>
+                  {i < statsChips.length - 1 && <span className="stat-sep">&middot;</span>}
                 </span>
               ))}
             </div>

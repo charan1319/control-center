@@ -1,34 +1,49 @@
 /* Plan usage on the header itself, wide screens only. Two columns — one per
    CLI — centred in the header: against either edge it crowded that side and
-   left the other empty. */
+   left the other empty.
+
+   Proportions matter more here than saving pixels. At 11.5px with 46px bars it
+   read as cramped: the bar was too short for its fill to mean anything and the
+   rows were too tight to scan. The bar is the widest element on purpose — it is
+   the thing you read at a glance — and the percentage anchors each row. */
 
 .header-limits {
   display: flex;
-  align-items: flex-start;
-  gap: 44px;
-  font-size: 11.5px;
+  align-items: stretch;
+  gap: 0;
+  font-size: 12px;
 }
 
-/* name across the top, then label · bar · percent per window, so the three
-   line up down the column. */
 .li-group {
   display: grid;
-  grid-template-columns: minmax(0, max-content) 72px auto;
+  grid-template-columns: minmax(0, max-content) 104px 2.9em;
   align-items: center;
-  gap: 5px 12px;
+  /* start, not the default stretch: the two columns hold different numbers of
+     windows, and without this the shorter one's rows float in the middle of the
+     taller one instead of lining up with its first row. */
+  align-content: start;
+  gap: 8px 14px;
+  padding: 0 22px;
+}
+
+/* A quiet rule between the two, so the columns read as two things rather than
+   one wide block with a gap in it. The first has no rule to its left. */
+.li-group + .li-group {
+  border-left: 1px solid var(--ctp-surface0);
 }
 
 .li-group-plain {
-  grid-template-columns: minmax(0, 18em);
+  grid-template-columns: minmax(0, 20em);
 }
 
 .li-cli {
   grid-column: 1 / -1;
+  margin-bottom: 1px;
   font-size: 10px;
   font-weight: 700;
-  letter-spacing: 0.07em;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--ctp-subtext0);
+  color: var(--ctp-subtext1);
 }
 
 .li-label {
@@ -36,29 +51,34 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 11em;
+  max-width: 12em;
 }
 
-/* Short: this is a glance, not the panel. The bar carries the shape, the
-   number carries the detail. */
+/* Long enough that the fill is a readable proportion, not a nub. */
 .header-limits .limit-bar {
-  width: 72px;
-  height: 6px;
+  width: 104px;
+  height: 7px;
+  border-radius: 4px;
+  background: var(--ctp-surface1);
   flex-shrink: 0;
+}
+
+.header-limits .limit-bar-fill {
+  border-radius: 4px;
+  /* Always visible: a 1% window should still show a sliver rather than an
+     empty track that looks like missing data. */
+  min-width: 3px;
 }
 
 .li-pct {
   text-align: right;
   font-variant-numeric: tabular-nums;
-  color: var(--ctp-subtext1);
-  white-space: nowrap;
+  font-weight: 600;
+  color: var(--ctp-text);
 }
 
 .li-pct.limit-warning { color: var(--color-warning); }
-.li-pct.limit-exhausted {
-  color: var(--color-danger);
-  font-weight: 600;
-}
+.li-pct.limit-exhausted { color: var(--color-danger); }
 
 .li-plain {
   color: var(--color-muted);
