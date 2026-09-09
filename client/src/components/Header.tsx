@@ -1,6 +1,8 @@
 import { useCallback, useMemo } from 'react';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { LimitsMenu } from './LimitsMenu';
+import { LimitsInline } from './LimitsInline';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 import { useSessions } from '../hooks/useSessions';
 import { useApi } from '../hooks/useApi';
 import { usePushNotifications } from '../hooks/usePushNotifications';
@@ -56,6 +58,9 @@ const fetchVersion = () => api.getVersion();
 
 export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps) {
   const { connectionStatus, newVersionReady } = useWebSocket();
+  // The same 768px the header's own CSS uses to reveal the stats row, so the
+  // two decisions cannot drift apart.
+  const wideHeader = useMediaQuery('(min-width: 768px)');
   const { sessions, activeCount, waitingCount, idleCount } = useSessions();
   const { showToast } = useToast();
 
@@ -111,7 +116,9 @@ export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps
       </div>
       <div className="header-right">
         <NotificationToggle />
-        <LimitsMenu />
+        {/* On a phone this stays a button: there is no room beside the title,
+            and a header wrapping to four lines is worse than a tap. */}
+        {!wideHeader && <LimitsMenu />}
         <button type="button" className="btn-usage" onClick={onUsageOpen}>
           Cost
         </button>
@@ -133,6 +140,9 @@ export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps
           <span className="sum-idle">{idleCount} idle</span>
         </div>
       )}
+
+      {/* Plan usage, on the same at-a-glance row style as the stats below. */}
+      {wideHeader && <LimitsInline />}
 
       {/* Stats bar */}
       {statsChips && statsChips.length > 0 && (

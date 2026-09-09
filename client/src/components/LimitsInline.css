@@ -1,0 +1,70 @@
+/* Plan usage on the header itself, wide screens only. Sized and coloured like
+   the stats row it sits under: this is another at-a-glance number, not a
+   feature competing with the buttons. */
+
+.header-limits {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  font-size: 11.5px;
+}
+
+.li-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.li-cli {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--ctp-subtext0);
+}
+
+.li-window {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.li-label {
+  color: var(--color-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 11em;
+}
+
+/* Short: this is a glance, not the panel. The bar carries the shape and the
+   number carries the detail. */
+.header-limits .limit-bar {
+  width: 46px;
+  height: 5px;
+  flex-shrink: 0;
+}
+
+.li-pct {
+  font-variant-numeric: tabular-nums;
+  color: var(--ctp-subtext1);
+  white-space: nowrap;
+}
+
+.li-pct.limit-warning { color: var(--color-warning); }
+.li-pct.limit-exhausted {
+  color: var(--color-danger);
+  font-weight: 600;
+}
+
+.li-plain {
+  color: var(--color-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

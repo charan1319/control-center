@@ -1,30 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { api } from '../api';
 import { useEscape } from '../hooks/useEscape';
+import { useLimits, limitSeverity as severityOf, resetsIn } from '../hooks/useLimits';
 import type { PlanLimits } from '../types';
 import './LimitsMenu.css';
-
-function resetsIn(iso: string | null): string {
-  if (!iso) return '';
-  const ms = Date.parse(iso) - Date.now();
-  if (!Number.isFinite(ms)) return '';
-  if (ms <= 0) return 'resets now';
-  const mins = Math.round(ms / 60_000);
-  if (mins < 60) return `resets in ${mins}m`;
-  const hours = Math.round(mins / 60);
-  if (hours < 24) return `resets in ${hours}h`;
-  return `resets in ${Math.round(hours / 24)}d`;
-}
-
-// The worst window decides what the button says: the point of a summary is to
-// show the one that will stop you.
-function worst(all: { percent: number }[]): number | null {
-  return all.length ? Math.max(...all.map(l => l.percent)) : null;
-}
-
-function severityOf(percent: number): string {
-  return percent >= 100 ? 'exhausted' : percent >= 80 ? 'warning' : 'normal';
-}
 
 function Bar({ percent }: { percent: number }) {
   const clamped = Math.max(0, Math.min(100, percent));
@@ -74,8 +52,9 @@ function CliLimits({ name, data }: { name: string; data: PlanLimits | undefined 
 // any one session.
 export function LimitsMenu() {
   const [open, setOpen] = useState(false);
-  const [data, setData] = useState<{ claude?: PlanLimits; codex?: PlanLimits } | null>(null);
-  const [loading, setLoading] = useState(false);
+  // Refreshed faster while the panel is open than while it is only a number on
+  // a button; the server's own cache keeps that free.
+  const { data, loading, peak } = useLimits(open ? 60_000 : 300_000);
   const wrapRef = useRef<HTMLDivElement>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
   // Measured rather than anchored in CSS. The header scrolls sideways on a
@@ -85,22 +64,7 @@ export function LimitsMenu() {
   // ancestor that clips overflow.
   const [pos, setPos] = useState<{ top: number; left: number; width: number } | null>(null);
 
-  const load = useCallback(() => {
-    setLoading(true);
-    api.getLimits()
-      .then(setData)
-      .catch(() => setData(null))
-      .finally(() => setLoading(false));
-  }, []);
 
-  // Fetched once up front so the button can carry the number, then refreshed
-  // while the menu is open and every few minutes otherwise. The server caches
-  // for a minute, so this costs one upstream call at most.
-  useEffect(() => {
-    load();
-    const t = setInterval(load, open ? 60_000 : 300_000);
-    return () => clearInterval(t);
-  }, [load, open]);
 
   const place = useCallback(() => {
     const btn = btnRef.current;
@@ -133,9 +97,6 @@ export function LimitsMenu() {
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
   }, [open]);
-
-  const all = [...(data?.claude?.limits || []), ...(data?.codex?.limits || [])];
-  const peak = worst(all);
 
   return (
     <div className="limits-menu" ref={wrapRef}>
