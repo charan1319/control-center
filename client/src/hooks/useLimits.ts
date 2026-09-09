@@ -42,14 +42,22 @@ export function limitSeverity(percent: number): 'normal' | 'warning' | 'exhauste
   return percent >= 100 ? 'exhausted' : percent >= 80 ? 'warning' : 'normal';
 }
 
+// Minutes are kept for anything under a day: "3h" for a window that comes back
+// in 3h 55m is the wrong answer to the only question being asked, and rounding
+// to the hour was also capable of saying "24h". Past a day the minutes are
+// noise, so days stand alone.
 export function resetsIn(iso: string | null): string {
   if (!iso) return '';
   const ms = Date.parse(iso) - Date.now();
   if (!Number.isFinite(ms)) return '';
   if (ms <= 0) return 'resets now';
   const mins = Math.round(ms / 60_000);
+  if (mins < 1) return 'resets in <1m'; // rather than the "0m" the rounding gives
   if (mins < 60) return `resets in ${mins}m`;
-  const hours = Math.round(mins / 60);
-  if (hours < 24) return `resets in ${hours}h`;
-  return `resets in ${Math.round(hours / 24)}d`;
+  if (mins < 1440) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m ? `resets in ${h}h ${m}m` : `resets in ${h}h`;
+  }
+  return `resets in ${Math.round(mins / 1440)}d`;
 }
