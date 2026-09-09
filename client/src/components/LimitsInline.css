@@ -1,12 +1,11 @@
 /* Plan usage on the header itself, wide screens only. Two columns — one per
-   CLI — set against the right of the header. Laid out left-aligned in a single
-   row it crowded the left side and left the right of the header empty. */
+   CLI — centred in the header: against either edge it crowded that side and
+   left the other empty. */
 
 .header-limits {
-  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
-  gap: 26px;
+  gap: 44px;
   font-size: 11.5px;
 }
 
@@ -14,9 +13,9 @@
    line up down the column. */
 .li-group {
   display: grid;
-  grid-template-columns: minmax(0, max-content) 46px auto;
+  grid-template-columns: minmax(0, max-content) 72px auto;
   align-items: center;
-  gap: 3px 8px;
+  gap: 5px 12px;
 }
 
 .li-group-plain {
@@ -43,8 +42,8 @@
 /* Short: this is a glance, not the panel. The bar carries the shape, the
    number carries the detail. */
 .header-limits .limit-bar {
-  width: 46px;
-  height: 5px;
+  width: 72px;
+  height: 6px;
   flex-shrink: 0;
 }
 

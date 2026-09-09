@@ -118,11 +118,14 @@
 /* Summary bar */
 /* The counts on the left, the plan limits against the right, sharing the row
    under the title so neither side of the header is left empty. */
+/* Counts down the left, limits centred in the header. A grid with an empty
+   third column, rather than flex, so the middle block is centred on the header
+   itself and does not drift as the counts text changes width. */
 .header-lower {
   width: 100%;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: start;
   gap: 24px;
 }
 
