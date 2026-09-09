@@ -315,6 +315,13 @@
   border-color: color-mix(in srgb, var(--color-warning) 40%, var(--ctp-surface2));
 }
 
+.session-card .btn-resume {
+  color: var(--color-success);
+  border-color: color-mix(in srgb, var(--color-success) 40%, var(--ctp-surface2));
+}
+
+.session-card .btn-resume:disabled { opacity: 0.6; cursor: default; }
+
 /* Pulse action buttons */
 .session-card .btn-brief,
 .session-card .btn-sync {
@@ -426,6 +433,11 @@
   .session-card .btn-revert:hover {
     background: color-mix(in srgb, var(--color-warning) 10%, var(--ctp-mantle));
     border-color: var(--color-warning);
+  }
+
+  .session-card .btn-resume:hover {
+    background: color-mix(in srgb, var(--color-success) 10%, var(--ctp-mantle));
+    border-color: var(--color-success);
   }
 
   .session-card .btn-brief:hover,

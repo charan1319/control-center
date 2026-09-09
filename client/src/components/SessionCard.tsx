@@ -32,6 +32,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   const [linkTmuxOpen, setLinkTmuxOpen] = useState(false);
   const [snapshotOpen, setSnapshotOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [resuming, setResuming] = useState(false);
 
   const sessionPulses = pulseMemberships.filter(m => m.session_id === session.session_id);
   const mainPulse = sessionPulses.find(m => m.is_main);
@@ -104,6 +105,23 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
       showToast(`Failed to kill session: ${err instanceof Error ? err.message : String(err)}`, 'error');
     }
   }, [session.session_id, session.label, isServerSession, showToast]);
+
+  // The conversation outlived the process, so this picks it up rather than
+  // starting something new. The new pane reports itself; nothing to await here.
+  const handleResume = useCallback(async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setResuming(true);
+    try {
+      await api.resumeSession(session.session_id);
+      showToast('Resuming — the session reappears when its CLI reports in', 'success');
+    } catch (err) {
+      showToast(`Failed to resume: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      // Never left stuck on a card that outlives the request: a second click is
+      // refused by the server, which records the offer as spent when it takes it.
+      setResuming(false);
+    }
+  }, [session.session_id, showToast]);
 
   const handleEdit = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
@@ -310,6 +328,16 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
         <button className="btn-edit" onClick={handleEdit}>
           Edit
         </button>
+        {isStopped && session.resumable && (
+          <button
+            className="btn-resume"
+            onClick={handleResume}
+            disabled={resuming}
+            title="Killed by a host restart — start it again with its conversation"
+          >
+            {resuming ? 'Resuming…' : 'Resume'}
+          </button>
+        )}
         {isStopped && session.snapshot_hash && (
           <button className="btn-revert" onClick={handleRevert}>
             Revert
@@ -369,6 +397,7 @@ export const SessionCard = React.memo(SessionCardInner, (prev, next) => {
     prev.session.status === next.session.status &&
     prev.session.pending_tool === next.session.pending_tool &&
     prev.session.auto_approve === next.session.auto_approve &&
+    prev.session.resumable === next.session.resumable &&
     prev.isSelected === next.isSelected &&
     prev.isSelectedRight === next.isSelectedRight &&
     prev.serverInfo === next.serverInfo // memoized in Layout; changes once /api/info resolves

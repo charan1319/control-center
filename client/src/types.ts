@@ -29,6 +29,10 @@ export interface Session {
   last_idle_signal?: string | null;
   // Codex auto-compact: send /compact at this context percent (null = default, 0 = off)
   compact_threshold?: number | null;
+  // The session this one continues, set when a killed session is resumed
+  resumed_from?: string | null;
+  // Server's answer to "can this stopped session be picked up again?"
+  resumable?: boolean;
 }
 
 export interface SessionEvent {

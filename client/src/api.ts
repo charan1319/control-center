@@ -94,6 +94,9 @@ export const api = {
   },
   killSession: (id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${id}/kill`),
+  // Starts the killed session's conversation again in a new pane.
+  resumeSession: (id: string) =>
+    post<{ success: boolean; tmux_target: string; session_id?: string; resumed_from: string | null }>(`/api/sessions/${id}/resume`),
   grantPermission: (id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${id}/grant-permission`),
   getPreview: (id: string) =>

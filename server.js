@@ -584,18 +584,54 @@ function hookRateLimited(ip) {
 const ZOMBIE_TMUX_GRACE_MS = 2 * 60 * 1000;
 const ZOMBIE_SILENCE_MS = 4 * 60 * 60 * 1000;
 
+// Written when a session is reaped because the machine went down under it. It
+// is the only record of why the session ended, and what makes its card offer a
+// Resume — so it has to mean what it says.
+export const INTERRUPTED_EVENT = 'InterruptedByHostRestart';
+// Written when that offer is taken up, so it can only be taken up once.
+export const RESUMED_EVENT = 'ResumeRequested';
+
+// When this machine last booted, or NaN if it will not say.
+function hostBootMs() {
+  try {
+    const seconds = parseFloat(readFileSync('/proc/uptime', 'utf8').split(' ')[0]);
+    return Number.isFinite(seconds) ? Date.now() - seconds * 1000 : NaN;
+  } catch { return NaN; }
+}
+
+/**
+ * Whether a reaped session was killed by the machine restarting under it.
+ *
+ * Two facts have to hold. The pane has to have vanished (the silence rule says
+ * nothing about this machine), and the sweep has to be the one at startup — a
+ * reboot takes the tmux server with it and that sweep finds every session at
+ * once. Neither is sufficient: the server restarts on its own for a deploy or a
+ * crash while the tmux server, which lives in its own systemd scope, carries on.
+ * Such a sweep still reaps whatever exited normally in the meantime, and calling
+ * that a host restart would offer to resume a session somebody had finished
+ * with. A session created before this boot cannot have exited normally under
+ * this one, which is the fact that separates them.
+ */
+export function interruptedByRestart({ startup, paneVanished, createdMs, bootMs }) {
+  if (!startup || !paneVanished) return false;
+  if (!Number.isFinite(bootMs)) return true; // no boot clock: the startup sweep alone
+  return createdMs < bootMs;
+}
+
 // Returns array of session_ids that were marked stopped.
-function cleanupZombies() {
+export function cleanupZombies({ startup = false } = {}) {
   const live = ptyManager.listTmuxSessions();
   if (live === null) return []; // tmux could not be queried: decide nothing this round
   const liveTmuxNames = new Set(live.map(s => s.name));
   const now = Date.now();
+  const bootMs = startup ? hostBootMs() : NaN;
   const stopped = [];
 
   for (const s of db.getActiveSessions()) {
     if (s.tmux_target && liveTmuxNames.has(s.tmux_target)) continue;
 
     const createdMs = s.created_at ? new Date(s.created_at.replace(' ', 'T') + 'Z').getTime() : now;
+    let paneVanished = false;
     if (s.parent_session_id) {
       // A subagent has no pane of its own and never heartbeats, and one that
       // died with its parent sends no SubagentStop — so counting silence from
@@ -614,6 +650,7 @@ function cleanupZombies() {
       // agent (exit, Ctrl-C, host reboot). A short grace after creation covers
       // a pane that is still being set up.
       if (now - createdMs < ZOMBIE_TMUX_GRACE_MS) continue;
+      paneVanished = true;
     } else {
       // Registered from outside Control Center, or a subagent row (which has
       // no pane of its own and ends via SubagentStop): only a long silence is
@@ -625,6 +662,13 @@ function cleanupZombies() {
 
     db.updateStatus(s.session_id, 'stopped');
     stopped.push(s.session_id);
+
+    // The reap is otherwise lossy: the row is left saying 'stopped' with
+    // nothing to say it was alive, mid-run, when the machine went down.
+    if (interruptedByRestart({ startup, paneVanished, createdMs, bootMs })) {
+      try { db.insertEvent({ session_id: s.session_id, event: INTERRUPTED_EVENT }); }
+      catch (err) { console.warn(`[startup] Could not record the interruption of ${s.session_id}: ${err.message}`); }
+    }
 
     // Notify dashboard if a todo was linked to this zombie session
     const todo = db.getTodoBySessionId(s.session_id);
@@ -639,11 +683,83 @@ function cleanupZombies() {
 }
 
 // ──────────────────────────────────────────────
+// Resuming a session a host restart killed
+//
+// The conversation is on disk either way, so what the reboot took was the
+// process, not the work. Both CLIs can pick it up from their own transcript.
+// ──────────────────────────────────────────────
+
+/**
+ * Whether a stopped session can be picked up where it left off, and with what.
+ *
+ * Pure: the facts that come from outside — whether the reaper recorded a host
+ * restart, whether that interruption has already been answered, and whether the
+ * transcript is still on disk — are passed in.
+ */
+export function resumePlan({ session, interrupted, answered, transcriptExists }) {
+  if (!session || session.parent_session_id) return { resumable: false, reason: 'not a session of its own' };
+  if (session.status !== 'stopped') return { resumable: false, reason: 'still running' };
+  if (!interrupted) return { resumable: false, reason: 'not interrupted by a host restart' };
+  // Claude keeps its session id across a resume, so the marker outlives the
+  // interruption it describes: the same row comes back, is stopped again for
+  // ordinary reasons later, and would offer to resume a reboot that has already
+  // been dealt with. An answered interruption is spent.
+  if (answered) return { resumable: false, reason: 'it has already been resumed' };
+  if (!transcriptExists) return { resumable: false, reason: 'its transcript is gone' };
+
+  const cli_type = session.cli_type || 'claude';
+  if (cli_type !== 'claude' && cli_type !== 'codex') {
+    return { resumable: false, reason: `${cli_type} has no resume form` };
+  }
+  // For Claude the row's own session_id IS the id `--resume` takes — it is what
+  // the transcript file is named after. Codex names the rollout after its id
+  // instead: rollout-<timestamp>-<uuid>.jsonl.
+  const resumeId = cli_type === 'codex'
+    ? (basename(session.transcript || '').match(/-([0-9a-fA-F-]{36})\.jsonl$/)?.[1] ?? null)
+    : session.session_id;
+  if (!ptyManager.isResumeId(resumeId)) return { resumable: false, reason: 'no session id to resume from' };
+
+  return { resumable: true, cli_type, resumeId };
+}
+
+// The plan for a row as it stands right now, reading the outside facts. The
+// timestamps are the same UTC 'YYYY-MM-DD HH:MM:SS' the database writes
+// everywhere, so comparing them as strings orders them correctly.
+function currentResumePlan(session) {
+  if (!session) return { interruptedAt: null, plan: resumePlan({ session }) };
+  const id = session.session_id;
+  const interruptedAt = db.getLastEventTime(id, INTERRUPTED_EVENT);
+  // Either this dashboard resumed it, or the session simply started again —
+  // by hand, or under an id Claude kept. Both answer the interruption.
+  const resumedAt = interruptedAt ? db.getLastEventTime(id, RESUMED_EVENT) : null;
+  const restartedAt = interruptedAt ? db.getLastEventTime(id, 'SessionStart') : null;
+  const answered = (!!resumedAt && resumedAt >= interruptedAt) || (!!restartedAt && restartedAt > interruptedAt);
+  let transcriptExists = false;
+  try { transcriptExists = !!session.transcript && existsSync(session.transcript); } catch { /* unreadable */ }
+  return { interruptedAt, plan: resumePlan({ session, interrupted: !!interruptedAt, answered, transcriptExists }) };
+}
+
+// Cards need to know whether to offer a Resume, so every session the dashboard
+// is handed carries the answer. Only stopped rows are asked: the marker lookup
+// is indexed and the stat is one file, but neither is worth doing for a session
+// that is plainly running.
+function withResume(session) {
+  if (!session || session.status !== 'stopped' || session.parent_session_id) return session;
+  return { ...session, resumable: currentResumePlan(session).plan.resumable };
+}
+
+// ──────────────────────────────────────────────
 // Build server (exported for tests)
 // ──────────────────────────────────────────────
 
 export async function buildServer(opts = {}) {
   const fastify = Fastify({ logger: opts.logger ?? true });
+
+  // Creating a pane runs a real CLI, and delivering a prompt types into it —
+  // the two things a test cannot do. Everything else here talks to ptyManager
+  // directly; the launch and resume paths take those from here, so the whole
+  // route from button to prompt can be exercised without launching anything.
+  const launcher = opts.launcher ?? ptyManager;
 
   // ──────────────────────────────────────────────
   // Plugins (registration order matters)
@@ -732,7 +848,7 @@ export async function buildServer(opts = {}) {
     dashboardClients.add(socket);
 
     // Send full current state on connect
-    const sessions = db.getAllSessions();
+    const sessions = db.getAllSessions().map(withResume);
     const recentEvents = db.getRecentEvents(50);
     const pulseMemberships = db.getAllPulseMemberships();
     // pendingLaunches so a browser opening mid-stall sees the stuck launch too,
@@ -798,7 +914,7 @@ export async function buildServer(opts = {}) {
   }
 
   function broadcastSessionUpdate(session) {
-    const msg = JSON.stringify({ type: 'session_update', session });
+    const msg = JSON.stringify({ type: 'session_update', session: withResume(session) });
     for (const client of dashboardClients) {
       try {
         if (client.readyState === 1) client.send(msg);
@@ -1488,7 +1604,7 @@ export async function buildServer(opts = {}) {
       // fall back to CWD matching when Claude Code is not running inside tmux.
       // For CWD-match: skip targets already claimed by another active session —
       // prevents headless/batch Claude Code runs from hijacking the interactive terminal.
-      const tmuxSessions = ptyManager.listTmuxSessions() || [];
+      const tmuxSessions = launcher.listTmuxSessions() || [];
       let match;
       if (payload.tmux_session) {
         match = tmuxSessions.find(ts => ts.name === payload.tmux_session);
@@ -1514,6 +1630,11 @@ export async function buildServer(opts = {}) {
           label: validPending ? pending.label : defaultLabel,
           project: validPending ? pending.project : undefined,
           auto_approve: validPending ? pending.autoApproveDbVal : undefined,
+          // A resumed CLI reports SessionStart as a new session, so this is
+          // where the two are tied together. Claude keeps its id across a
+          // resume, and a row cannot continue itself.
+          resumed_from: (validPending && pending.resumedFrom && pending.resumedFrom !== session_id)
+            ? pending.resumedFrom : undefined,
         });
         if (pending) {
           if (pending.todoId) {
@@ -1523,7 +1644,7 @@ export async function buildServer(opts = {}) {
           // the launch prompt. A moment for the TUI to become interactive.
           if (validPending && pending.initialPrompt) {
             const target = match.name;
-            setTimeout(() => ptyManager.sendPrompt(target, pending.initialPrompt), 2000);
+            setTimeout(() => launcher.sendPrompt(target, pending.initialPrompt), 2000);
           }
           pendingLabels.delete(match.name);
         }
@@ -1797,7 +1918,7 @@ export async function buildServer(opts = {}) {
   // REST: Sessions CRUD
   // ──────────────────────────────────────────────
 
-  fastify.get('/api/sessions', async () => db.getAllSessions());
+  fastify.get('/api/sessions', async () => db.getAllSessions().map(withResume));
 
   fastify.get('/api/sessions/history', async (request) => {
     const { project, q, from, to, limit, offset } = request.query;
@@ -1813,7 +1934,7 @@ export async function buildServer(opts = {}) {
   fastify.get('/api/sessions/:id', async (request, reply) => {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
-    return session;
+    return withResume(session);
   });
 
   fastify.patch('/api/sessions/:id', async (request, reply) => {
@@ -2158,6 +2279,89 @@ export async function buildServer(opts = {}) {
   });
 
   // ──────────────────────────────────────────────
+  // REST: Resume a session a host restart killed
+  //
+  // A button, never an automatic relaunch: silently restarting an
+  // auto-approving agent that was part-way through a write is how a crash
+  // becomes data loss. The pane is created exactly as a launch creates one, so
+  // the reserved-name rule that stops a dead session's card from pointing at a
+  // new terminal applies here too.
+  // ──────────────────────────────────────────────
+
+  fastify.post('/api/sessions/:id/resume', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+
+    const { interruptedAt, plan } = currentResumePlan(session);
+    if (!plan.resumable) return reply.status(409).send({ error: `Cannot resume: ${plan.reason}` });
+
+    // What the agent is told the moment it is back, so it does not carry on
+    // from a half-finished step as though nothing had happened.
+    const when = interruptedAt
+      ? new Date(interruptedAt.replace(' ', 'T') + 'Z').toLocaleString()
+      : 'some point';
+    const notice = `Your host rebooted at ${when} and this session was killed. `
+      + 'Re-check the state of anything you had running before continuing.';
+    const cwd = session.cwd || process.env.HOME;
+
+    try {
+      const tmuxTarget = launcher.createTmuxSession({
+        label: session.label,
+        cwd,
+        cli_type: plan.cli_type,
+        resumeId: plan.resumeId,
+        // Codex takes its prompt on the command line; Claude's is delivered
+        // from the SessionStart handler, where the CLI is provably running.
+        initialPrompt: plan.cli_type === 'codex' ? notice : undefined,
+        reservedNames: db.getReservedTmuxTargets(),
+      });
+      setTimeout(() => launcher.startCapture(tmuxTarget), 1000);
+      // The offer is now spent, whatever becomes of the pane. Two panes running
+      // `--resume` on one conversation would have both CLIs appending to the
+      // same transcript, and a second click is the easiest way to get there.
+      db.insertEvent({ session_id: session.session_id, event: RESUMED_EVENT });
+      // Which the source row's card has to hear about, so its button goes away.
+      broadcastSessionUpdate(db.getSession(session.session_id));
+
+      if (plan.cli_type === 'codex') {
+        // Codex has no hook system, so nothing will report this pane: the row
+        // has to be brought back here. And it is the same row — measured
+        // against codex-cli 0.153.4, `codex resume <uuid>` keeps the session id
+        // and APPENDS to the rollout it was given (one file, 94,074 -> 105,610
+        // bytes across a resumed turn). A second row on that same rollout would
+        // read the file's cumulative token total a second time and double-count
+        // everything the session spent before the reboot.
+        db.upsertSession({
+          session_id: session.session_id, cwd,
+          model: session.model, transcript: session.transcript, cli_type: 'codex',
+        });
+        db.updateSession(session.session_id, { tmux_target: tmuxTarget });
+        armCodexWatcher(session.session_id, session.transcript);
+        const revived = db.getSession(session.session_id);
+        if (revived) broadcastSessionUpdate(revived);
+        return { success: true, tmux_target: tmuxTarget, session_id: session.session_id, resumed_from: null };
+      }
+
+      // Claude keeps its session id too (only --fork-session changes that, and
+      // the launcher does not pass it), so this usually revives the same row.
+      // The SessionStart handler links the pane, delivers the notice, and — if
+      // the CLI does report a new id — records what that row continues.
+      pendingLabels.set(tmuxTarget, {
+        label: session.label,
+        project: session.project || undefined,
+        autoApproveDbVal: session.auto_approve ?? 1,
+        initialPrompt: notice,
+        cwd,
+        resumedFrom: session.session_id,
+        createdAt: Date.now(),
+      });
+      return { success: true, tmux_target: tmuxTarget, resumed_from: session.session_id };
+    } catch (err) {
+      return reply.status(500).send({ error: `Failed to resume session: ${err.message}` });
+    }
+  });
+
+  // ──────────────────────────────────────────────
   // REST: Grant permission (resolves the hook's long-poll)
   // ──────────────────────────────────────────────
 
@@ -2439,8 +2643,8 @@ export async function buildServer(opts = {}) {
   });
 
   // Mark dead sessions stopped and run the same end-of-session handling a kill does.
-  function reapZombies() {
-    const stoppedIds = cleanupZombies();
+  function reapZombies(opts) {
+    const stoppedIds = cleanupZombies(opts);
     for (const id of stoppedIds) {
       const updated = db.getSession(id);
       if (updated) broadcastSessionUpdate(updated);
@@ -3873,9 +4077,11 @@ if (isMainModule) {
   }
 
   // Zombie cleanup on startup: mark sessions as stopped if their tmux target
-  // is gone and they haven't had a heartbeat in 4+ hours.
+  // is gone and they haven't had a heartbeat in 4+ hours. This is the sweep
+  // that follows a host reboot, so a session reaped here for a vanished pane
+  // also gets the marker that lets its card offer a Resume.
   {
-    const stopped = cleanupZombies();
+    const stopped = cleanupZombies({ startup: true });
     if (stopped.length > 0) console.log(`[startup] Marked ${stopped.length} zombie session(s) as stopped`);
   }
 

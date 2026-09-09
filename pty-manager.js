@@ -381,6 +381,60 @@ function tmuxNewSession(args, { quiet = false } = {}) {
 }
 
 /**
+ * A CLI session id, as it may be typed into a shell.
+ *
+ * The command built below is handed to `tmux send-keys`, which types it at a
+ * shell prompt — so an id read out of the database is only safe there if
+ * nothing but a UUID can reach it. Both CLIs name their sessions with one.
+ */
+const RESUME_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function isResumeId(id) {
+  return typeof id === 'string' && RESUME_ID_RE.test(id);
+}
+
+// Single-quote for the shell that will run the command.
+function shellQuote(text) {
+  return `'${String(text).replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * The command line that starts — or, with resumeId, resumes — a CLI in a fresh
+ * pane. Exported so both forms can be checked without launching anything.
+ */
+export function buildCliCommand({ cli_type = 'claude', initialPrompt, autocompact, resumeId } = {}) {
+  if (resumeId != null && !isResumeId(resumeId)) {
+    throw new Error(`Invalid resume id: ${resumeId}`);
+  }
+  // Permission bypass flags removed — use Claude Code's built-in auto mode (Shift+Tab) instead.
+  switch (cli_type) {
+    case 'gemini':
+      if (resumeId) throw new Error('Gemini has no resume form');
+      return 'gemini';
+    case 'codex': {
+      // Codex accepts the prompt as a positional CLI argument.
+      // Its Rust TUI doesn't accept pasted text via tmux paste-buffer,
+      // so the prompt must be passed on the command line — `codex resume
+      // <id> [prompt]` takes it in the same position.
+      const head = resumeId ? `codex resume ${resumeId}` : 'codex';
+      return initialPrompt ? `${head} ${shellQuote(initialPrompt)}` : head;
+    }
+    case 'claude':
+    default: {
+      // Claude's own session id is the resume key. Its prompt is delivered from
+      // the SessionStart handler, so it never appears on this line.
+      let cmd = resumeId ? `claude --resume ${resumeId}` : 'claude';
+      // Force compaction earlier than the model default by setting the
+      // auto-compact window (tokens). 'auto'/undefined leaves the default.
+      const window = autocompact ?? config.claudeAutocompact;
+      if (typeof window === 'number' && window >= 100_000 && window <= 1_000_000) {
+        cmd += ` --autocompact ${window}`;
+      }
+      return cmd;
+    }
+  }
+}
+
+/**
  * Create a new tmux session and start the CLI in it.
  * Returns the tmux session name.
  *
@@ -390,7 +444,7 @@ function tmuxNewSession(args, { quiet = false } = {}) {
  * timer instead could land the prompt in a bare shell if the CLI had failed to
  * start, where every line would run as a command.
  */
-export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [], autocompact }) {
+export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [], autocompact, resumeId }) {
   // Skip names claimed by live tmux sessions AND names still registered to
   // non-stopped DB sessions (reservedNames) — after a reboot wipes the tmux
   // server, numbering would otherwise restart at 0 and reuse a dead session's
@@ -402,6 +456,11 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
 
   // Validate session name (should always pass since we generate it, but belt-and-suspenders)
   sanitizeTmuxTarget(sessionName);
+
+  // Before the pane exists: a command this refuses to build (an id that is not
+  // a UUID, a CLI with no resume form) would otherwise leave an orphan pane
+  // sitting at a shell with nothing to run in it.
+  const cliCmd = buildCliCommand({ cli_type, initialPrompt, autocompact, resumeId });
 
   // Build tmux new-session command — execFileSync avoids shell entirely
   const args = ['new-session', '-d', '-s', sessionName];
@@ -419,35 +478,6 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
     tmuxNewSession(args);
   }
 
-  // Build CLI command based on cli_type
-  // Permission bypass flags removed — use Claude Code's built-in auto mode (Shift+Tab) instead.
-  let cliCmd;
-  switch (cli_type) {
-    case 'gemini':
-      cliCmd = 'gemini';
-      break;
-    case 'codex':
-      // Codex accepts the prompt as a positional CLI argument.
-      // Its Rust TUI doesn't accept pasted text via tmux paste-buffer,
-      // so the prompt must be passed on the command line.
-      if (initialPrompt) {
-        const escaped = initialPrompt.replace(/'/g, "'\\''");
-        cliCmd = `codex '${escaped}'`;
-      } else {
-        cliCmd = 'codex';
-      }
-      break;
-    case 'claude':
-    default: {
-      cliCmd = 'claude';
-      // Force compaction earlier than the model default by setting the
-      // auto-compact window (tokens). 'auto'/undefined leaves the default.
-      const window = autocompact ?? config.claudeAutocompact;
-      if (typeof window === 'number' && window >= 100_000 && window <= 1_000_000) {
-        cliCmd = `claude --autocompact ${window}`;
-      }
-    }
-  }
   execFileSync('tmux', ['send-keys', '-t', exactTarget(sessionName), cliCmd, 'Enter'], { timeout: TMUX_TIMEOUT_MS });
 
   return sessionName;

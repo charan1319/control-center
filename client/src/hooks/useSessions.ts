@@ -20,7 +20,14 @@ export function useSessions() {
   //
   // They are not dropped, they are attributed: `subagentCounts` puts them back
   // on the parent, where "2 agents" is the thing worth knowing.
-  const sessions = useMemo(() => allSessions.filter(s => !s.parent_session_id), [allSessions]);
+  //
+  // A resumed session is the same work carried on in a new row, so showing both
+  // would put a dead card beside the live one. The continuation is the one that
+  // matters; the row it came from folds away behind it.
+  const sessions = useMemo(() => {
+    const superseded = new Set(allSessions.map(s => s.resumed_from).filter((id): id is string => !!id));
+    return allSessions.filter(s => !s.parent_session_id && !superseded.has(s.session_id));
+  }, [allSessions]);
 
   const subagentCounts = useMemo(() => {
     const counts = new Map<string, number>();

@@ -67,6 +67,10 @@ try { db.exec("ALTER TABLE sessions ADD COLUMN cost_sub_state TEXT"); } catch { 
 try { db.exec("ALTER TABLE sessions ADD COLUMN cost_sub_size INTEGER DEFAULT 0"); } catch { /* already exists */ }
 // Codex auto-compact: send /compact when context reaches this percent (NULL = use the global default, 0 = off).
 try { db.exec("ALTER TABLE sessions ADD COLUMN compact_threshold INTEGER DEFAULT NULL"); } catch { /* already exists */ }
+// The session this row continues. A resumed CLI reports SessionStart as a new
+// session, so without this the dead session and its continuation are two
+// unrelated cards on the dashboard.
+try { db.exec("ALTER TABLE sessions ADD COLUMN resumed_from TEXT DEFAULT NULL"); } catch { /* already exists */ }
 
 db.exec(`
 
@@ -253,6 +257,7 @@ const stmts = {
       auto_approve = COALESCE(@auto_approve, auto_approve),
       pulse_enabled = COALESCE(@pulse_enabled, pulse_enabled),
       compact_threshold = COALESCE(@compact_threshold, compact_threshold),
+      resumed_from = COALESCE(@resumed_from, resumed_from),
       updated_at = datetime('now')
     WHERE session_id = @session_id
   `),
@@ -343,6 +348,10 @@ const stmts = {
     SELECT DISTINCT tmux_target FROM sessions
     WHERE status != 'stopped' AND tmux_target IS NOT NULL AND tmux_target != ''
   `),
+
+  getLastEventTime: db.prepare(
+    `SELECT created_at FROM events WHERE session_id = @session_id AND event = @event ORDER BY id DESC LIMIT 1`
+  ),
 
   insertFileEdit: db.prepare(
     `INSERT INTO file_edits (session_id, file_path, tool_name) VALUES (@session_id, @file_path, @tool_name)`
@@ -669,7 +678,7 @@ export function getTopSessionsByCost(sinceIso, limit = 15) {
   `).all({ since: sinceIso, limit });
 }
 
-export function updateSession(session_id, { label, tmux_target, project, auto_approve, pulse_enabled, compact_threshold }) {
+export function updateSession(session_id, { label, tmux_target, project, auto_approve, pulse_enabled, compact_threshold, resumed_from }) {
   return stmts.updateSession.run({
     session_id,
     label: label ?? null,
@@ -678,6 +687,7 @@ export function updateSession(session_id, { label, tmux_target, project, auto_ap
     auto_approve: auto_approve ?? null,
     pulse_enabled: pulse_enabled ?? null,
     compact_threshold: compact_threshold ?? null,
+    resumed_from: resumed_from ?? null,
   });
 }
 
@@ -696,9 +706,7 @@ export function getSubagentsBySession(parentId) {
 // When this session last reached the given event, as an ISO-ish UTC string, or
 // null. Used to measure how long the turn that just ended had been running.
 export function getLastEventTime(session_id, event) {
-  const row = db.prepare(
-    `SELECT created_at FROM events WHERE session_id = @session_id AND event = @event ORDER BY id DESC LIMIT 1`
-  ).get({ session_id, event });
+  const row = stmts.getLastEventTime.get({ session_id, event });
   return row ? row.created_at : null;
 }
 
