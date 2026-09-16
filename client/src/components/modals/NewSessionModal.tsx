@@ -258,7 +258,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
             <textarea
               id="ns-prompt"
               className="modal-textarea"
-              placeholder="What should Claude work on?"
+              placeholder={cliType === 'opencode' ? 'What should the local model work on?' : 'What should Claude work on?'}
               value={initialPrompt}
               onChange={e => setInitialPrompt(e.target.value)}
               rows={3}
@@ -267,7 +267,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
 
           {/* Auto-approve + CLI type row */}
           <div className="modal-row">
-            <div className="modal-field">
+            {cliType !== 'opencode' && <div className="modal-field">
               <label className="modal-label" htmlFor="ns-auto">Auto-approve</label>
               <select
                 id="ns-auto"
@@ -279,7 +279,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
                 <option value={2}>No Edits</option>
                 <option value={0}>None</option>
               </select>
-            </div>
+            </div>}
             <div className="modal-field">
               <label className="modal-label" htmlFor="ns-cli">CLI Type</label>
               <select
@@ -291,9 +291,14 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
                 <option value="claude">Claude Code</option>
                 <option value="gemini">Gemini CLI</option>
                 <option value="codex">Codex CLI</option>
+                <option value="opencode">Local model (OpenCode · GPU)</option>
               </select>
             </div>
           </div>
+
+          {cliType === 'opencode' && (
+            <p className="modal-hint">One local GPU session at a time. Its permissions come from the selected OpenCode profile; pause it from the session card to release the GPU.</p>
+          )}
 
           {cliType === 'claude' && (
             <div className="modal-field">

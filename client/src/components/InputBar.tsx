@@ -3,6 +3,7 @@ import { api } from '../api';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { useToast } from './Toast';
+import type { ScheduledMessage } from '../types';
 import './InputBar.css';
 
 interface InputBarProps {
@@ -10,6 +11,9 @@ interface InputBarProps {
   mode: 'transcript' | 'terminal';
   terminalWs?: WebSocket | null;
   onSendMessage?: (text: string) => void;
+  cliType?: string;
+  autoContinue?: number;
+  onAutoContinueChange?: (enabled: boolean) => Promise<void>;
 }
 
 function MicIcon() {
@@ -39,16 +43,58 @@ function StopIcon() {
   );
 }
 
-export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBarProps) {
+function ClockIcon() {
+  return (
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3 2" />
+    </svg>
+  );
+}
+
+export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, autoContinue, onAutoContinueChange }: InputBarProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState('');
   const [attachments, setAttachments] = useState<Array<{ path: string; name: string; size: number }>>([]);
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleMode, setScheduleMode] = useState<'at' | 'after_reset'>(cliType === 'claude' ? 'after_reset' : 'at');
+  const [scheduleAt, setScheduleAt] = useState('');
+  const [scheduled, setScheduled] = useState<ScheduledMessage[]>([]);
+  const [continuationMessage, setContinuationMessage] = useState('Continue from where you left off. First check for interrupted agents, jobs, and partial edits, then resume incomplete work without duplicating completed work.');
+  const [scheduleBusy, setScheduleBusy] = useState(false);
   const spaceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const spaceHeldRef = useRef(false);
   const { showToast } = useToast();
+
+  const refreshScheduled = useCallback(async () => {
+    const result = await api.getScheduledMessages(sessionId);
+    setScheduled(result.messages);
+  }, [sessionId]);
+
+  const toggleSchedule = useCallback(async () => {
+    const opening = !scheduleOpen;
+    setScheduleOpen(opening);
+    if (!opening) return;
+    try {
+      const [jobs, setting] = await Promise.all([
+        api.getScheduledMessages(sessionId),
+        api.getContinuationSetting(),
+      ]);
+      setScheduled(jobs.messages);
+      setContinuationMessage(setting.message);
+    } catch (err) {
+      showToast(`Could not load schedules: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  }, [scheduleOpen, sessionId, showToast]);
+
+  useEffect(() => {
+    if (!scheduleOpen) return;
+    const timer = window.setInterval(() => { refreshScheduled().catch(() => {}); }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [scheduleOpen, refreshScheduled]);
 
   // Deliver a line of text. In terminal mode the terminal socket is preferred;
   // while it is connecting or has dropped, the tmux paste path delivers it
@@ -99,8 +145,11 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBa
     if (sessionId !== prevSessionRef.current) {
       prevSessionRef.current = sessionId;
       if (isListening) toggleVoice();
+      setScheduleOpen(false);
+      setScheduled([]);
+      setScheduleMode(cliType === 'claude' ? 'after_reset' : 'at');
     }
-  }, [sessionId, isListening, toggleVoice]);
+  }, [sessionId, cliType, isListening, toggleVoice]);
 
   // Auto-grow textarea
   const handleChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -173,6 +222,57 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBa
     }
   }, [value, attachments, sendText, isListening, clearTranscript]);
 
+  const composedMessage = useCallback(() => {
+    const text = value.trim();
+    const lines = attachments.map(a => `Attached file: ${a.path}`);
+    return [text, ...lines].filter(Boolean).join('\n');
+  }, [value, attachments]);
+
+  const handleSchedule = useCallback(async () => {
+    const message = composedMessage();
+    if (!message) return;
+    setScheduleBusy(true);
+    try {
+      if (scheduleMode === 'at') {
+        if (!scheduleAt) throw new Error('Choose a date and time');
+        await api.scheduleMessage(sessionId, { text: message, sendAt: new Date(scheduleAt).toISOString() });
+      } else {
+        await api.scheduleMessage(sessionId, { text: message, afterLimitReset: true });
+      }
+      setValue('');
+      setAttachments([]);
+      await refreshScheduled();
+      showToast('Message scheduled', 'success');
+    } catch (err) {
+      showToast(`Could not schedule: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setScheduleBusy(false);
+    }
+  }, [composedMessage, scheduleMode, scheduleAt, sessionId, refreshScheduled, showToast]);
+
+  const handleCancelSchedule = useCallback(async (id: number) => {
+    try {
+      await api.cancelScheduledMessage(sessionId, id);
+      await refreshScheduled();
+    } catch (err) {
+      showToast(`Could not cancel: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  }, [sessionId, refreshScheduled, showToast]);
+
+  const handleSaveContinuation = useCallback(async () => {
+    setScheduleBusy(true);
+    try {
+      const saved = await api.setContinuationSetting(continuationMessage);
+      setContinuationMessage(saved.message);
+      await refreshScheduled();
+      showToast('Continuation message saved', 'success');
+    } catch (err) {
+      showToast(`Could not save: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setScheduleBusy(false);
+    }
+  }, [continuationMessage, refreshScheduled, showToast]);
+
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -227,6 +327,53 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBa
 
   return (
     <>
+      {scheduleOpen && (
+        <div className="schedule-panel" role="dialog" aria-label="Schedule a message">
+          <div className="schedule-row">
+            <label htmlFor={`schedule-when-${sessionId}`}>Send</label>
+            <select id={`schedule-when-${sessionId}`} value={scheduleMode} onChange={e => setScheduleMode(e.target.value as 'at' | 'after_reset')}>
+              {cliType === 'claude' && <option value="after_reset">1 minute after usage reset</option>}
+              <option value="at">at an exact date and time…</option>
+            </select>
+            {scheduleMode === 'at' && (
+              <input type="datetime-local" value={scheduleAt} onChange={e => setScheduleAt(e.target.value)} aria-label="Scheduled date and time" />
+            )}
+            <button type="button" onClick={handleSchedule} disabled={scheduleBusy || (!value.trim() && attachments.length === 0)}>
+              Schedule current message
+            </button>
+          </div>
+
+          {cliType === 'claude' && (
+            <div className="schedule-auto">
+              <label className="schedule-toggle">
+                <input
+                  type="checkbox"
+                  checked={autoContinue === 1}
+                  onChange={e => onAutoContinueChange?.(e.target.checked)}
+                />
+                Continue automatically 1 minute after this session&apos;s usage limit resets
+              </label>
+              <div className="schedule-default">
+                <textarea value={continuationMessage} onChange={e => setContinuationMessage(e.target.value)} rows={2} aria-label="Default continuation message" />
+                <button type="button" onClick={handleSaveContinuation} disabled={scheduleBusy || !continuationMessage.trim()}>Save default</button>
+              </div>
+              <p>The default is shared by all sessions; the toggle applies only to this one.</p>
+            </div>
+          )}
+
+          {scheduled.some(m => m.status === 'pending' || m.status === 'failed') && (
+            <div className="schedule-list">
+              {scheduled.filter(m => m.status === 'pending' || m.status === 'failed').map(m => (
+                <div key={m.id} className={`schedule-item schedule-${m.status}`}>
+                  <span>{m.kind === 'limit_reset' || m.after_limit_reset === 1 ? '1 minute after limit reset' : new Date(m.scheduled_for).toLocaleString()}</span>
+                  <span title={m.message}>{m.status === 'failed' ? `Failed: ${m.last_error}` : m.message}</span>
+                  {m.status === 'pending' && <button type="button" onClick={() => handleCancelSchedule(m.id)}>Cancel</button>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       <div className="input-bar-quick" role="group" aria-label="Quick keys">
         <button type="button" onClick={handleCtrlC} title="Send Ctrl+C (interrupt)" aria-label="Send Ctrl+C (interrupt)">Ctrl+C</button>
         <button type="button" onClick={handleCtrlB} title="Send Ctrl+B (tmux prefix)" aria-label="Send Ctrl+B (tmux prefix)">Ctrl+B</button>
@@ -275,6 +422,16 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage }: InputBa
           aria-label="Attach a file"
         >
           <PaperclipIcon />
+        </button>
+        <button
+          type="button"
+          className={`input-bar-schedule${scheduleOpen ? ' active' : ''}`}
+          onClick={toggleSchedule}
+          title="Schedule this message or configure automatic continuation"
+          aria-label="Schedule a message"
+          aria-expanded={scheduleOpen}
+        >
+          <ClockIcon />
         </button>
         <textarea
           ref={textareaRef}

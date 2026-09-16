@@ -12,11 +12,12 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readSubagentTask, readSubagentActivity, readSubagentMeta, readCodexModel, lastUserPromptTime } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, parseClaudeEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readSubagentTask, readSubagentActivity, readSubagentMeta, readCodexModel, lastUserPromptTime } from './transcript.js';
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
 import * as limits from './limits.js';
+import { LocalModelManager, hasOpenCodeConversation, isWithinDirectory, localPauseDecision, localResumeDecision } from './local-model.js';
 
 // Configure web-push VAPID keys (no-op if keys not set)
 if (config.pushEnabled) {
@@ -485,6 +486,21 @@ export function subagentLiveness({ mtimeMs, now, startedMs, staleAfterMs }) {
 }
 
 const CODEX_COMPACT_COMMAND = '/compact';
+const AUTO_CONTINUE_GRACE_MS = 60_000;
+
+export function autoContinuationPlan({ limit, now = Date.now(), graceMs = AUTO_CONTINUE_GRACE_MS }) {
+  if (!limit || limit.status !== 'rejected') return null;
+  const resetMs = Date.parse(limit.resetsAt || '');
+  if (!Number.isFinite(resetMs)) return null;
+  const dueMs = resetMs + graceMs;
+  // Enabling the option after an old reset must not inject a surprise message.
+  if (dueMs < now) return null;
+  const resetKey = String(Math.floor(resetMs / 1000));
+  return {
+    scheduledFor: new Date(dueMs).toISOString(),
+    dedupeKey: `limit-reset:${limit.rateLimitType || 'limit'}:${resetKey}`,
+  };
+}
 
 // Type a line into a Codex pane and submit it.
 //
@@ -696,7 +712,7 @@ export function cleanupZombies({ startup = false } = {}) {
  * restart, whether that interruption has already been answered, and whether the
  * transcript is still on disk — are passed in.
  */
-export function resumePlan({ session, interrupted, answered, transcriptExists }) {
+export function resumePlan({ session, interrupted, answered, transcriptExists, localStateExists = false }) {
   if (!session || session.parent_session_id) return { resumable: false, reason: 'not a session of its own' };
   if (session.status !== 'stopped') return { resumable: false, reason: 'still running' };
   if (!interrupted) return { resumable: false, reason: 'not interrupted by a host restart' };
@@ -705,9 +721,13 @@ export function resumePlan({ session, interrupted, answered, transcriptExists })
   // ordinary reasons later, and would offer to resume a reboot that has already
   // been dealt with. An answered interruption is spent.
   if (answered) return { resumable: false, reason: 'it has already been resumed' };
-  if (!transcriptExists) return { resumable: false, reason: 'its transcript is gone' };
-
   const cli_type = session.cli_type || 'claude';
+  if (cli_type === 'opencode') {
+    return localStateExists
+      ? { resumable: true, cli_type, resumeId: null }
+      : { resumable: false, reason: 'its isolated OpenCode state is gone' };
+  }
+  if (!transcriptExists) return { resumable: false, reason: 'its transcript is gone' };
   if (cli_type !== 'claude' && cli_type !== 'codex') {
     return { resumable: false, reason: `${cli_type} has no resume form` };
   }
@@ -736,7 +756,13 @@ function currentResumePlan(session) {
   const answered = (!!resumedAt && resumedAt >= interruptedAt) || (!!restartedAt && restartedAt > interruptedAt);
   let transcriptExists = false;
   try { transcriptExists = !!session.transcript && existsSync(session.transcript); } catch { /* unreadable */ }
-  return { interruptedAt, plan: resumePlan({ session, interrupted: !!interruptedAt, answered, transcriptExists }) };
+  let localStateExists = false;
+  try {
+    localStateExists = session.cli_type === 'opencode'
+      && isWithinDirectory(session.local_session_dir, config.localModelStateRoot)
+      && hasOpenCodeConversation(session.local_session_dir);
+  } catch { /* unreadable */ }
+  return { interruptedAt, plan: resumePlan({ session, interrupted: !!interruptedAt, answered, transcriptExists, localStateExists }) };
 }
 
 // Cards need to know whether to offer a Resume, so every session the dashboard
@@ -760,6 +786,161 @@ export async function buildServer(opts = {}) {
   // directly; the launch and resume paths take those from here, so the whole
   // route from button to prompt can be exercised without launching anything.
   const launcher = opts.launcher ?? ptyManager;
+  const localModelEnabled = opts.localModelEnabled ?? config.localModelEnabled;
+  const localModelManager = opts.localModelManager ?? new LocalModelManager({
+    service: config.localModelService,
+    healthUrl: config.localModelHealthUrl,
+    openCodeUrl: config.localOpenCodeUrl,
+    startupTimeoutMs: config.localModelStartupTimeoutMs,
+  });
+  const killLocalTerminal = opts.killLocalTerminal ?? (target => {
+    execFileSync('tmux', ['kill-session', '-t', ptyManager.exactTarget(target)], { timeout: 5_000 });
+  });
+  const exitLocalTerminal = opts.exitLocalTerminal ?? (async target => {
+    const exact = ptyManager.exactTarget(target);
+    // OpenCode's TUI asks for a second Ctrl-C before it exits. This graceful
+    // route gives it a chance to close its SQLite handles before systemd stops
+    // llama.cpp; hard kill is only the final cleanup after it has exited.
+    execFileSync('tmux', ['send-keys', '-t', exact, 'C-c'], { timeout: 5_000 });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    execFileSync('tmux', ['send-keys', '-t', exact, 'C-c'], { timeout: 5_000 });
+  });
+  let localLifecycleInProgress = false;
+
+  async function withLocalLifecycle(work) {
+    if (localLifecycleInProgress) {
+      const error = new Error('A local GPU lifecycle operation is already in progress');
+      error.statusCode = 409;
+      throw error;
+    }
+    localLifecycleInProgress = true;
+    try { return await work(); }
+    finally { localLifecycleInProgress = false; }
+  }
+
+  function localSessionEnvironment(stateDir) {
+    if (!isWithinDirectory(stateDir, config.localModelStateRoot)) {
+      throw new Error('Local OpenCode state directory is outside the managed state root');
+    }
+    return {
+      CC_LOCAL_SESSION_DIR: stateDir,
+      CC_LOCAL_OPENCODE_BIN: config.localOpenCodeBin,
+      CC_LOCAL_OPENCODE_CONFIG_DIR: config.localOpenCodeConfigDir,
+      CC_LOCAL_MODEL_PROFILE_FILE: config.localModelProfileFile,
+      CC_LOCAL_OPENCODE_HOST: config.localOpenCodeHost,
+      CC_LOCAL_OPENCODE_PORT: String(config.localOpenCodePort),
+    };
+  }
+
+  // One delivery path for immediate, manually scheduled, and limit-reset
+  // messages. Tests can inject it without creating a real tmux pane.
+  const inputSender = opts.inputSender ?? (async (session, target, text) => {
+    if (session.cli_type === 'codex') {
+      await sendCodexLine(target, text);
+      return;
+    }
+    // Claude/Gemini: load-buffer + paste-buffer preserves multiline text and
+    // never lets message content touch a shell interpreter.
+    const buf = `cc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    execFileSync('tmux', ['load-buffer', '-b', buf, '-'], { input: text, timeout: 10_000 });
+    execFileSync('tmux', ['paste-buffer', '-t', target, '-b', buf, '-d'], { timeout: 10_000 });
+    execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 10_000 });
+  });
+
+  async function deliverSessionInput(session, text) {
+    if (!session?.tmux_target) throw new Error('No tmux target linked');
+    if (session.status === 'stopped') throw new Error('Session is stopped');
+    if (session.status === 'paused') throw new Error('Local GPU is paused; resume the session before sending input');
+    const target = ptyManager.exactTarget(session.tmux_target);
+    await inputSender(session, target, text);
+  }
+
+  async function reviveLocalOpenCode(session) {
+    if (!isWithinDirectory(session?.local_session_dir, config.localModelStateRoot)) {
+      const error = new Error('The isolated OpenCode state for this session is unavailable');
+      error.statusCode = 409;
+      throw error;
+    }
+    const owner = db.getManagedLocalOwner();
+    if (owner && owner.session_id !== session.session_id) {
+      const error = new Error(`The local GPU is already in use by ${owner.label || owner.session_id}`);
+      error.statusCode = 409;
+      throw error;
+    }
+    // A resumed managed session must be the component that starts the GPU. If
+    // another process already did, do not claim it and later turn it off.
+    if (await localModelManager.serviceIsActive()) {
+      const error = new Error('The local model service is already running outside this managed session');
+      error.statusCode = 409;
+      throw error;
+    }
+    try {
+      const claim = db.claimLocalSessionResume(session.session_id);
+      if (!claim.changes) {
+        const error = new Error('This local session is no longer available to resume');
+        error.statusCode = 409;
+        throw error;
+      }
+    } catch (err) {
+      if (String(err?.code || '').includes('SQLITE_CONSTRAINT')) {
+        const conflict = new Error('Another managed local session claimed the GPU first');
+        conflict.statusCode = 409;
+        throw conflict;
+      }
+      throw err;
+    }
+    let readiness;
+    try {
+      readiness = await localModelManager.ensureReady();
+      const tmuxTarget = launcher.createTmuxSession({
+        label: session.label,
+        cwd: session.cwd || process.env.HOME,
+        cli_type: 'opencode',
+        // A brand-new session has no OpenCode record yet, so `--continue`
+        // would fail rather than opening the normal TUI.
+        resumeOpenCode: hasOpenCodeConversation(session.local_session_dir),
+        reservedNames: db.getReservedTmuxTargets(),
+        environment: localSessionEnvironment(session.local_session_dir),
+      });
+      if (typeof localModelManager.waitForOpenCode === 'function') await localModelManager.waitForOpenCode();
+      setTimeout(() => launcher.startCapture(tmuxTarget), 1_000);
+      db.updateSession(session.session_id, { tmux_target: tmuxTarget });
+      db.updateStatus(session.session_id, 'active');
+      const revived = db.getSession(session.session_id);
+      if (revived) broadcastSessionUpdate(revived);
+      return { tmuxTarget, session: revived };
+    } catch (err) {
+      if (readiness?.started) {
+        try { await localModelManager.stop(); } catch (stopErr) { fastify.log.error({ err: stopErr }, 'failed to release local GPU after resume failure'); }
+      }
+      db.updateStatus(session.session_id, 'paused');
+      throw err;
+    }
+  }
+
+  async function reconcileManagedLocalSessions() {
+    if (opts.reconcileLocal === false) return;
+    const live = launcher.listTmuxSessions?.();
+    if (live == null) return; // Do not decide while tmux itself is unavailable.
+    const liveNames = new Set(live.map(item => item.name));
+    for (const session of db.getManagedLocalOwners()) {
+      if (session.status === 'active' && session.tmux_target && liveNames.has(session.tmux_target)) continue;
+      // A launch/pause interrupted by a Control Center crash has no reliable
+      // interactive client. Finish releasing the service and make its durable
+      // conversation explicitly resumable; never auto-start it after reboot.
+      db.updateStatus(session.session_id, 'pausing');
+      try {
+        if (await localModelManager.serviceIsActive()) await localModelManager.stop();
+        db.pauseLocalSession(session.session_id);
+        fastify.log.info({ session_id: session.session_id }, 'reconciled interrupted local GPU lifecycle');
+      } catch (err) {
+        // Retain `pausing` as the single persisted owner. Releasing this claim
+        // after a failed systemctl stop could start a second client on a GPU
+        // whose state is still unknown.
+        fastify.log.error({ err, session_id: session.session_id }, 'could not reconcile local GPU lifecycle');
+      }
+    }
+  }
 
   // ──────────────────────────────────────────────
   // Plugins (registration order matters)
@@ -1341,37 +1522,7 @@ export async function buildServer(opts = {}) {
    * Parse an array of JSONL lines into structured transcript entries.
    * Mirrors readTranscriptStructured logic but works on pre-split lines.
    */
-  // Classify system-injected content masquerading as user messages (mirrors transcript.js)
-  function classifySystemInjection(text, timestamp) {
-    const trimmed = text.trim();
-    if (trimmed.startsWith('<task-notification>')) {
-      const summaryMatch = trimmed.match(/<summary>([\s\S]*?)<\/summary>/);
-      const resultMatch = trimmed.match(/<result>([\s\S]*?)<\/result>/);
-      const statusMatch = trimmed.match(/<status>([\s\S]*?)<\/status>/);
-      return {
-        type: 'system', subtype: 'task_notification',
-        content: summaryMatch ? summaryMatch[1].trim() : 'Task completed',
-        detail: resultMatch ? resultMatch[1].trim() : '',
-        status: statusMatch ? statusMatch[1].trim() : '',
-        timestamp,
-      };
-    }
-    if (trimmed.startsWith('This session is being continued from a previous conversation')) {
-      const summaryIdx = trimmed.indexOf('Summary:');
-      const detail = summaryIdx !== -1 ? trimmed.slice(summaryIdx + 'Summary:'.length).trim() : '';
-      return { type: 'system', subtype: 'compact', content: 'Context compacted', detail, timestamp };
-    }
-    if (trimmed.startsWith('<local-command-caveat>') ||
-        trimmed.startsWith('<command-name>') ||
-        trimmed.startsWith('<local-command-stdout>') ||
-        trimmed.startsWith('[Project context')) {
-      return { type: 'system', subtype: 'local_command', content: '', timestamp };
-    }
-    return null;
-  }
-
   function parseTranscriptLines(lines, skipFirst = false) {
-    const entries = [];
     const startIdx = skipFirst ? 1 : 0;
 
     // Parse all lines first to detect format
@@ -1386,94 +1537,7 @@ export async function buildServer(opts = {}) {
     if (isCodexFormat(parsed)) {
       return parseCodexEntries(parsed);
     }
-
-    for (const obj of parsed) {
-      const timestamp = obj.timestamp || undefined;
-
-      if (obj.type === 'user') {
-        const content = obj.message?.content;
-        if (Array.isArray(content)) {
-          const textParts = [];
-          for (const block of content) {
-            if (block.type === 'tool_result') {
-              const rawContent = block.content;
-              let text = '';
-              if (typeof rawContent === 'string') {
-                text = rawContent;
-              } else if (Array.isArray(rawContent)) {
-                text = rawContent.map(x => x.text || '').join(' ');
-              }
-              entries.push({
-                type: 'tool_result',
-                content: text.slice(0, 500),
-                is_error: block.is_error || false,
-                timestamp,
-              });
-            } else if (block.type === 'text') {
-              textParts.push(block.text || '');
-            }
-          }
-          const userText = textParts.join('\n');
-          if (userText) {
-            const systemEntry = classifySystemInjection(userText, timestamp);
-            if (systemEntry) entries.push(systemEntry);
-            else entries.push({ type: 'user', content: userText, timestamp });
-          }
-        } else if (typeof content === 'string') {
-          if (content) {
-            const systemEntry = classifySystemInjection(content, timestamp);
-            if (systemEntry) entries.push(systemEntry);
-            else entries.push({ type: 'user', content, timestamp });
-          }
-        }
-
-      } else if (obj.type === 'assistant') {
-        const content = obj.message?.content;
-        if (!Array.isArray(content)) continue;
-        const stopReason = obj.message?.stop_reason || undefined;
-        for (const block of content) {
-          if (block.type === 'thinking') {
-            entries.push({ type: 'thinking', content: block.thinking || '', timestamp, stop_reason: stopReason });
-          } else if (block.type === 'text') {
-            entries.push({ type: 'assistant', content: block.text || '', timestamp, stop_reason: stopReason });
-          } else if (block.type === 'tool_use') {
-            const summary = summarizeToolInputInline(block.name, block.input);
-            entries.push({
-              type: 'tool_use',
-              content: summary,
-              tool_name: block.name || '',
-              tool_input_summary: summary,
-              tool_input_full: typeof block.input === 'string' ? block.input : JSON.stringify(block.input, null, 2),
-              timestamp,
-              stop_reason: stopReason,
-            });
-          }
-        }
-
-      } else if (obj.type === 'tool_result') {
-        // Legacy format: top-level tool_result entries
-        const rawContent = obj.content;
-        let text = '';
-        if (typeof rawContent === 'string') {
-          text = rawContent;
-        } else if (Array.isArray(rawContent)) {
-          text = rawContent.map(x => x.text || '').join(' ');
-        }
-        entries.push({
-          type: 'tool_result',
-          content: text.slice(0, 500),
-          is_error: obj.is_error || false,
-          timestamp,
-        });
-
-      } else if (obj.type === 'queue-operation' && obj.operation === 'enqueue' && obj.content) {
-        // Message queued while Claude was busy — treat as user input (unless system-injected)
-        const systemEntry = classifySystemInjection(obj.content, timestamp);
-        if (systemEntry) entries.push(systemEntry);
-        else entries.push({ type: 'user', content: obj.content, timestamp });
-      }
-    }
-    return entries;
+    return parseClaudeEntries(parsed);
   }
 
   function summarizeToolInputInline(toolName, input) {
@@ -1524,6 +1588,11 @@ export async function buildServer(opts = {}) {
     if (session.status === 'stopped') {
       // The tmux name may already belong to a newer session — never attach through a stopped row.
       socket.send(JSON.stringify({ type: 'error', message: 'Session is stopped; its terminal is no longer available.' }));
+      socket.close();
+      return;
+    }
+    if (session.status === 'paused' || session.status === 'pausing' || session.status === 'starting') {
+      socket.send(JSON.stringify({ type: 'error', message: 'This local GPU session is not ready for terminal input.' }));
       socket.close();
       return;
     }
@@ -1630,6 +1699,7 @@ export async function buildServer(opts = {}) {
           label: validPending ? pending.label : defaultLabel,
           project: validPending ? pending.project : undefined,
           auto_approve: validPending ? pending.autoApproveDbVal : undefined,
+          auto_continue: validPending ? pending.autoContinue : undefined,
           // A resumed CLI reports SessionStart as a new session, so this is
           // where the two are tied together. Claude keeps its id across a
           // resume, and a row cannot continue itself.
@@ -1938,7 +2008,7 @@ export async function buildServer(opts = {}) {
   });
 
   fastify.patch('/api/sessions/:id', async (request, reply) => {
-    const { label, tmux_target, project, pulse_enabled, auto_approve, compact_threshold } = request.body || {};
+    const { label, tmux_target, project, pulse_enabled, auto_approve, compact_threshold, auto_continue } = request.body || {};
     if (label !== undefined && (typeof label !== 'string' || label.length > 256)) {
       return reply.status(400).send({ error: 'Label must be a string under 256 characters' });
     }
@@ -1957,9 +2027,16 @@ export async function buildServer(opts = {}) {
     if (compact_threshold !== undefined && compact_threshold !== null && (!Number.isInteger(compact_threshold) || compact_threshold < 0 || compact_threshold > 95)) {
       return reply.status(400).send({ error: 'compact_threshold must be an integer 0-95, or null' });
     }
+    if (auto_continue !== undefined && ![0, 1].includes(auto_continue)) {
+      return reply.status(400).send({ error: 'auto_continue must be 0 or 1' });
+    }
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
-    db.updateSession(request.params.id, { label, tmux_target, project, pulse_enabled, auto_approve, compact_threshold });
+    if (auto_continue === 1 && session.cli_type !== 'claude') {
+      return reply.status(400).send({ error: 'Automatic limit continuation is currently available for Claude sessions' });
+    }
+    db.updateSession(request.params.id, { label, tmux_target, project, pulse_enabled, auto_approve, compact_threshold, auto_continue });
+    if (auto_continue === 0) db.cancelAutoScheduledMessages(request.params.id);
 
     // Pulse membership bridging: toggling pulse_enabled also subscribes/unsubscribes from main pulse
     if (pulse_enabled !== undefined) {
@@ -1989,6 +2066,7 @@ export async function buildServer(opts = {}) {
 
   fastify.post('/api/sessions/launch', async (request, reply) => {
     const { label, cwd, initialPrompt, project, autoApprove, cli_type, autocompact, compactAt } = request.body || {};
+    const cli = cli_type || 'claude';
 
     // Input validation
     if (label && (typeof label !== 'string' || label.length > 256)) {
@@ -2006,8 +2084,11 @@ export async function buildServer(opts = {}) {
     if (project && (typeof project !== 'string' || project.length > 128)) {
       return reply.status(400).send({ error: 'Project must be a string under 128 characters' });
     }
-    if (cli_type && !['claude', 'gemini', 'codex'].includes(cli_type)) {
-      return reply.status(400).send({ error: "cli_type must be 'claude', 'gemini', or 'codex'" });
+    if (cli_type && !['claude', 'gemini', 'codex', 'opencode'].includes(cli_type)) {
+      return reply.status(400).send({ error: "cli_type must be 'claude', 'gemini', 'codex', or 'opencode'" });
+    }
+    if (cli === 'opencode' && !localModelEnabled) {
+      return reply.status(503).send({ error: 'Managed local model sessions are disabled on this Control Center server' });
     }
     // Claude auto-compact window: 'auto' or 100k–1M tokens.
     let autocompactWindow;
@@ -2031,11 +2112,98 @@ export async function buildServer(opts = {}) {
           promptWithPulse = `[Project context — auto-generated by Control Center]\n${pulseText}\n[End project context]\n\n${initialPrompt}`;
         }
       }
+
+      if (cli === 'opencode') {
+        return await withLocalLifecycle(async () => {
+          const owner = db.getManagedLocalOwner();
+          if (owner) {
+            const error = new Error(`The local GPU is already in use by ${owner.label || owner.session_id}`);
+            error.statusCode = 409;
+            throw error;
+          }
+          // An already-running service without a Control Center owner may be a
+          // manual workload. Never attach to it or later stop it unexpectedly.
+          if (await localModelManager.serviceIsActive()) {
+            const error = new Error('The local model service is already running outside a managed local session');
+            error.statusCode = 409;
+            throw error;
+          }
+
+          const sessionId = `opencode-${Date.now()}-${crypto.randomUUID()}`;
+          const stateDir = join(config.localModelStateRoot, sessionId);
+          mkdirSync(stateDir, { recursive: true });
+          const sessionCwd = cwd || process.env.HOME;
+          try {
+            // Claim first. The partial unique index makes this durable across a
+            // Control Center crash or a second server process.
+            db.claimLocalSession({
+              session_id: sessionId,
+              cwd: sessionCwd,
+              label: label || `${hostname()}:${basename(sessionCwd)}`,
+              project: project || null,
+              local_session_dir: stateDir,
+            });
+          } catch (err) {
+            if (String(err?.code || '').includes('SQLITE_CONSTRAINT')) {
+              const conflict = new Error('Another managed local session claimed the GPU first');
+              conflict.statusCode = 409;
+              throw conflict;
+            }
+            throw err;
+          }
+          let readiness;
+          let tmuxTarget;
+          try {
+            readiness = await localModelManager.ensureReady();
+            tmuxTarget = launcher.createTmuxSession({
+              label,
+              cwd: cwd || process.env.HOME,
+              initialPrompt: promptWithPulse,
+              cli_type: 'opencode',
+              reservedNames: db.getReservedTmuxTargets(),
+              environment: localSessionEnvironment(stateDir),
+            });
+            if (typeof localModelManager.waitForOpenCode === 'function') await localModelManager.waitForOpenCode();
+            setTimeout(() => launcher.startCapture(tmuxTarget), 1_000);
+            db.updateSession(sessionId, {
+              tmux_target: tmuxTarget,
+              label: label || `${hostname()}:${basename(sessionCwd)}`,
+              project: project || undefined,
+              // OpenCode's permissions are configured in its selected profile;
+              // the Control Center Claude flag has no effect here.
+              auto_approve: 0,
+            });
+            db.updateStatus(sessionId, 'active');
+            if (project) {
+              try {
+                const mainPulse = pulse.getOrCreateMainPulse(project);
+                if (mainPulse) db.addPulseMember(mainPulse.id, sessionId);
+              } catch { /* non-critical project integration */ }
+            }
+            const session = db.getSession(sessionId);
+            if (session) broadcastSessionUpdate(session);
+            return { success: true, tmux_target: tmuxTarget, label, session_id: sessionId };
+          } catch (err) {
+            if (tmuxTarget) {
+              try { killLocalTerminal(tmuxTarget); } catch { /* pane may already be gone */ }
+            }
+            // The newly started service is ours, and there is no registered
+            // live session in this failed branch, so releasing it is safe. A
+            // durable paused row keeps the isolated conversation retryable.
+            if (readiness?.started) {
+              try { await localModelManager.stop(); } catch (stopErr) { fastify.log.error({ err: stopErr }, 'failed to release local GPU after launch failure'); }
+            }
+            db.updateStatus(sessionId, 'paused');
+            throw err;
+          }
+        });
+      }
+
       const tmuxTarget = ptyManager.createTmuxSession({
         label,
         cwd: cwd || process.env.HOME,
         initialPrompt: promptWithPulse,
-        cli_type: cli_type || 'claude',
+        cli_type: cli,
         reservedNames: db.getReservedTmuxTargets(),
         autocompact: autocompactWindow, // Claude only; undefined leaves the config default
       });
@@ -2045,7 +2213,7 @@ export async function buildServer(opts = {}) {
 
       const autoApproveDbVal = autoApprove === 'none' ? 0 : autoApprove === 'readonly' ? 2 : 1;
 
-      if ((cli_type || 'claude') === 'codex') {
+      if (cli === 'codex') {
         // Codex has no hook system — pre-register the session immediately
         const sessionId = `codex-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const sessionCwd = cwd || process.env.HOME;
@@ -2092,7 +2260,7 @@ export async function buildServer(opts = {}) {
       });
       return { success: true, tmux_target: tmuxTarget, label };
     } catch (err) {
-      return reply.status(500).send({ error: `Failed to create session: ${err.message}` });
+      return reply.status(err.statusCode || 500).send({ error: `Failed to create session: ${err.message}` });
     }
   });
 
@@ -2101,6 +2269,71 @@ export async function buildServer(opts = {}) {
   // SECURITY: Uses tmux load-buffer + paste-buffer to avoid shell injection.
   // The text never touches a shell interpreter.
   // ──────────────────────────────────────────────
+
+  fastify.get('/api/sessions/:id/scheduled-messages', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    return { messages: db.getScheduledMessages(session.session_id) };
+  });
+
+  fastify.post('/api/sessions/:id/scheduled-messages', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    if (session.status === 'stopped') return reply.status(400).send({ error: 'Session is stopped' });
+    if (!session.tmux_target) return reply.status(400).send({ error: 'No tmux target linked' });
+    const { text, sendAt, afterLimitReset } = request.body || {};
+    if (typeof text !== 'string' || !text.trim()) return reply.status(400).send({ error: 'Missing text' });
+    if (text.length > 1_000_000) return reply.status(400).send({ error: 'Text too large (max 1MB)' });
+    if ((sendAt != null) === (afterLimitReset === true)) {
+      return reply.status(400).send({ error: 'Provide exactly one of sendAt or afterLimitReset' });
+    }
+    let dueMs;
+    if (sendAt != null) {
+      if (typeof sendAt !== 'string') return reply.status(400).send({ error: 'sendAt must be an ISO date-time' });
+      dueMs = Date.parse(sendAt);
+    } else {
+      if (session.cli_type !== 'claude') {
+        return reply.status(400).send({ error: 'Limit-reset scheduling is only available for Claude sessions' });
+      }
+      // A concrete time is filled in when this session records its next
+      // rejected quota event. The sentinel keeps the durable row non-due.
+      dueMs = Date.parse('9999-12-31T23:59:59.999Z');
+    }
+    if (sendAt != null && (!Number.isFinite(dueMs) || dueMs <= Date.now())) {
+      return reply.status(400).send({ error: 'Scheduled time must be in the future' });
+    }
+    const message = db.createScheduledMessage({
+      session_id: session.session_id,
+      message: text.trim(),
+      scheduled_for: new Date(dueMs).toISOString(),
+      kind: 'manual',
+      after_limit_reset: afterLimitReset === true ? 1 : 0,
+    });
+    return reply.status(201).send(message);
+  });
+
+  fastify.delete('/api/sessions/:id/scheduled-messages/:messageId', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    const messageId = Number(request.params.messageId);
+    if (!Number.isInteger(messageId)) return reply.status(400).send({ error: 'Invalid message id' });
+    const result = db.cancelScheduledMessage(session.session_id, messageId);
+    if (!result.changes) return reply.status(404).send({ error: 'Pending scheduled message not found' });
+    return { ok: true };
+  });
+
+  fastify.get('/api/settings/continuation', async () => ({
+    message: db.getSetting('default_continuation_message') || 'Continue from where you left off. First check for interrupted agents, jobs, and partial edits, then resume incomplete work without duplicating completed work.',
+  }));
+
+  fastify.put('/api/settings/continuation', async (request, reply) => {
+    const message = request.body?.message;
+    if (typeof message !== 'string' || !message.trim()) return reply.status(400).send({ error: 'Message cannot be empty' });
+    if (message.length > 10_000) return reply.status(400).send({ error: 'Message is too long (max 10,000 characters)' });
+    db.setSetting('default_continuation_message', message.trim());
+    db.updatePendingAutoMessageText(message.trim());
+    return { message: message.trim() };
+  });
 
   // ──────────────────────────────────────────────
   // Attachments
@@ -2225,8 +2458,12 @@ export async function buildServer(opts = {}) {
 
   fastify.post('/api/sessions/:id/input', async (request, reply) => {
     const session = db.getSession(request.params.id);
-    if (!session?.tmux_target) return reply.status(400).send({ error: 'No tmux target linked' });
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
     if (session.status === 'stopped') return reply.status(400).send({ error: 'Session is stopped' });
+    if (session.status === 'paused' || session.status === 'pausing') {
+      return reply.status(409).send({ error: 'Local GPU is paused; resume the session before sending input' });
+    }
+    if (!session.tmux_target) return reply.status(400).send({ error: 'No tmux target linked' });
     const { text } = request.body || {};
     if (!text) return reply.status(400).send({ error: 'Missing text' });
     if (typeof text !== 'string' || text.length > 1_000_000) {
@@ -2234,21 +2471,112 @@ export async function buildServer(opts = {}) {
     }
 
     try {
-      const target = ptyManager.exactTarget(session.tmux_target);
-
-      if (session.cli_type === 'codex') {
-        await sendCodexLine(target, text);
-      } else {
-        // Claude/Gemini: use load-buffer + paste-buffer (handles large text, preserves newlines).
-        // Unique named buffer avoids race conditions between concurrent requests.
-        const buf = `cc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        execFileSync('tmux', ['load-buffer', '-b', buf, '-'], { input: text, timeout: 10_000 });
-        execFileSync('tmux', ['paste-buffer', '-t', target, '-b', buf, '-d'], { timeout: 10_000 });
-        execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 10_000 });
-      }
+      await deliverSessionInput(session, text);
       return { success: true };
     } catch (err) {
       return reply.status(500).send({ error: err.message });
+    }
+  });
+
+  // ──────────────────────────────────────────────
+  // REST: Managed local OpenCode GPU lifecycle
+  // ──────────────────────────────────────────────
+
+  fastify.post('/api/sessions/:id/pause-local-model', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    try {
+      return await withLocalLifecycle(async () => {
+        const owner = db.getActiveLocalSession();
+        const decision = localPauseDecision({
+          session,
+          // The detailed status API below is authoritative; this preserves the
+          // decision helper's ownership/state validation without trusting the
+          // SQLite-history approximation as an idle signal.
+          turnState: 'idle',
+          activeOwnerId: owner?.session_id,
+        });
+        if (!decision.ok) {
+          const error = new Error(decision.error);
+          error.statusCode = 409;
+          throw error;
+        }
+        if (!db.beginLocalPause(session.session_id).changes) {
+          const error = new Error('This local session is no longer active');
+          error.statusCode = 409;
+          throw error;
+        }
+        let stopAttempted = false;
+        try {
+          const first = await localModelManager.pauseReadiness(session.cwd);
+          if (!first?.idle) {
+            const error = new Error(first?.reason || 'Unable to verify that the local session is idle');
+            error.statusCode = 409;
+            throw error;
+          }
+          // Tool-call loops can briefly report idle between steps. Require two
+          // independent observations before touching a GPU process.
+          await new Promise(resolve => setTimeout(resolve, 300));
+          const second = await localModelManager.pauseReadiness(session.cwd);
+          if (!second?.idle) {
+            const error = new Error(second?.reason || 'The local session resumed work before it could be paused');
+            error.statusCode = 409;
+            throw error;
+          }
+          if (session.tmux_target) {
+            await exitLocalTerminal(session.tmux_target);
+            if (typeof localModelManager.waitForOpenCodeExit === 'function') {
+              await localModelManager.waitForOpenCodeExit();
+            }
+          }
+          stopAttempted = true;
+          await localModelManager.stop();
+          // The TUI has exited cleanly above; make sure its shell tmux session
+          // does not linger and receive keystrokes after GPU release.
+          if (session.tmux_target) {
+            try { killLocalTerminal(session.tmux_target); }
+            catch (err) { fastify.log.warn({ err, session_id: session.session_id }, 'local TUI was already gone while pausing'); }
+          }
+          db.pauseLocalSession(session.session_id);
+          const updated = db.getSession(session.session_id);
+          if (updated) broadcastSessionUpdate(updated);
+          return { success: true, session: updated };
+        } catch (err) {
+          // Before systemctl stop is attempted the safe failure mode is to
+          // reopen input. Afterwards service state may be uncertain, so retain
+          // the durable GPU owner instead of letting another launch race it.
+          if (!stopAttempted) {
+            db.updateStatus(session.session_id, 'active');
+            const restored = db.getSession(session.session_id);
+            if (restored) broadcastSessionUpdate(restored);
+          }
+          throw err;
+        }
+      });
+    } catch (err) {
+      return reply.status(err.statusCode || 500).send({ error: err.message });
+    }
+  });
+
+  fastify.post('/api/sessions/:id/resume-local-model', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    try {
+      return await withLocalLifecycle(async () => {
+        const decision = localResumeDecision({
+          session,
+          activeOwnerId: db.getActiveLocalSession()?.session_id,
+        });
+        if (!decision.ok) {
+          const error = new Error(decision.error);
+          error.statusCode = 409;
+          throw error;
+        }
+        const { tmuxTarget, session: revived } = await reviveLocalOpenCode(session);
+        return { success: true, tmux_target: tmuxTarget, session: revived };
+      });
+    } catch (err) {
+      return reply.status(err.statusCode || 500).send({ error: err.message });
     }
   });
 
@@ -2259,6 +2587,25 @@ export async function buildServer(opts = {}) {
   fastify.post('/api/sessions/:id/kill', async (request, reply) => {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
+
+    // Kill is deliberately forceful for local sessions: unlike Pause it may
+    // interrupt a turn, but it must still release the model service rather
+    // than leaving the GPU allocated behind a closed card.
+    if (session.cli_type === 'opencode' && ['starting', 'active', 'pausing'].includes(session.status)) {
+      try {
+        await withLocalLifecycle(async () => {
+          const owner = db.getManagedLocalOwner();
+          if (owner && owner.session_id !== session.session_id) {
+            const error = new Error('Another local session owns the GPU');
+            error.statusCode = 409;
+            throw error;
+          }
+          await localModelManager.stop();
+        });
+      } catch (err) {
+        return reply.status(err.statusCode || 500).send({ error: `Failed to release local GPU: ${err.message}` });
+      }
+    }
 
     // A stopped session's tmux name may already belong to a newer session —
     // never touch tmux for it; just make sure the row is marked stopped.
@@ -2294,6 +2641,18 @@ export async function buildServer(opts = {}) {
 
     const { interruptedAt, plan } = currentResumePlan(session);
     if (!plan.resumable) return reply.status(409).send({ error: `Cannot resume: ${plan.reason}` });
+
+    if (plan.cli_type === 'opencode') {
+      try {
+        return await withLocalLifecycle(async () => {
+          const { tmuxTarget } = await reviveLocalOpenCode(session);
+          db.insertEvent({ session_id: session.session_id, event: RESUMED_EVENT });
+          return { success: true, tmux_target: tmuxTarget, session_id: session.session_id, resumed_from: null };
+        });
+      } catch (err) {
+        return reply.status(err.statusCode || 500).send({ error: `Failed to resume session: ${err.message}` });
+      }
+    }
 
     // What the agent is told the moment it is back, so it does not carry on
     // from a half-finished step as though nothing had happened.
@@ -2350,6 +2709,7 @@ export async function buildServer(opts = {}) {
         label: session.label,
         project: session.project || undefined,
         autoApproveDbVal: session.auto_approve ?? 1,
+        autoContinue: session.auto_continue ?? 0,
         initialPrompt: notice,
         cwd,
         resumedFrom: session.session_id,
@@ -2600,6 +2960,7 @@ export async function buildServer(opts = {}) {
     aiSummaryEnabled: config.aiSummaryEnabled,
     codexCompactAt: config.codexCompactAt,
     claudeAutocompact: config.claudeAutocompact,
+    localModelEnabled,
   }));
 
   // Plan usage: how much of each window both CLIs have consumed. Codex records
@@ -4034,6 +4395,103 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
     try { pollCodexPrompts(); } catch (err) { fastify.log.debug({ err }, 'codex prompt poll failed'); }
   }, 2_000);
   codexPromptTimer.unref();
+
+  // Durable message scheduler and Claude limit-reset continuation. Discovery
+  // and delivery share one non-overlapping tick so a slow tmux paste cannot be
+  // claimed twice by adjacent timer callbacks.
+  let schedulerRunning = false;
+  async function runMessageScheduler(now = Date.now()) {
+    if (schedulerRunning) return;
+    schedulerRunning = true;
+    try {
+      const continuation = db.getSetting('default_continuation_message') || 'Continue from where you left off. First check for interrupted agents, jobs, and partial edits, then resume incomplete work without duplicating completed work.';
+      for (const session of db.getAutoContinueSessions()) {
+        if (session.parent_session_id) continue;
+        const limit = limits.readClaudeLimitFromTranscript(session.transcript);
+        if (!limit?.detectedAt) continue; // cannot safely tell whether work resumed after it
+        const plan = autoContinuationPlan({ limit, now });
+        if (!plan) continue;
+        const row = db.createScheduledMessage({
+          session_id: session.session_id,
+          message: continuation,
+          scheduled_for: plan.scheduledFor,
+          kind: 'limit_reset',
+          dedupe_key: `${session.session_id}:${plan.dedupeKey}`,
+          triggered_at: limit.detectedAt,
+        });
+        if (row?.status === 'pending') db.cancelOtherAutoScheduledMessages(session.session_id, row.id);
+      }
+
+      // Bind one-shot user-authored "after reset" messages once Claude has
+      // supplied the reset timestamp. These do not depend on the automatic
+      // continuation toggle and keep their user-authored text.
+      for (const message of db.getAwaitingLimitResetMessages()) {
+        const session = db.getSession(message.session_id);
+        const limit = limits.readClaudeLimitFromTranscript(session?.transcript);
+        if (!limit?.detectedAt) continue;
+        let plan = autoContinuationPlan({ limit, now });
+        // If the service was offline across the reset, an instruction that was
+        // already waiting should become due immediately on restart. Do not use
+        // an older rejection for a message the user scheduled only afterward.
+        const createdAt = message.created_at?.includes('T')
+          ? message.created_at
+          : `${String(message.created_at || '').replace(' ', 'T')}Z`;
+        const createdMs = Date.parse(createdAt);
+        if (!plan && Number.isFinite(createdMs) && Date.parse(limit.detectedAt) >= createdMs) {
+          plan = autoContinuationPlan({ limit, now: 0 });
+        }
+        if (!plan) continue;
+        db.bindScheduledMessageToLimitReset(message.id, plan.scheduledFor, limit.detectedAt);
+      }
+
+      for (const message of db.getDueScheduledMessages(new Date(now).toISOString())) {
+        const current = db.getSession(message.session_id);
+        // A scheduled prompt must never become an answer to a permission
+        // dialog. Keep it pending and try again after the dialog clears.
+        if (current?.status === 'waiting_permission' || current?.status === 'paused' || current?.status === 'pausing' || current?.status === 'starting') continue;
+        if (message.kind === 'limit_reset') {
+          if (!current || current.auto_continue !== 1 ||
+              (message.triggered_at && limits.hasClaudeActivityAfter(current.transcript, message.triggered_at))) {
+            db.cancelScheduledMessage(message.session_id, message.id);
+            continue;
+          }
+        }
+        if (!db.claimScheduledMessage(message.id)) continue;
+        try {
+          const session = current || db.getSession(message.session_id);
+          if (!session) throw new Error('Session no longer exists');
+          await deliverSessionInput(session, message.message);
+          db.markScheduledMessageSent(message.id);
+          fastify.log.info({ session_id: session.session_id, scheduled_message_id: message.id, kind: message.kind }, 'sent scheduled message');
+        } catch (err) {
+          db.markScheduledMessageFailed(message.id, err.message);
+          const session = db.getSession(message.session_id);
+          const label = session?.label || message.session_id.slice(0, 12);
+          sendPushNotification(
+            `Scheduled message failed — ${label}`,
+            err.message,
+            `scheduled-failed-${message.id}`,
+            `/?session=${encodeURIComponent(message.session_id)}`,
+          ).catch(() => {});
+        }
+      }
+    } finally {
+      schedulerRunning = false;
+    }
+  }
+  fastify.decorate('runMessageScheduler', runMessageScheduler);
+  const schedulerTimer = setInterval(() => {
+    runMessageScheduler().catch(err => fastify.log.warn({ err }, 'message scheduler failed'));
+  }, 5_000);
+  schedulerTimer.unref();
+  // Seed automatic jobs immediately on startup rather than waiting for the
+  // first interval; delivery itself remains guarded by scheduled_for.
+  runMessageScheduler().catch(err => fastify.log.warn({ err }, 'initial message scheduler scan failed'));
+  fastify.addHook('onClose', async () => clearInterval(schedulerTimer));
+
+  // Before exposing launch/resume routes, make an interrupted local lifecycle
+  // safe. A normal Control Center restart keeps an active, live tmux session.
+  await reconcileManagedLocalSessions();
 
   return fastify;
 }

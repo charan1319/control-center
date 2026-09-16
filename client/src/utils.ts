@@ -7,6 +7,9 @@ function parseDate(dateStr: string): Date {
 }
 
 export function getStatusClass(session: Session): StatusClass {
+  if (session.status === 'starting') return 'starting';
+  if (session.status === 'pausing') return 'pausing';
+  if (session.status === 'paused') return 'paused';
   if (session.status === 'waiting_permission') return 'waiting';
   if (session.status === 'stopped') return 'stopped';
   if (session.status === 'active') {
@@ -22,6 +25,9 @@ export function getStatusClass(session: Session): StatusClass {
 export function getStatusText(session: Session): string {
   const cls = getStatusClass(session);
   if (cls === 'waiting') return 'Waiting for permission';
+  if (cls === 'starting') return 'Starting local model';
+  if (cls === 'pausing') return 'Releasing GPU';
+  if (cls === 'paused') return 'GPU paused';
   if (cls === 'active') return `Active${session.last_heartbeat ? ' \u00b7 ' + timeAgo(session.last_heartbeat) : ''}`;
   if (cls === 'idle') return `Idle \u00b7 ${timeAgo(session.last_heartbeat!)}`;
   return `Stopped${session.updated_at ? ' \u00b7 ' + timeAgo(session.updated_at) : ''}`;

@@ -129,6 +129,53 @@ export function readLocalClaudeLimit(projectsDir = join(homedir(), '.claude', 'p
   };
 }
 
+// The newest limit rejection in one particular Claude session. Auto-continue
+// must use this rather than the account-wide fallback above: a limit reached
+// by one pane must never wake every opted-in pane.
+export function readClaudeLimitFromTranscript(path, maxBytes = 524288) {
+  const lines = tailLines(path, maxBytes);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"quotaLimits"')) continue;
+    let obj;
+    try { obj = JSON.parse(lines[i]); } catch { continue; }
+    const q = obj?.quotaLimits;
+    if (q?.status !== 'rejected' || !Number.isFinite(q.resetsAt)) continue;
+    return {
+      status: q.status,
+      rateLimitType: q.rateLimitType || null,
+      resetsAt: new Date(q.resetsAt * 1000).toISOString(),
+      detectedAt: obj.timestamp || null,
+    };
+  }
+  return null;
+}
+
+// True when the target session has genuinely moved on since a rejection. This
+// prevents an old reset job from interrupting work that the user already
+// resumed manually (or that Claude completed through an alternate allowance).
+export function hasClaudeActivityAfter(path, since, maxBytes = 2 * 1024 * 1024) {
+  const sinceMs = Date.parse(since || '');
+  if (!Number.isFinite(sinceMs)) return false;
+  for (const line of tailLines(path, maxBytes)) {
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    const at = Date.parse(obj?.timestamp || '');
+    if (!Number.isFinite(at) || at <= sinceMs) continue;
+    if (obj.quotaLimits) continue; // repeated synthetic rejection, not resumed work
+    if (obj.type === 'queue-operation' && obj.operation === 'enqueue' && typeof obj.content === 'string') {
+      if (!obj.content.trimStart().startsWith('<agent-message')) return true;
+      continue;
+    }
+    if (obj.type === 'user') {
+      if (obj.isMeta === true || obj.promptSource === 'system' || obj.sourceToolAssistantUUID) continue;
+      if (obj.origin?.kind === 'peer' || obj.origin?.kind === 'task-notification') continue;
+      return true;
+    }
+    if (obj.type === 'assistant' && obj.message?.model !== '<synthetic>') return true;
+  }
+  return false;
+}
+
 function tailLines(path, maxBytes) {
   try {
     const fd = openSync(path, 'r');

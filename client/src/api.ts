@@ -3,7 +3,7 @@ import type {
   Todo, PulseDocument, ProjectPreset, SessionTemplate,
   ServerInfo, VersionInfo, Stats, PlanLimits,
   Pulse, PulseEntry, TeamTemplate, TeamInstance,
-  SessionUsage, UsageSummary,
+  SessionUsage, UsageSummary, ScheduledMessage,
 } from './types';
 
 const BASE = '';
@@ -72,12 +72,22 @@ export const api = {
   // Sessions
   getSessions: () => fetchJson<Session[]>('/api/sessions'),
   getSession: (id: string) => fetchJson<Session>(`/api/sessions/${id}`),
-  patchSession: (id: string, data: Partial<Pick<Session, 'label' | 'tmux_target' | 'project' | 'pulse_enabled' | 'auto_approve' | 'compact_threshold'>>) =>
+  patchSession: (id: string, data: Partial<Pick<Session, 'label' | 'tmux_target' | 'project' | 'pulse_enabled' | 'auto_approve' | 'compact_threshold' | 'auto_continue'>>) =>
     patch<Session>(`/api/sessions/${id}`, data),
   launchSession: (data: { label?: string; cwd?: string; initialPrompt?: string; project?: string; cli_type?: string; autocompact?: number | 'auto'; compactAt?: number }) =>
-    post<{ success: boolean; tmux_target: string }>('/api/sessions/launch', data),
+    post<{ success: boolean; tmux_target: string }>('/api/sessions/launch', data, data.cli_type === 'opencode' ? 130_000 : undefined),
   sendInput: (id: string, text: string) =>
     post<{ ok: boolean }>(`/api/sessions/${id}/input`, { text }),
+  getScheduledMessages: (id: string) =>
+    fetchJson<{ messages: ScheduledMessage[] }>(`/api/sessions/${id}/scheduled-messages`),
+  scheduleMessage: (id: string, data: { text: string; sendAt?: string; afterLimitReset?: true }) =>
+    post<ScheduledMessage>(`/api/sessions/${id}/scheduled-messages`, data),
+  cancelScheduledMessage: (id: string, messageId: number) =>
+    del<{ ok: boolean }>(`/api/sessions/${id}/scheduled-messages/${messageId}`),
+  getContinuationSetting: () =>
+    fetchJson<{ message: string }>('/api/settings/continuation'),
+  setContinuationSetting: (message: string) =>
+    put<{ message: string }>('/api/settings/continuation', { message }),
   // Stores a file next to the session and returns the path to put in a message:
   // the agent opens it from disk, since the tmux pane can only carry text.
   uploadAttachment: async (id: string, file: File): Promise<{ path: string; name: string; size: number }> => {
@@ -97,6 +107,10 @@ export const api = {
   // Starts the killed session's conversation again in a new pane.
   resumeSession: (id: string) =>
     post<{ success: boolean; tmux_target: string; session_id?: string; resumed_from: string | null }>(`/api/sessions/${id}/resume`),
+  pauseLocalModel: (id: string) =>
+    post<{ success: boolean; session: Session }>(`/api/sessions/${id}/pause-local-model`, undefined, 30_000),
+  resumeLocalModel: (id: string) =>
+    post<{ success: boolean; tmux_target: string; session: Session }>(`/api/sessions/${id}/resume-local-model`, undefined, 130_000),
   grantPermission: (id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${id}/grant-permission`),
   getPreview: (id: string) =>

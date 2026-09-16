@@ -33,6 +33,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   const [snapshotOpen, setSnapshotOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
 
   const sessionPulses = pulseMemberships.filter(m => m.session_id === session.session_id);
   const mainPulse = sessionPulses.find(m => m.is_main);
@@ -41,6 +42,10 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   const statusClass = getStatusClass(session);
   const statusText = getStatusText(session);
   const isStopped = session.status === 'stopped';
+  const isLocal = session.cli_type === 'opencode';
+  const isPaused = session.status === 'paused';
+  const isTransitioning = session.status === 'starting' || session.status === 'pausing';
+  const canInteract = !isStopped && !isPaused && !isTransitioning;
   const label = session.label || session.session_id.slice(0, 12);
   const age = session.created_at ? timeAgo(session.created_at) : '';
   const toolCount = session.tool_count || 0;
@@ -58,16 +63,16 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
     refreshInterval: 20000,
     // No transcript yet (e.g. a Codex session still in discovery): there is
     // nothing to preview, and the request would 404.
-    enabled: !isStopped && !!session.transcript,
+    enabled: canInteract && !!session.transcript,
   });
   const { data: summaryData, settled: summarySettled } = useApi(fetchSummary, {
     refreshInterval: 90000,
-    enabled: serverInfo.aiSummaryEnabled && !isStopped,
+    enabled: serverInfo.aiSummaryEnabled && canInteract,
   });
 
   const preview = previewData?.text || '';
   const summary = summaryData?.summary || '';
-  const isActive = !isStopped;
+  const isActive = canInteract;
   // Shimmer only while the first request is in flight; a null answer is a real answer
   const showPreviewShimmer = isActive && !preview && !previewSettled && !!session.transcript;
   const showSummaryShimmer = isActive && !summary && !summarySettled && serverInfo.aiSummaryEnabled;
@@ -123,6 +128,24 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
     }
   }, [session.session_id, showToast]);
 
+  const handleLocalLifecycle = useCallback(async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setLocalBusy(true);
+    try {
+      if (isPaused) {
+        await api.resumeLocalModel(session.session_id);
+        showToast('Starting local model and restoring OpenCode…', 'success');
+      } else {
+        await api.pauseLocalModel(session.session_id);
+        showToast('GPU released; resume this session when you need it', 'success');
+      }
+    } catch (err) {
+      showToast(`Failed to ${isPaused ? 'resume' : 'pause'} GPU: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setLocalBusy(false);
+    }
+  }, [isPaused, session.session_id, showToast]);
+
   const handleEdit = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
     setEditOpen(true);
@@ -168,7 +191,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
     }
   }, [session.session_id, showToast]);
 
-  const canAcceptDrop = !isStopped && !!session.tmux_target;
+  const canAcceptDrop = canInteract && !!session.tmux_target;
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     if (!canAcceptDrop || !e.dataTransfer.types.includes('application/x-todo')) return;
@@ -231,6 +254,9 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
         )}
         {session.cli_type === 'codex' && (
           <span className="cli-badge cli-badge-codex" title="Codex CLI">X</span>
+        )}
+        {isLocal && (
+          <span className="cli-badge cli-badge-opencode" title="Managed local OpenCode">O</span>
         )}
         {age && <span className="card-age">{age}</span>}
       </div>
@@ -306,7 +332,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
             Codex approval policy is set at launch
           </span>
         )}
-        {!isStopped && (
+        {!isStopped && !isLocal && !isPaused && !isTransitioning && (
           <select
             className="card-auto-approve"
             value={session.auto_approve}
@@ -320,7 +346,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
             <option value={1}>Full auto</option>
           </select>
         )}
-        {!session.tmux_target && (
+        {!session.tmux_target && !isLocal && (
           <button className="btn-link-tmux" onClick={handleLinkTmux}>
             Link tmux
           </button>
@@ -338,17 +364,22 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
             {resuming ? 'Resuming…' : 'Resume'}
           </button>
         )}
+        {isLocal && !isStopped && (
+          <button className="btn-resume" onClick={handleLocalLifecycle} disabled={localBusy || isTransitioning}>
+            {localBusy || isTransitioning ? (isPaused ? 'Starting…' : 'Pausing…') : (isPaused ? 'Resume GPU' : 'Pause GPU')}
+          </button>
+        )}
         {isStopped && session.snapshot_hash && (
           <button className="btn-revert" onClick={handleRevert}>
             Revert
           </button>
         )}
-        {!isStopped && sessionPulses.length > 0 && (
+        {canInteract && sessionPulses.length > 0 && (
           <button className="btn-brief" onClick={handleBrief} title="Trigger briefing from main pulse">
             Brief
           </button>
         )}
-        {!isStopped && sessionPulses.length > 0 && (
+        {canInteract && sessionPulses.length > 0 && (
           <button className="btn-sync" onClick={handleSync} title="Sync pulse context to session">
             Sync
           </button>

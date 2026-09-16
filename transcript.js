@@ -91,8 +91,26 @@ function summarizeToolInput(toolName, input) {
  * Detect system-injected content masquerading as user messages.
  * Returns a system entry object if matched, or null for real user input.
  */
-function classifySystemInjection(text, timestamp) {
+export function classifySystemInjection(text, timestamp, record = null) {
   const trimmed = text.trim();
+
+  // Claude Code's peer/subagent hand-backs are deliberately stored as a
+  // top-level `user` record because they are fed back into the model. They are
+  // not user-authored, however: current releases mark them with both
+  // promptSource:"system" and origin.kind:"peer" (and usually isMeta:true).
+  // Trust the structured provenance rather than a display-text prefix, which
+  // also keeps future wording changes from turning model output into a user
+  // bubble.
+  if (record?.origin?.kind === 'peer') {
+    const from = record.origin.from || record.origin.senderTaskId || 'another agent';
+    return {
+      type: 'system',
+      subtype: 'agent_message',
+      content: `Message from ${from}`,
+      detail: typeof record.origin.body === 'string' ? record.origin.body.trim() : trimmed,
+      timestamp,
+    };
+  }
 
   // Task/subagent notifications: <task-notification>...<summary>X</summary>...<result>Y</result>...</task-notification>
   if (trimmed.startsWith('<task-notification>')) {
@@ -135,7 +153,90 @@ function classifySystemInjection(text, timestamp) {
     return { type: 'system', subtype: 'local_command', content: '', timestamp };
   }
 
+  // Other metadata prompts belong to Claude Code itself. Keep them visibly
+  // separate from human input; isSidechain records are internal branches and
+  // are filtered before this classifier is called.
+  if (record?.isMeta === true || record?.promptSource === 'system') {
+    return {
+      type: 'system', subtype: 'meta', content: 'Claude Code notice',
+      detail: trimmed, timestamp,
+    };
+  }
+
   return null;
+}
+
+/** Parse Claude JSONL objects into frontend transcript entries. */
+export function parseClaudeEntries(parsedLines) {
+  const entries = [];
+  for (const obj of parsedLines) {
+    // Sidechains are hidden model-internal branches. Their prompts can carry a
+    // user role for API compatibility, but were not typed by the user.
+    if (obj.isSidechain === true) continue;
+    const timestamp = obj.timestamp || undefined;
+
+    if (obj.type === 'user') {
+      const content = obj.message?.content;
+      if (Array.isArray(content)) {
+        const textParts = [];
+        for (const block of content) {
+          if (block.type === 'tool_result') {
+            const rawContent = block.content;
+            let text = '';
+            if (typeof rawContent === 'string') text = rawContent;
+            else if (Array.isArray(rawContent)) text = rawContent.map(x => x.text || '').join(' ');
+            entries.push({
+              type: 'tool_result', content: text.slice(0, 500),
+              is_error: block.is_error || false, timestamp,
+            });
+          } else if (block.type === 'text') {
+            textParts.push(block.text || '');
+          }
+        }
+        const userText = textParts.join('\n');
+        if (userText) {
+          const systemEntry = classifySystemInjection(userText, timestamp, obj);
+          entries.push(systemEntry || { type: 'user', content: userText, timestamp });
+        }
+      } else if (typeof content === 'string' && content) {
+        const systemEntry = classifySystemInjection(content, timestamp, obj);
+        entries.push(systemEntry || { type: 'user', content, timestamp });
+      }
+    } else if (obj.type === 'assistant') {
+      const content = obj.message?.content;
+      if (!Array.isArray(content)) continue;
+      const stopReason = obj.message?.stop_reason || undefined;
+      for (const block of content) {
+        if (block.type === 'thinking') {
+          entries.push({ type: 'thinking', content: block.thinking || '', timestamp, stop_reason: stopReason });
+        } else if (block.type === 'text') {
+          entries.push({ type: 'assistant', content: block.text || '', timestamp, stop_reason: stopReason });
+        } else if (block.type === 'tool_use') {
+          const summary = summarizeToolInput(block.name, block.input);
+          entries.push({
+            type: 'tool_use', content: summary, tool_name: block.name || '',
+            tool_input_summary: summary,
+            tool_input_full: typeof block.input === 'string' ? block.input : JSON.stringify(block.input, null, 2),
+            timestamp, stop_reason: stopReason,
+          });
+        }
+      }
+    } else if (obj.type === 'tool_result') {
+      const rawContent = obj.content;
+      let text = '';
+      if (typeof rawContent === 'string') text = rawContent;
+      else if (Array.isArray(rawContent)) text = rawContent.map(x => x.text || '').join(' ');
+      entries.push({ type: 'tool_result', content: text.slice(0, 500), is_error: obj.is_error || false, timestamp });
+    } else if (obj.type === 'queue-operation' && obj.operation === 'enqueue' && obj.content) {
+      // Peer hand-backs are first queued as a bare <agent-message>, then
+      // materialized as a provenance-rich origin.kind=peer record. Rendering
+      // this transport copy would both duplicate the notice and mislabel it.
+      if (obj.content.trimStart().startsWith('<agent-message')) continue;
+      const systemEntry = classifySystemInjection(obj.content, timestamp, obj);
+      entries.push(systemEntry || { type: 'user', content: obj.content, timestamp });
+    }
+  }
+  return entries;
 }
 
 /**
@@ -302,92 +403,7 @@ export function readTranscriptStructured(filePath, maxBytes = 65536) {
         return parseCodexEntries(parsedLines);
       }
 
-      for (const obj of parsedLines) {
-        const timestamp = obj.timestamp || undefined;
-
-        if (obj.type === 'user') {
-          const content = obj.message?.content;
-          if (Array.isArray(content)) {
-            // Extract tool_result blocks (new format: tool_result inside user messages)
-            const textParts = [];
-            for (const block of content) {
-              if (block.type === 'tool_result') {
-                const rawContent = block.content;
-                let text = '';
-                if (typeof rawContent === 'string') {
-                  text = rawContent;
-                } else if (Array.isArray(rawContent)) {
-                  text = rawContent.map(x => x.text || '').join(' ');
-                }
-                entries.push({
-                  type: 'tool_result',
-                  content: text.slice(0, 500),
-                  is_error: block.is_error || false,
-                  timestamp,
-                });
-              } else if (block.type === 'text') {
-                textParts.push(block.text || '');
-              }
-            }
-            const userText = textParts.join('\n');
-            if (userText) {
-              const systemEntry = classifySystemInjection(userText, timestamp);
-              if (systemEntry) entries.push(systemEntry);
-              else entries.push({ type: 'user', content: userText, timestamp });
-            }
-          } else if (typeof content === 'string') {
-            if (content) {
-              const systemEntry = classifySystemInjection(content, timestamp);
-              if (systemEntry) entries.push(systemEntry);
-              else entries.push({ type: 'user', content, timestamp });
-            }
-          }
-
-        } else if (obj.type === 'assistant') {
-          const content = obj.message?.content;
-          if (!Array.isArray(content)) continue;
-          const stopReason = obj.message?.stop_reason || undefined;
-          for (const block of content) {
-            if (block.type === 'thinking') {
-              entries.push({ type: 'thinking', content: block.thinking || '', timestamp, stop_reason: stopReason });
-            } else if (block.type === 'text') {
-              entries.push({ type: 'assistant', content: block.text || '', timestamp, stop_reason: stopReason });
-            } else if (block.type === 'tool_use') {
-              entries.push({
-                type: 'tool_use',
-                content: summarizeToolInput(block.name, block.input),
-                tool_name: block.name || '',
-                tool_input_summary: summarizeToolInput(block.name, block.input),
-                tool_input_full: typeof block.input === 'string' ? block.input : JSON.stringify(block.input, null, 2),
-                timestamp,
-                stop_reason: stopReason,
-              });
-            }
-          }
-
-        } else if (obj.type === 'tool_result') {
-          // Legacy format: top-level tool_result entries
-          const rawContent = obj.content;
-          let text = '';
-          if (typeof rawContent === 'string') {
-            text = rawContent;
-          } else if (Array.isArray(rawContent)) {
-            text = rawContent.map(x => x.text || '').join(' ');
-          }
-          entries.push({
-            type: 'tool_result',
-            content: text.slice(0, 500),
-            is_error: obj.is_error || false,
-            timestamp,
-          });
-
-        } else if (obj.type === 'queue-operation' && obj.operation === 'enqueue' && obj.content) {
-          // Message queued while Claude was busy — treat as user input (unless system-injected)
-          const systemEntry = classifySystemInjection(obj.content, timestamp);
-          if (systemEntry) entries.push(systemEntry);
-          else entries.push({ type: 'user', content: obj.content, timestamp });
-        }
-      }
+      entries.push(...parseClaudeEntries(parsedLines));
     } finally {
       closeSync(fd);
     }

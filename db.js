@@ -71,6 +71,13 @@ try { db.exec("ALTER TABLE sessions ADD COLUMN compact_threshold INTEGER DEFAULT
 // session, so without this the dead session and its continuation are two
 // unrelated cards on the dashboard.
 try { db.exec("ALTER TABLE sessions ADD COLUMN resumed_from TEXT DEFAULT NULL"); } catch { /* already exists */ }
+// Per-session opt-in: continue automatically when this Claude session's own
+// transcript records that its usage window was exhausted.
+try { db.exec("ALTER TABLE sessions ADD COLUMN auto_continue INTEGER DEFAULT 0"); } catch { /* already exists */ }
+// OpenCode's conversation lives in an isolated on-disk XDG state directory.
+// This path lets a paused or host-interrupted local session resume its own
+// history without guessing among other OpenCode sessions.
+try { db.exec("ALTER TABLE sessions ADD COLUMN local_session_dir TEXT DEFAULT NULL"); } catch { /* already exists */ }
 
 db.exec(`
 
@@ -95,6 +102,12 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
   CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
   CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
+  -- The local llama.cpp service has one slot. Persisting its single owner
+  -- makes simultaneous launch/resume requests safe even across server workers.
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_one_managed_local_gpu_owner
+    ON sessions(cli_type)
+    WHERE cli_type='opencode' AND parent_session_id IS NULL
+      AND status IN ('starting', 'active', 'pausing');
 
   CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint    TEXT PRIMARY KEY,
@@ -119,6 +132,44 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_file_edits_session ON file_edits(session_id);
   CREATE INDEX IF NOT EXISTS idx_file_edits_path ON file_edits(file_path);
 `);
+
+// Durable delayed delivery. A server restart must not lose a message that was
+// waiting for a usage window to reset.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS scheduled_messages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    message       TEXT NOT NULL,
+    scheduled_for TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'manual' CHECK(kind IN ('manual','limit_reset')),
+    dedupe_key    TEXT UNIQUE,
+    triggered_at  TEXT,
+    after_limit_reset INTEGER DEFAULT 0,
+    status        TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed','cancelled')),
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    last_error    TEXT,
+    created_at    TEXT DEFAULT (datetime('now')),
+    sent_at       TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_messages(status, scheduled_for);
+
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT DEFAULT (datetime('now'))
+  );
+  INSERT OR IGNORE INTO app_settings (key, value)
+    VALUES ('default_continuation_message', 'Continue from where you left off. First check for interrupted agents, jobs, and partial edits, then resume incomplete work without duplicating completed work.');
+`);
+try { db.exec("ALTER TABLE scheduled_messages ADD COLUMN triggered_at TEXT"); } catch { /* already exists */ }
+// One-shot user-authored messages can wait for Claude to report the next
+// usage-limit reset before their concrete delivery time is known.
+try { db.exec("ALTER TABLE scheduled_messages ADD COLUMN after_limit_reset INTEGER DEFAULT 0"); } catch { /* already exists */ }
+// A crash between tmux delivery and the final DB update is ambiguous. Do not
+// replay and risk sending the same instruction twice; surface it as failed.
+db.prepare(`UPDATE scheduled_messages SET status='failed',
+  last_error='Server stopped during delivery; not retried to avoid a duplicate.'
+  WHERE status='sending'`).run();
 
 // ── Todos table ─────────────────────────────────
 db.exec(`
@@ -257,6 +308,7 @@ const stmts = {
       auto_approve = COALESCE(@auto_approve, auto_approve),
       pulse_enabled = COALESCE(@pulse_enabled, pulse_enabled),
       compact_threshold = COALESCE(@compact_threshold, compact_threshold),
+      auto_continue = COALESCE(@auto_continue, auto_continue),
       resumed_from = COALESCE(@resumed_from, resumed_from),
       updated_at = datetime('now')
     WHERE session_id = @session_id
@@ -341,6 +393,61 @@ const stmts = {
     WHERE s.status IN ('active', 'waiting_permission')
   `),
 
+  getActiveLocalSession: db.prepare(`
+    SELECT * FROM sessions
+    WHERE cli_type='opencode' AND status='active' AND parent_session_id IS NULL
+    ORDER BY updated_at DESC LIMIT 1
+  `),
+
+  getManagedLocalOwner: db.prepare(`
+    SELECT * FROM sessions
+    WHERE cli_type='opencode' AND parent_session_id IS NULL
+      AND status IN ('starting', 'active', 'pausing')
+    ORDER BY updated_at DESC LIMIT 1
+  `),
+
+  getManagedLocalOwners: db.prepare(`
+    SELECT * FROM sessions
+    WHERE cli_type='opencode' AND parent_session_id IS NULL
+      AND status IN ('starting', 'active', 'pausing')
+    ORDER BY updated_at DESC
+  `),
+
+  claimLocalSession: db.prepare(`
+    INSERT INTO sessions (
+      session_id, cwd, model, transcript, tmux_target, status, label, project,
+      auto_approve, cli_type, local_session_dir
+    ) VALUES (
+      @session_id, @cwd, 'local', NULL, NULL, 'starting', @label, @project,
+      0, 'opencode', @local_session_dir
+    )
+  `),
+
+  claimLocalSessionResume: db.prepare(`
+    UPDATE sessions SET status='starting', updated_at=datetime('now')
+    WHERE session_id=@session_id AND cli_type='opencode'
+      AND status IN ('paused', 'stopped')
+  `),
+
+  setLocalSessionDir: db.prepare(`
+    UPDATE sessions SET local_session_dir=@local_session_dir, updated_at=datetime('now')
+    WHERE session_id=@session_id AND cli_type='opencode'
+  `),
+
+  // A paused local session has no TUI attached: killing it before stopping
+  // llama.cpp prevents a stale client from later sending a prompt into a GPU
+  // workload the dashboard calls paused. Clear its target in the same durable
+  // write so it no longer reserves a future tmux session name.
+  pauseLocalSession: db.prepare(`
+    UPDATE sessions SET status='paused', tmux_target=NULL, updated_at=datetime('now')
+    WHERE session_id=@session_id AND cli_type='opencode' AND status IN ('starting', 'active', 'pausing')
+  `),
+
+  beginLocalPause: db.prepare(`
+    UPDATE sessions SET status='pausing', updated_at=datetime('now')
+    WHERE session_id=@session_id AND cli_type='opencode' AND status='active'
+  `),
+
   // tmux names still claimed by non-stopped sessions — a new session must not
   // reuse one, or the old session's dashboard card would attach to the new
   // session's terminal (and Kill on the old card would kill the new session).
@@ -365,7 +472,7 @@ const stmts = {
     `SELECT fe.file_path, GROUP_CONCAT(DISTINCT fe.session_id) as session_ids
      FROM file_edits fe
      JOIN sessions s ON s.session_id = fe.session_id
-     WHERE s.status != 'stopped'
+     WHERE s.status IN ('active', 'waiting_permission')
        AND s.project = @project
        AND fe.edited_at > datetime('now', '-30 minutes')
      GROUP BY fe.file_path
@@ -678,7 +785,7 @@ export function getTopSessionsByCost(sinceIso, limit = 15) {
   `).all({ since: sinceIso, limit });
 }
 
-export function updateSession(session_id, { label, tmux_target, project, auto_approve, pulse_enabled, compact_threshold, resumed_from }) {
+export function updateSession(session_id, { label, tmux_target, project, auto_approve, pulse_enabled, compact_threshold, auto_continue, resumed_from }) {
   return stmts.updateSession.run({
     session_id,
     label: label ?? null,
@@ -687,9 +794,121 @@ export function updateSession(session_id, { label, tmux_target, project, auto_ap
     auto_approve: auto_approve ?? null,
     pulse_enabled: pulse_enabled ?? null,
     compact_threshold: compact_threshold ?? null,
+    auto_continue: auto_continue ?? null,
     resumed_from: resumed_from ?? null,
   });
 }
+export function setLocalSessionDir(session_id, local_session_dir) {
+  return stmts.setLocalSessionDir.run({ session_id, local_session_dir });
+}
+export function getActiveLocalSession() { return stmts.getActiveLocalSession.get(); }
+export function getManagedLocalOwner() { return stmts.getManagedLocalOwner.get(); }
+export function getManagedLocalOwners() { return stmts.getManagedLocalOwners.all(); }
+export function claimLocalSession(session) { return stmts.claimLocalSession.run(session); }
+export function claimLocalSessionResume(session_id) { return stmts.claimLocalSessionResume.run({ session_id }); }
+export function pauseLocalSession(session_id) { return stmts.pauseLocalSession.run({ session_id }); }
+export function beginLocalPause(session_id) { return stmts.beginLocalPause.run({ session_id }); }
+
+// ── Scheduled messages and app preferences ──────
+
+const scheduledStmts = {
+  insert: db.prepare(`
+    INSERT INTO scheduled_messages (session_id, message, scheduled_for, kind, dedupe_key, triggered_at, after_limit_reset)
+    VALUES (@session_id, @message, @scheduled_for, @kind, @dedupe_key, @triggered_at, @after_limit_reset)
+    ON CONFLICT(dedupe_key) DO UPDATE SET
+      message=excluded.message, scheduled_for=excluded.scheduled_for,
+      triggered_at=excluded.triggered_at, status='pending', attempts=0, last_error=NULL
+    WHERE scheduled_messages.status='cancelled' AND excluded.kind='limit_reset'
+  `),
+  get: db.prepare(`SELECT * FROM scheduled_messages WHERE id=@id`),
+  list: db.prepare(`
+    SELECT * FROM scheduled_messages WHERE session_id=@session_id
+    ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'sending' THEN 1 ELSE 2 END,
+             scheduled_for ASC, id DESC LIMIT 50
+  `),
+  due: db.prepare(`
+    SELECT * FROM scheduled_messages
+    WHERE status='pending' AND datetime(scheduled_for) <= datetime(@now)
+    ORDER BY scheduled_for ASC, id ASC LIMIT @limit
+  `),
+  awaitingLimitReset: db.prepare(`
+    SELECT sm.* FROM scheduled_messages sm
+    JOIN sessions s ON s.session_id=sm.session_id
+    WHERE sm.status='pending' AND sm.after_limit_reset=1 AND sm.triggered_at IS NULL
+      AND s.cli_type='claude' AND s.status!='stopped'
+      AND s.transcript IS NOT NULL AND s.transcript!=''
+    ORDER BY sm.id ASC
+  `),
+  bindLimitReset: db.prepare(`
+    UPDATE scheduled_messages
+    SET scheduled_for=@scheduled_for, triggered_at=@triggered_at
+    WHERE id=@id AND status='pending' AND after_limit_reset=1 AND triggered_at IS NULL
+  `),
+  claim: db.prepare(`
+    UPDATE scheduled_messages SET status='sending', attempts=attempts+1
+    WHERE id=@id AND status='pending'
+  `),
+  sent: db.prepare(`
+    UPDATE scheduled_messages SET status='sent', sent_at=datetime('now'), last_error=NULL
+    WHERE id=@id AND status='sending'
+  `),
+  failed: db.prepare(`
+    UPDATE scheduled_messages SET status='failed', last_error=@error
+    WHERE id=@id AND status='sending'
+  `),
+  cancel: db.prepare(`
+    UPDATE scheduled_messages SET status='cancelled'
+    WHERE id=@id AND session_id=@session_id AND status='pending'
+  `),
+  cancelAuto: db.prepare(`
+    UPDATE scheduled_messages SET status='cancelled'
+    WHERE session_id=@session_id AND kind='limit_reset' AND status='pending'
+  `),
+  cancelOtherAuto: db.prepare(`
+    UPDATE scheduled_messages SET status='cancelled'
+    WHERE session_id=@session_id AND kind='limit_reset' AND status='pending' AND id!=@keep_id
+  `),
+  autoSessions: db.prepare(`
+    SELECT * FROM sessions
+    WHERE auto_continue=1 AND cli_type='claude' AND status!='stopped'
+      AND transcript IS NOT NULL AND transcript!=''
+  `),
+  updatePendingAutoText: db.prepare(`
+    UPDATE scheduled_messages SET message=@message
+    WHERE kind='limit_reset' AND status='pending'
+  `),
+};
+
+export function createScheduledMessage({ session_id, message, scheduled_for, kind = 'manual', dedupe_key = null, triggered_at = null, after_limit_reset = 0 }) {
+  const result = scheduledStmts.insert.run({ session_id, message, scheduled_for, kind, dedupe_key, triggered_at, after_limit_reset });
+  if (dedupe_key) return db.prepare('SELECT * FROM scheduled_messages WHERE dedupe_key=?').get(dedupe_key);
+  return result.changes ? scheduledStmts.get.get({ id: Number(result.lastInsertRowid) }) : null;
+}
+export function getScheduledMessage(id) { return scheduledStmts.get.get({ id }); }
+export function getScheduledMessages(session_id) { return scheduledStmts.list.all({ session_id }); }
+export function getDueScheduledMessages(now, limit = 20) { return scheduledStmts.due.all({ now, limit }); }
+export function getAwaitingLimitResetMessages() { return scheduledStmts.awaitingLimitReset.all(); }
+export function bindScheduledMessageToLimitReset(id, scheduled_for, triggered_at) {
+  return scheduledStmts.bindLimitReset.run({ id, scheduled_for, triggered_at });
+}
+export function claimScheduledMessage(id) { return scheduledStmts.claim.run({ id }).changes === 1; }
+export function markScheduledMessageSent(id) { return scheduledStmts.sent.run({ id }); }
+export function markScheduledMessageFailed(id, error) { return scheduledStmts.failed.run({ id, error: String(error || 'delivery failed').slice(0, 500) }); }
+export function cancelScheduledMessage(session_id, id) { return scheduledStmts.cancel.run({ session_id, id }); }
+export function cancelAutoScheduledMessages(session_id) { return scheduledStmts.cancelAuto.run({ session_id }); }
+export function cancelOtherAutoScheduledMessages(session_id, keep_id) { return scheduledStmts.cancelOtherAuto.run({ session_id, keep_id }); }
+export function getAutoContinueSessions() { return scheduledStmts.autoSessions.all(); }
+export function updatePendingAutoMessageText(message) { return scheduledStmts.updatePendingAutoText.run({ message }); }
+
+const settingsStmts = {
+  get: db.prepare('SELECT value FROM app_settings WHERE key=@key'),
+  set: db.prepare(`
+    INSERT INTO app_settings (key, value) VALUES (@key, @value)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')
+  `),
+};
+export function getSetting(key) { return settingsStmts.get.get({ key })?.value ?? null; }
+export function setSetting(key, value) { return settingsStmts.set.run({ key, value }); }
 
 export function getSession(session_id) {
   return stmts.getSession.get({ session_id });

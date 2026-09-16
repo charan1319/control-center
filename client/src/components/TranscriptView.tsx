@@ -420,6 +420,27 @@ function renderEntry({ entry, result }: PairedEntry, index: number, sessionId: s
         );
       }
 
+      // Claude-to-Claude/subagent hand-back. It is model output injected into
+      // a user-role API record, not something the human typed.
+      if (subtype === 'agent_message' || subtype === 'meta') {
+        if (entry.detail) {
+          return (
+            <details key={index} className="tx-entry tx-system-details tx-system-agent">
+              <summary>
+                <span className="tx-system-summary-inner">
+                  <span className="tx-system-icon">{subtype === 'agent_message' ? '\u21aa' : '\u2139'}</span>
+                  <span className="tx-system-text">{safeString(entry.content)}</span>
+                </span>
+              </summary>
+              <div
+                className="tx-system-detail-body"
+                dangerouslySetInnerHTML={{ __html: formatAssistantHtml(safeString(entry.detail)) }}
+              />
+            </details>
+          );
+        }
+      }
+
       // Compact continuation — collapsible with summary detail
       if (subtype === 'compact') {
         if (entry.detail) {

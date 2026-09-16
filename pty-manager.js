@@ -397,11 +397,17 @@ function shellQuote(text) {
   return `'${String(text).replace(/'/g, "'\\''")}'`;
 }
 
+// A configured executable, quoted only when the shell would otherwise split
+// it. The value comes from local configuration, never a browser request.
+function shellWord(text) {
+  return /^[A-Za-z0-9_./-]+$/.test(text) ? text : shellQuote(text);
+}
+
 /**
  * The command line that starts — or, with resumeId, resumes — a CLI in a fresh
  * pane. Exported so both forms can be checked without launching anything.
  */
-export function buildCliCommand({ cli_type = 'claude', initialPrompt, autocompact, resumeId } = {}) {
+export function buildCliCommand({ cli_type = 'claude', initialPrompt, autocompact, resumeId, resumeOpenCode = false } = {}) {
   if (resumeId != null && !isResumeId(resumeId)) {
     throw new Error(`Invalid resume id: ${resumeId}`);
   }
@@ -417,6 +423,15 @@ export function buildCliCommand({ cli_type = 'claude', initialPrompt, autocompac
       // <id> [prompt]` takes it in the same position.
       const head = resumeId ? `codex resume ${resumeId}` : 'codex';
       return initialPrompt ? `${head} ${shellQuote(initialPrompt)}` : head;
+    }
+    case 'opencode': {
+      // OpenCode's ids are not UUIDs, so an id from its own state store must
+      // never be interpolated into this shell command. Each Control Center
+      // session has an isolated state directory, making --continue unambiguous.
+      if (resumeId) throw new Error('OpenCode uses its isolated state directory to resume');
+      const head = shellWord(config.localOpenCodeRunner);
+      if (resumeOpenCode) return `${head} --continue`;
+      return initialPrompt ? `${head} --prompt ${shellQuote(initialPrompt)}` : head;
     }
     case 'claude':
     default: {
@@ -444,7 +459,7 @@ export function buildCliCommand({ cli_type = 'claude', initialPrompt, autocompac
  * timer instead could land the prompt in a bare shell if the CLI had failed to
  * start, where every line would run as a command.
  */
-export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [], autocompact, resumeId }) {
+export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [], autocompact, resumeId, resumeOpenCode = false, environment = {} }) {
   // Skip names claimed by live tmux sessions AND names still registered to
   // non-stopped DB sessions (reservedNames) — after a reboot wipes the tmux
   // server, numbering would otherwise restart at 0 and reuse a dead session's
@@ -460,7 +475,7 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
   // Before the pane exists: a command this refuses to build (an id that is not
   // a UUID, a CLI with no resume form) would otherwise leave an orphan pane
   // sitting at a shell with nothing to run in it.
-  const cliCmd = buildCliCommand({ cli_type, initialPrompt, autocompact, resumeId });
+  const cliCmd = buildCliCommand({ cli_type, initialPrompt, autocompact, resumeId, resumeOpenCode });
 
   // Build tmux new-session command — execFileSync avoids shell entirely
   const args = ['new-session', '-d', '-s', sessionName];
@@ -471,9 +486,18 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
   // Control Center running on another port receives its own sessions' events.
   const hookHost = ['0.0.0.0', '::', ''].includes(config.host) ? '127.0.0.1' : config.host;
   const envArgs = ['-e', `CC_SERVER_URL=http://${hookHost}:${config.port}`];
+  for (const [key, value] of Object.entries(environment)) {
+    if (!/^CC_LOCAL_[A-Z0-9_]+$/.test(key) || typeof value !== 'string' || /[\0\r\n]/.test(value)) {
+      throw new Error(`Invalid local session environment value for ${key}`);
+    }
+    envArgs.push('-e', `${key}=${value}`);
+  }
   try {
     tmuxNewSession([...args, ...envArgs], { quiet: true });
-  } catch {
+  } catch (err) {
+    if (Object.keys(environment).length) {
+      throw new Error(`tmux must support per-session environment for local sessions: ${err.message}`);
+    }
     // tmux < 3.2 has no -e: fall back to the inherited environment.
     tmuxNewSession(args);
   }

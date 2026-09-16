@@ -497,6 +497,10 @@
   border-left-color: var(--ctp-green);
 }
 
+.tx-system-agent {
+  border-left-color: var(--ctp-blue);
+}
+
 /* Compact accent */
 .tx-system-compact {
   border-left-color: var(--ctp-mauve);

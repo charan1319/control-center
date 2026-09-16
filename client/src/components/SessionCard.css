@@ -46,6 +46,12 @@
   border-color: var(--ctp-surface1);
   background: var(--ctp-mantle);
 }
+.session-card.status-paused,
+.session-card.status-pausing,
+.session-card.status-starting {
+  border-color: color-mix(in srgb, var(--ctp-blue) 45%, var(--ctp-surface1));
+  background: color-mix(in srgb, var(--ctp-blue) 5%, var(--ctp-surface0));
+}
 
 .session-card.selected,
 .session-card.selected-right {
@@ -90,6 +96,7 @@
   box-shadow: 0 0 6px color-mix(in srgb, var(--color-warning) 50%, transparent);
 }
 .indicator.stopped { background: var(--color-muted); }
+.indicator.paused, .indicator.pausing, .indicator.starting { background: var(--ctp-blue); }
 
 @keyframes indicatorPulse {
   0%, 100% { opacity: 1; }
@@ -140,6 +147,11 @@
   background: color-mix(in srgb, var(--color-warning) 20%, transparent);
   color: var(--color-warning);
   border: 1px solid color-mix(in srgb, var(--color-warning) 30%, transparent);
+}
+.cli-badge-opencode {
+  background: color-mix(in srgb, var(--ctp-blue) 20%, transparent);
+  color: var(--ctp-blue);
+  border: 1px solid color-mix(in srgb, var(--ctp-blue) 30%, transparent);
 }
 
 /* Auto-approve dropdown on card */

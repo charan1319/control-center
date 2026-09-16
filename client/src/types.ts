@@ -6,7 +6,7 @@ export interface Session {
   model: string;
   transcript: string | null;
   tmux_target: string | null;
-  status: 'active' | 'waiting_permission' | 'stopped';
+  status: 'starting' | 'active' | 'waiting_permission' | 'pausing' | 'paused' | 'stopped';
   label: string | null;
   project: string | null;
   auto_approve: number;
@@ -19,7 +19,8 @@ export interface Session {
   last_heartbeat: string | null;
   tool_count: number;
   // Added in later phases (optional until then)
-  cli_type?: 'claude' | 'gemini' | 'codex';
+  cli_type?: 'claude' | 'gemini' | 'codex' | 'opencode';
+  local_session_dir?: string | null;
   snapshot_hash?: string | null;
   pulse_enabled?: number;
   files?: FileEdit[];
@@ -29,6 +30,8 @@ export interface Session {
   last_idle_signal?: string | null;
   // Codex auto-compact: send /compact at this context percent (null = default, 0 = off)
   compact_threshold?: number | null;
+  // Send the global continuation message when this Claude session's own usage limit resets.
+  auto_continue?: number;
   // The session this one continues, set when a killed session is resumed
   resumed_from?: string | null;
   // Server's answer to "can this stopped session be picked up again?"
@@ -70,7 +73,7 @@ export interface FileInfo {
 
 export interface TranscriptEntry {
   type: 'user' | 'assistant' | 'tool_use' | 'tool_result' | 'thinking' | 'system';
-  subtype?: 'task_notification' | 'compact' | 'local_command';
+  subtype?: 'task_notification' | 'compact' | 'local_command' | 'agent_message' | 'meta';
   content: string;
   detail?: string;
   status?: string;
@@ -81,6 +84,21 @@ export interface TranscriptEntry {
   is_error?: boolean;
   timestamp?: string;
   stop_reason?: string;
+}
+
+export interface ScheduledMessage {
+  id: number;
+  session_id: string;
+  message: string;
+  scheduled_for: string;
+  kind: 'manual' | 'limit_reset';
+  status: 'pending' | 'sending' | 'sent' | 'failed' | 'cancelled';
+  attempts: number;
+  last_error?: string | null;
+  created_at: string;
+  sent_at?: string | null;
+  after_limit_reset?: number;
+  triggered_at?: string | null;
 }
 
 export interface ContextUsage {
@@ -128,6 +146,7 @@ export interface ServerInfo {
   codexCompactAt?: number;
   // Auto-compact window applied to launched Claude sessions ('auto' = model default)
   claudeAutocompact?: number | 'auto';
+  localModelEnabled?: boolean;
 }
 
 export interface VersionInfo {
@@ -317,4 +336,4 @@ export type WSOutgoing =
 
 // ─── Derived UI types ───
 
-export type StatusClass = 'active' | 'idle' | 'waiting' | 'stopped';
+export type StatusClass = 'starting' | 'active' | 'idle' | 'waiting' | 'pausing' | 'paused' | 'stopped';

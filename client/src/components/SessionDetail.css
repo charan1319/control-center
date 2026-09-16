@@ -64,6 +64,11 @@
   color: var(--color-muted);
   border: 1px solid color-mix(in srgb, var(--color-muted) 30%, transparent);
 }
+.sd-status-badge.paused, .sd-status-badge.pausing, .sd-status-badge.starting {
+  background: color-mix(in srgb, var(--ctp-blue) 15%, transparent);
+  color: var(--ctp-blue);
+  border: 1px solid color-mix(in srgb, var(--ctp-blue) 30%, transparent);
+}
 
 @keyframes sdBadgePulse {
   0%, 100% { opacity: 1; }
@@ -89,6 +94,19 @@
 .sd-close:hover {
   color: var(--ctp-text);
 }
+
+.sd-local-control {
+  border: 1px solid color-mix(in srgb, var(--ctp-blue) 45%, var(--ctp-surface1));
+  background: color-mix(in srgb, var(--ctp-blue) 14%, var(--ctp-surface0));
+  color: var(--ctp-blue);
+  border-radius: 6px;
+  padding: 5px 8px;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sd-local-control:disabled { opacity: .65; cursor: default; }
 
 /* ─── Tab bar ─── */
 .sd-tabs {

@@ -17,6 +17,8 @@ It works by hooking into Claude Code's lifecycle events. Sessions register thems
 - **Auto-approve for safe tools** — configurable allowlist (Read, Glob, Grep, etc.) and Bash pattern matching so read-only operations never block
 - **Browser terminal** — full xterm.js terminal connected to each session's tmux pane
 - **Mobile-friendly** — installable as a phone app (PWA) with input bar and quick-action buttons (Ctrl+C, Tab, arrow keys)
+- **Scheduled messages** — queue a prompt for an exact time or one minute after a Claude usage reset, or opt individual Claude sessions into an automatic, user-editable continuation prompt one minute after reset
+- **Managed local OpenCode sessions** — launch one local GPU-backed OpenCode session at a time, pause only between turns to release GPU memory, then resume its durable conversation later
 - **Push notifications** — get notified on your phone when a session needs permission approval
 - **Session launcher** — start new Claude Code sessions from the dashboard with project presets and initial prompts
 - **AI session summaries** — optional 2-3 sentence status summaries via any OpenAI-compatible API (DeepSeek, OpenAI, etc.)
@@ -61,6 +63,9 @@ Copy `.env.example` to `.env` and edit as needed. Key variables:
 | `CC_PORT` | `7700` | Server port |
 | `DEEPSEEK_API_KEY` | _(empty)_ | API key for AI summaries (any OpenAI-compatible endpoint) |
 | `CC_AI_SUMMARY` | `true` | Set `false` to disable AI summaries |
+| `CC_LOCAL_MODEL_SERVICE` | `local-coding-lab-llama-server.service` | On-demand llama.cpp user service for managed local OpenCode sessions |
+
+Local OpenCode sessions use isolated durable state beneath `data/local-opencode`. The dashboard starts the configured model service only when that session launches or resumes; **Pause GPU** verifies OpenCode and llama.cpp are idle, closes the TUI, and stops the service. Only one managed local session can own the GPU at a time.
 
 Collects basic usage statistics (session count, uptime) to help improve the tool. Disable with `CC_TELEMETRY=false` in `.env`.
 

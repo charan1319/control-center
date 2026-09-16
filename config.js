@@ -1,5 +1,6 @@
 import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Environment variables are loaded via Node's --env-file=.env flag in package.json scripts.
 // If running directly (node server.js), set variables in your shell or use: node --env-file=.env server.js
@@ -70,6 +71,35 @@ const config = {
     return Number.isInteger(n) && n >= 0 && n <= 95 ? n : 0;
   })(),
 
+  // Managed local coding model. The model server stays in its own user
+  // service, so Control Center can release the GPU without disrupting its own
+  // process or any cloud-agent tmux sessions.
+  localModelEnabled: process.env.CC_LOCAL_MODEL_ENABLED !== 'false',
+  localModelService: process.env.CC_LOCAL_MODEL_SERVICE || 'local-coding-lab-llama-server.service',
+  localModelHealthUrl: process.env.CC_LOCAL_MODEL_HEALTH_URL || 'http://127.0.0.1:8080/health',
+  // One managed local session is permitted, so its OpenCode control server can
+  // use a fixed loopback port. It is used only to verify a turn is actually
+  // idle before releasing the GPU.
+  localOpenCodeUrl: process.env.CC_LOCAL_OPENCODE_URL || 'http://127.0.0.1:4096',
+  localOpenCodeHost: process.env.CC_LOCAL_OPENCODE_HOST || '127.0.0.1',
+  localOpenCodePort: (() => {
+    const n = parseInt(process.env.CC_LOCAL_OPENCODE_PORT || '4096', 10);
+    return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : 4096;
+  })(),
+  localModelStartupTimeoutMs: (() => {
+    const n = parseInt(process.env.CC_LOCAL_MODEL_STARTUP_TIMEOUT_MS || '120000', 10);
+    return Number.isInteger(n) && n >= 10_000 && n <= 600_000 ? n : 120_000;
+  })(),
+  localModelStateRoot: process.env.CC_LOCAL_MODEL_STATE_ROOT || join(process.cwd(), 'data', 'local-opencode'),
+  localOpenCodeRunner: process.env.CC_LOCAL_OPENCODE_RUNNER
+    || join(dirname(fileURLToPath(import.meta.url)), 'scripts', 'opencode-local-session.sh'),
+  localOpenCodeBin: process.env.CC_LOCAL_OPENCODE_BIN
+    || '/home/zapperz/local-coding-lab/frontend/node_modules/.bin/opencode',
+  localOpenCodeConfigDir: process.env.CC_LOCAL_OPENCODE_CONFIG_DIR
+    || '/home/zapperz/local-coding-lab/configs/opencode-isolated',
+  localModelProfileFile: process.env.CC_LOCAL_MODEL_PROFILE_FILE
+    || '/home/zapperz/local-coding-lab/audit/current-profile.txt',
+
   // Push a notification when a session finishes a stretch of work that ran at
   // least this many minutes. Only long jobs qualify, so a normal back-and-forth
   // never notifies. 0 disables it.
@@ -101,5 +131,6 @@ const config = {
 
 // Ensure data directory exists
 mkdirSync(dirname(config.dbPath), { recursive: true });
+mkdirSync(config.localModelStateRoot, { recursive: true });
 
 export default config;

@@ -60,6 +60,14 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
   const nextQueueId = useRef(0);
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
+  const [localBusy, setLocalBusy] = useState(false);
+  const isLocal = session.cli_type === 'opencode';
+  const isPaused = session.status === 'paused';
+  const isLocalTransitioning = session.status === 'starting' || session.status === 'pausing';
+
+  useEffect(() => {
+    if (isLocal && hasTmux) setActiveTab('terminal');
+  }, [isLocal, hasTmux, session.session_id]);
 
   // Fetch initial context usage
   useEffect(() => {
@@ -95,6 +103,23 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
   const statusClass = getStatusClass(session);
   const label = session.label || session.session_id.slice(0, 12);
 
+  const handleLocalLifecycle = useCallback(async () => {
+    setLocalBusy(true);
+    try {
+      if (isPaused) {
+        await api.resumeLocalModel(session.session_id);
+        showToast('Starting local model and restoring OpenCode…', 'success');
+      } else {
+        await api.pauseLocalModel(session.session_id);
+        showToast('GPU released', 'success');
+      }
+    } catch (err) {
+      showToast(`Failed to ${isPaused ? 'resume' : 'pause'} GPU: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setLocalBusy(false);
+    }
+  }, [isPaused, session.session_id, showToast]);
+
   const handleAutoApproveChange = useCallback(async (value: number) => {
     try {
       await api.patchSession(session.session_id, { auto_approve: value });
@@ -111,19 +136,29 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
     }
   }, [session.session_id, showToast]);
 
+  const handleAutoContinueChange = useCallback(async (enabled: boolean) => {
+    try {
+      await api.patchSession(session.session_id, { auto_continue: enabled ? 1 : 0 });
+      showToast(enabled ? 'Automatic continuation enabled' : 'Automatic continuation disabled', 'success');
+    } catch (err) {
+      showToast(`Failed to update automatic continuation: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  }, [session.session_id, showToast]);
+
   const handleWsReady = useCallback((ws: WebSocket | null) => {
     terminalWsRef.current = ws;
     forceUpdate(n => n + 1);
   }, []);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
-    if (e.dataTransfer.types.includes('application/x-todo')) {
+    if (!isPaused && !isLocalTransitioning && e.dataTransfer.types.includes('application/x-todo')) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
     }
-  }, []);
+  }, [isPaused, isLocalTransitioning]);
 
   const handleDrop = useCallback(async (e: React.DragEvent) => {
+    if (isPaused || isLocalTransitioning) return;
     const raw = e.dataTransfer.getData('application/x-todo');
     if (!raw) return;
     e.preventDefault();
@@ -135,12 +170,12 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
     } catch {
       showToast('Failed to send todo', 'error');
     }
-  }, [session.session_id, showToast]);
+  }, [session.session_id, showToast, isPaused, isLocalTransitioning]);
 
   // On desktop, hide InputBar for terminal tab (xterm captures keyboard).
   // On mobile, show it always. Same breakpoint as the CSS, follows rotation.
   const isMobile = useMediaQuery('(max-width: 767px)');
-  const showInputBar = activeTab === 'transcript' || isMobile;
+  const showInputBar = !isPaused && !isLocalTransitioning && (activeTab === 'transcript' || isMobile);
 
   return (
     <section className="session-detail" aria-label={`Session ${label}`} onDragOver={handleDragOver} onDrop={handleDrop}>
@@ -148,6 +183,11 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
       <div className="sd-header">
         <h2 className="sd-label" title={session.session_id}>{label}</h2>
         <span className={`sd-status-badge ${statusClass}`}>{statusClass}</span>
+        {isLocal && session.status !== 'stopped' && (
+          <button className="sd-local-control" onClick={handleLocalLifecycle} disabled={localBusy || isLocalTransitioning}>
+            {localBusy || isLocalTransitioning ? (isPaused ? 'Starting…' : 'Pausing…') : (isPaused ? 'Resume GPU' : 'Pause GPU')}
+          </button>
+        )}
         <button type="button" className="sd-close" onClick={onClose} aria-label="Close session panel">&times;</button>
       </div>
 
@@ -180,7 +220,7 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
             </button>
           )}
         </div>
-        {session.status !== 'stopped' && (
+        {session.status !== 'stopped' && !isLocal && !isPaused && !isLocalTransitioning && (
           <select
             className="sd-auto-approve"
             value={session.auto_approve}
@@ -239,6 +279,9 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
           mode={activeTab}
           terminalWs={terminalWsRef.current}
           onSendMessage={handleSendMessage}
+          cliType={session.cli_type}
+          autoContinue={session.auto_continue}
+          onAutoContinueChange={handleAutoContinueChange}
         />
       )}
     </section>

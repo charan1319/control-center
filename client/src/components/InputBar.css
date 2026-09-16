@@ -36,7 +36,8 @@
 }
 
 .input-bar-mic,
-.input-bar-attach {
+.input-bar-attach,
+.input-bar-schedule {
   padding: 8px;
   min-height: 44px;
   min-width: 44px;
@@ -52,6 +53,11 @@
   transition: background 0.15s, border-color 0.15s, color 0.15s;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
+}
+
+.input-bar-schedule.active {
+  color: var(--color-primary);
+  border-color: var(--color-primary);
 }
 
 .input-bar-mic:active {
@@ -150,13 +156,21 @@
     font-size: 13px;
   }
 
-  .input-bar-mic {
+  .input-bar-mic,
+  .input-bar-attach,
+  .input-bar-schedule {
     min-height: 32px;
     min-width: 32px;
     padding: 6px;
   }
 
   .input-bar-mic:hover:not(.listening) {
+    background: var(--ctp-surface1);
+    color: var(--ctp-text);
+  }
+
+  .input-bar-attach:hover,
+  .input-bar-schedule:hover {
     background: var(--ctp-surface1);
     color: var(--ctp-text);
   }
@@ -180,6 +194,67 @@
     background: var(--ctp-surface1);
     color: var(--ctp-text);
   }
+}
+
+/* Message scheduling and per-session limit continuation. */
+.schedule-panel {
+  padding: 10px 12px;
+  background: var(--ctp-mantle);
+  border-top: 1px solid var(--ctp-surface0);
+  color: var(--ctp-text);
+  font-size: 12px;
+}
+
+.schedule-row,
+.schedule-default,
+.schedule-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.schedule-row { flex-wrap: wrap; }
+.schedule-row select,
+.schedule-row input,
+.schedule-default textarea {
+  border: 1px solid var(--ctp-surface1);
+  border-radius: 6px;
+  background: var(--ctp-surface0);
+  color: var(--ctp-text);
+  padding: 6px 8px;
+}
+
+.schedule-panel button {
+  border: 1px solid var(--ctp-surface1);
+  border-radius: 6px;
+  background: var(--ctp-surface0);
+  color: var(--ctp-text);
+  padding: 6px 9px;
+  cursor: pointer;
+}
+
+.schedule-panel button:disabled { opacity: 0.5; cursor: default; }
+.schedule-auto { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--ctp-surface0); }
+.schedule-toggle { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+.schedule-default { margin-top: 8px; align-items: stretch; }
+.schedule-default textarea { flex: 1; resize: vertical; font: inherit; }
+.schedule-auto p { margin: 5px 0 0; color: var(--ctp-subtext0); }
+.schedule-list { margin-top: 10px; border-top: 1px solid var(--ctp-surface0); padding-top: 6px; }
+.schedule-item { padding: 5px 0; }
+.schedule-item span:first-child { flex: 0 0 135px; color: var(--ctp-subtext0); }
+.schedule-item span:nth-child(2) { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.schedule-failed span:nth-child(2) { color: var(--color-error); }
+
+@media (max-width: 520px) {
+  .schedule-row > label { width: 100%; }
+  .schedule-row select { flex: 1; }
+  .schedule-row input { width: 100%; }
+  .schedule-row > button { width: 100%; min-height: 40px; }
+  .schedule-default { flex-direction: column; }
+  .schedule-default button { min-height: 40px; }
+  .schedule-item { align-items: flex-start; flex-wrap: wrap; }
+  .schedule-item span:first-child { flex-basis: auto; }
+  .schedule-item span:nth-child(2) { flex-basis: 100%; }
 }
 
 /* Very small screens: hide quick buttons to give text input more space */
