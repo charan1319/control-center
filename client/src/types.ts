@@ -19,7 +19,7 @@ export interface Session {
   last_heartbeat: string | null;
   tool_count: number;
   // Added in later phases (optional until then)
-  cli_type?: 'claude' | 'gemini' | 'codex' | 'opencode';
+  cli_type?: 'claude' | 'gemini' | 'codex' | 'opencode' | 'opencode-cloud';
   local_session_dir?: string | null;
   snapshot_hash?: string | null;
   pulse_enabled?: number;
@@ -147,6 +147,8 @@ export interface ServerInfo {
   // Auto-compact window applied to launched Claude sessions ('auto' = model default)
   claudeAutocompact?: number | 'auto';
   localModelEnabled?: boolean;
+  unionAlphaEnabled?: boolean;
+  unionAlphaModel?: string;
 }
 
 export interface VersionInfo {

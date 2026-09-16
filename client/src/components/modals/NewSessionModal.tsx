@@ -18,9 +18,11 @@ interface NewSessionModalProps {
   // The server's own auto-compact window for Claude launches ('auto' = the
   // model default), so the first option can say what it will actually do.
   claudeAutocompact?: number | 'auto';
+  unionAlphaEnabled?: boolean;
+  unionAlphaModel?: string;
 }
 
-export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessionModalProps) {
+export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlphaEnabled, unionAlphaModel }: NewSessionModalProps) {
   const { showToast } = useToast();
   const overlayRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -161,6 +163,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
   if (!isOpen) return null;
 
   const showCustomCwd = cwdPreset === '__custom__' || projects.length === 0;
+  const isOpenCode = cliType === 'opencode' || cliType === 'opencode-cloud';
 
   return (
     <div className="modal-overlay" ref={overlayRef} onClick={handleOverlayClick}>
@@ -258,7 +261,11 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
             <textarea
               id="ns-prompt"
               className="modal-textarea"
-              placeholder={cliType === 'opencode' ? 'What should the local model work on?' : 'What should Claude work on?'}
+              placeholder={cliType === 'opencode'
+                ? 'What should the local model work on?'
+                : cliType === 'opencode-cloud'
+                  ? 'What should Union Alpha work on?'
+                  : 'What should the agent work on?'}
               value={initialPrompt}
               onChange={e => setInitialPrompt(e.target.value)}
               rows={3}
@@ -267,7 +274,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
 
           {/* Auto-approve + CLI type row */}
           <div className="modal-row">
-            {cliType !== 'opencode' && <div className="modal-field">
+            {!isOpenCode && <div className="modal-field">
               <label className="modal-label" htmlFor="ns-auto">Auto-approve</label>
               <select
                 id="ns-auto"
@@ -292,12 +299,20 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact }: NewSessi
                 <option value="gemini">Gemini CLI</option>
                 <option value="codex">Codex CLI</option>
                 <option value="opencode">Local model (OpenCode · GPU)</option>
+                {unionAlphaEnabled === true && (
+                  <option value="opencode-cloud">Union Alpha (OpenCode · free cloud)</option>
+                )}
               </select>
             </div>
           </div>
 
           {cliType === 'opencode' && (
             <p className="modal-hint">One local GPU session at a time. Its permissions come from the selected OpenCode profile; pause it from the session card to release the GPU.</p>
+          )}
+          {cliType === 'opencode-cloud' && (
+            <p className="modal-hint">
+              Keyless temporary cloud preview via OpenCode ({unionAlphaModel || 'opencode/union-alpha'}). It does not start or reserve the local GPU; permission prompts appear in its terminal.
+            </p>
           )}
 
           {cliType === 'claude' && (

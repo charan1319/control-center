@@ -75,7 +75,7 @@ export const api = {
   patchSession: (id: string, data: Partial<Pick<Session, 'label' | 'tmux_target' | 'project' | 'pulse_enabled' | 'auto_approve' | 'compact_threshold' | 'auto_continue'>>) =>
     patch<Session>(`/api/sessions/${id}`, data),
   launchSession: (data: { label?: string; cwd?: string; initialPrompt?: string; project?: string; cli_type?: string; autocompact?: number | 'auto'; compactAt?: number }) =>
-    post<{ success: boolean; tmux_target: string }>('/api/sessions/launch', data, data.cli_type === 'opencode' ? 130_000 : undefined),
+    post<{ success: boolean; tmux_target: string; session_id?: string }>('/api/sessions/launch', data, data.cli_type === 'opencode' ? 160_000 : undefined),
   sendInput: (id: string, text: string) =>
     post<{ ok: boolean }>(`/api/sessions/${id}/input`, { text }),
   getScheduledMessages: (id: string) =>

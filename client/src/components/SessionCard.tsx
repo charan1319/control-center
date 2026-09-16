@@ -43,6 +43,8 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   const statusText = getStatusText(session);
   const isStopped = session.status === 'stopped';
   const isLocal = session.cli_type === 'opencode';
+  const isCloudOpenCode = session.cli_type === 'opencode-cloud';
+  const isOpenCode = isLocal || isCloudOpenCode;
   const isPaused = session.status === 'paused';
   const isTransitioning = session.status === 'starting' || session.status === 'pausing';
   const canInteract = !isStopped && !isPaused && !isTransitioning;
@@ -258,6 +260,9 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
         {isLocal && (
           <span className="cli-badge cli-badge-opencode" title="Managed local OpenCode">O</span>
         )}
+        {isCloudOpenCode && (
+          <span className="cli-badge cli-badge-opencode-cloud" title="Union Alpha via OpenCode cloud">U</span>
+        )}
         {age && <span className="card-age">{age}</span>}
       </div>
 
@@ -332,7 +337,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
             Codex approval policy is set at launch
           </span>
         )}
-        {!isStopped && !isLocal && !isPaused && !isTransitioning && (
+        {!isStopped && !isOpenCode && !isPaused && !isTransitioning && (
           <select
             className="card-auto-approve"
             value={session.auto_approve}
@@ -346,7 +351,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
             <option value={1}>Full auto</option>
           </select>
         )}
-        {!session.tmux_target && !isLocal && (
+        {!session.tmux_target && !isOpenCode && (
           <button className="btn-link-tmux" onClick={handleLinkTmux}>
             Link tmux
           </button>

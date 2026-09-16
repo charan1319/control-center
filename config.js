@@ -100,6 +100,18 @@ const config = {
   localModelProfileFile: process.env.CC_LOCAL_MODEL_PROFILE_FILE
     || '/home/zapperz/local-coding-lab/audit/current-profile.txt',
 
+  // Keyless cloud OpenCode preview. Keep the model id and feature flag in
+  // configuration because Union Alpha is explicitly temporary and may be
+  // renamed or withdrawn without a Control Center code change.
+  unionAlphaEnabled: process.env.CC_UNION_ALPHA_ENABLED !== 'false',
+  unionAlphaModel: process.env.CC_UNION_ALPHA_MODEL || 'opencode/union-alpha',
+  cloudOpenCodeStateRoot: process.env.CC_CLOUD_OPENCODE_STATE_ROOT
+    || join(process.cwd(), 'data', 'cloud-opencode'),
+  cloudOpenCodeRunner: process.env.CC_CLOUD_OPENCODE_RUNNER
+    || join(dirname(fileURLToPath(import.meta.url)), 'scripts', 'opencode-cloud-session.sh'),
+  cloudOpenCodeBin: process.env.CC_CLOUD_OPENCODE_BIN
+    || '/home/zapperz/local-coding-lab/frontend/node_modules/.bin/opencode',
+
   // Push a notification when a session finishes a stretch of work that ran at
   // least this many minutes. Only long jobs qualify, so a normal back-and-forth
   // never notifies. 0 disables it.
@@ -132,5 +144,6 @@ const config = {
 // Ensure data directory exists
 mkdirSync(dirname(config.dbPath), { recursive: true });
 mkdirSync(config.localModelStateRoot, { recursive: true });
+mkdirSync(config.cloudOpenCodeStateRoot, { recursive: true });
 
 export default config;

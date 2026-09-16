@@ -19,6 +19,7 @@ It works by hooking into Claude Code's lifecycle events. Sessions register thems
 - **Mobile-friendly** — installable as a phone app (PWA) with input bar and quick-action buttons (Ctrl+C, Tab, arrow keys)
 - **Scheduled messages** — queue a prompt for an exact time or one minute after a Claude usage reset, or opt individual Claude sessions into an automatic, user-editable continuation prompt one minute after reset
 - **Managed local OpenCode sessions** — launch one local GPU-backed OpenCode session at a time, pause only between turns to release GPU memory, then resume its durable conversation later
+- **Union Alpha via OpenCode** — launch the temporary free, keyless `opencode/union-alpha` cloud model without starting or reserving the local GPU
 - **Push notifications** — get notified on your phone when a session needs permission approval
 - **Session launcher** — start new Claude Code sessions from the dashboard with project presets and initial prompts
 - **AI session summaries** — optional 2-3 sentence status summaries via any OpenAI-compatible API (DeepSeek, OpenAI, etc.)
@@ -64,8 +65,12 @@ Copy `.env.example` to `.env` and edit as needed. Key variables:
 | `DEEPSEEK_API_KEY` | _(empty)_ | API key for AI summaries (any OpenAI-compatible endpoint) |
 | `CC_AI_SUMMARY` | `true` | Set `false` to disable AI summaries |
 | `CC_LOCAL_MODEL_SERVICE` | `local-coding-lab-llama-server.service` | On-demand llama.cpp user service for managed local OpenCode sessions |
+| `CC_UNION_ALPHA_ENABLED` | `true` | Show/allow the temporary Union Alpha launch option |
+| `CC_UNION_ALPHA_MODEL` | `opencode/union-alpha` | Cloud OpenCode model used by that option |
 
 Local OpenCode sessions use isolated durable state beneath `data/local-opencode`. The dashboard starts the configured model service only when that session launches or resumes; **Pause GPU** verifies OpenCode and llama.cpp are idle, closes the TUI, and stops the service. Only one managed local session can own the GPU at a time.
+
+Union Alpha sessions use a separate isolated state root beneath `data/cloud-opencode`, OpenCode's keyless cloud provider, and a random loopback control port. They never call the local model service and can run alongside the managed GPU session. Disable the option with `CC_UNION_ALPHA_ENABLED=false` or replace its temporary model id with `CC_UNION_ALPHA_MODEL`.
 
 Collects basic usage statistics (session count, uptime) to help improve the tool. Disable with `CC_TELEMETRY=false` in `.env`.
 

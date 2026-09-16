@@ -182,6 +182,8 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
         isOpen={newSessionOpen}
         onClose={() => setNewSessionOpen(false)}
         claudeAutocompact={serverInfo?.claudeAutocompact}
+        unionAlphaEnabled={serverInfo?.unionAlphaEnabled}
+        unionAlphaModel={serverInfo?.unionAlphaModel}
       />
     </div>
   );

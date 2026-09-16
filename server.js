@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, basename, resolve, isAbsolute } from 'node:path';
 import { hostname, homedir } from 'node:os';
 import { execFileSync, execFile, execSync, spawn } from 'node:child_process';
+import { createServer as createNetServer } from 'node:net';
 import crypto from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, watch, openSync, readSync, fstatSync, closeSync, readdirSync, statSync, mkdirSync, createReadStream } from 'node:fs';
 import webpush from 'web-push';
@@ -722,7 +723,7 @@ export function resumePlan({ session, interrupted, answered, transcriptExists, l
   // been dealt with. An answered interruption is spent.
   if (answered) return { resumable: false, reason: 'it has already been resumed' };
   const cli_type = session.cli_type || 'claude';
-  if (cli_type === 'opencode') {
+  if (cli_type === 'opencode' || cli_type === 'opencode-cloud') {
     return localStateExists
       ? { resumable: true, cli_type, resumeId: null }
       : { resumable: false, reason: 'its isolated OpenCode state is gone' };
@@ -742,6 +743,27 @@ export function resumePlan({ session, interrupted, answered, transcriptExists, l
   return { resumable: true, cli_type, resumeId };
 }
 
+// OpenCode 1.18.30 reports a default/zero port but binds 4096 in practice,
+// which is the managed local session's fixed control port. Ask the kernel for
+// an ephemeral loopback port and pass it explicitly to each cloud session.
+export function allocateLoopbackPort() {
+  return new Promise((resolvePort, reject) => {
+    const probe = createNetServer();
+    probe.unref();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      probe.close(err => {
+        if (err) reject(err);
+        else if (!Number.isInteger(port) || port <= 0 || port === config.localOpenCodePort) {
+          reject(new Error('Could not allocate an isolated cloud OpenCode port'));
+        } else resolvePort(port);
+      });
+    });
+  });
+}
+
 // The plan for a row as it stands right now, reading the outside facts. The
 // timestamps are the same UTC 'YYYY-MM-DD HH:MM:SS' the database writes
 // everywhere, so comparing them as strings orders them correctly.
@@ -758,8 +780,13 @@ function currentResumePlan(session) {
   try { transcriptExists = !!session.transcript && existsSync(session.transcript); } catch { /* unreadable */ }
   let localStateExists = false;
   try {
-    localStateExists = session.cli_type === 'opencode'
-      && isWithinDirectory(session.local_session_dir, config.localModelStateRoot)
+    const stateRoot = session.cli_type === 'opencode'
+      ? config.localModelStateRoot
+      : session.cli_type === 'opencode-cloud'
+        ? config.cloudOpenCodeStateRoot
+        : null;
+    localStateExists = !!stateRoot
+      && isWithinDirectory(session.local_session_dir, stateRoot)
       && hasOpenCodeConversation(session.local_session_dir);
   } catch { /* unreadable */ }
   return { interruptedAt, plan: resumePlan({ session, interrupted: !!interruptedAt, answered, transcriptExists, localStateExists }) };
@@ -787,6 +814,8 @@ export async function buildServer(opts = {}) {
   // route from button to prompt can be exercised without launching anything.
   const launcher = opts.launcher ?? ptyManager;
   const localModelEnabled = opts.localModelEnabled ?? config.localModelEnabled;
+  const unionAlphaEnabled = opts.unionAlphaEnabled ?? config.unionAlphaEnabled;
+  const cloudPortAllocator = opts.cloudPortAllocator ?? allocateLoopbackPort;
   const localModelManager = opts.localModelManager ?? new LocalModelManager({
     service: config.localModelService,
     healthUrl: config.localModelHealthUrl,
@@ -832,6 +861,21 @@ export async function buildServer(opts = {}) {
     };
   }
 
+  function cloudOpenCodeEnvironment(stateDir, port) {
+    if (!isWithinDirectory(stateDir, config.cloudOpenCodeStateRoot)) {
+      throw new Error('Cloud OpenCode state directory is outside the managed state root');
+    }
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === config.localOpenCodePort) {
+      throw new Error('Cloud OpenCode did not receive a safe isolated control port');
+    }
+    return {
+      CC_OPENCODE_SESSION_DIR: stateDir,
+      CC_OPENCODE_BIN: config.cloudOpenCodeBin,
+      CC_OPENCODE_MODEL: config.unionAlphaModel,
+      CC_OPENCODE_PORT: String(port),
+    };
+  }
+
   // One delivery path for immediate, manually scheduled, and limit-reset
   // messages. Tests can inject it without creating a real tmux pane.
   const inputSender = opts.inputSender ?? (async (session, target, text) => {
@@ -839,8 +883,8 @@ export async function buildServer(opts = {}) {
       await sendCodexLine(target, text);
       return;
     }
-    // Claude/Gemini: load-buffer + paste-buffer preserves multiline text and
-    // never lets message content touch a shell interpreter.
+    // Claude/Gemini/OpenCode: load-buffer + paste-buffer preserves multiline
+    // text and never lets message content touch a shell interpreter.
     const buf = `cc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     execFileSync('tmux', ['load-buffer', '-b', buf, '-'], { input: text, timeout: 10_000 });
     execFileSync('tmux', ['paste-buffer', '-t', target, '-b', buf, '-d'], { timeout: 10_000 });
@@ -2084,11 +2128,14 @@ export async function buildServer(opts = {}) {
     if (project && (typeof project !== 'string' || project.length > 128)) {
       return reply.status(400).send({ error: 'Project must be a string under 128 characters' });
     }
-    if (cli_type && !['claude', 'gemini', 'codex', 'opencode'].includes(cli_type)) {
-      return reply.status(400).send({ error: "cli_type must be 'claude', 'gemini', 'codex', or 'opencode'" });
+    if (cli_type && !['claude', 'gemini', 'codex', 'opencode', 'opencode-cloud'].includes(cli_type)) {
+      return reply.status(400).send({ error: "cli_type must be 'claude', 'gemini', 'codex', 'opencode', or 'opencode-cloud'" });
     }
     if (cli === 'opencode' && !localModelEnabled) {
       return reply.status(503).send({ error: 'Managed local model sessions are disabled on this Control Center server' });
+    }
+    if (cli === 'opencode-cloud' && !unionAlphaEnabled) {
+      return reply.status(503).send({ error: 'Union Alpha sessions are disabled on this Control Center server' });
     }
     // Claude auto-compact window: 'auto' or 100k–1M tokens.
     let autocompactWindow;
@@ -2199,7 +2246,59 @@ export async function buildServer(opts = {}) {
         });
       }
 
-      const tmuxTarget = ptyManager.createTmuxSession({
+      if (cli === 'opencode-cloud') {
+        const sessionId = `opencode-cloud-${Date.now()}-${crypto.randomUUID()}`;
+        const stateDir = join(config.cloudOpenCodeStateRoot, sessionId);
+        const sessionCwd = cwd || process.env.HOME;
+        mkdirSync(stateDir, { recursive: true });
+        let tmuxTarget;
+        try {
+          const openCodePort = await cloudPortAllocator();
+          tmuxTarget = launcher.createTmuxSession({
+            label,
+            cwd: sessionCwd,
+            initialPrompt: promptWithPulse,
+            cli_type: 'opencode-cloud',
+            reservedNames: db.getReservedTmuxTargets(),
+            environment: cloudOpenCodeEnvironment(stateDir, openCodePort),
+          });
+          setTimeout(() => launcher.startCapture(tmuxTarget), 1_000);
+
+          // OpenCode has no Control Center hook. Register the cloud session
+          // immediately so its card, browser terminal, and later messages are
+          // available without pretending it owns the local GPU.
+          db.upsertSession({
+            session_id: sessionId,
+            cwd: sessionCwd,
+            model: config.unionAlphaModel,
+            transcript: null,
+            cli_type: 'opencode-cloud',
+          });
+          db.setLocalSessionDir(sessionId, stateDir);
+          db.updateSession(sessionId, {
+            tmux_target: tmuxTarget,
+            label: label || `${hostname()}:${basename(sessionCwd)}`,
+            project: project || undefined,
+            auto_approve: 0,
+          });
+          if (project) {
+            try {
+              const mainPulse = pulse.getOrCreateMainPulse(project);
+              if (mainPulse) db.addPulseMember(mainPulse.id, sessionId);
+            } catch { /* non-critical project integration */ }
+          }
+          const session = db.getSession(sessionId);
+          if (session) broadcastSessionUpdate(session);
+          return { success: true, tmux_target: tmuxTarget, label, session_id: sessionId };
+        } catch (err) {
+          if (tmuxTarget) {
+            try { killLocalTerminal(tmuxTarget); } catch { /* pane may already be gone */ }
+          }
+          throw err;
+        }
+      }
+
+      const tmuxTarget = launcher.createTmuxSession({
         label,
         cwd: cwd || process.env.HOME,
         initialPrompt: promptWithPulse,
@@ -2209,7 +2308,7 @@ export async function buildServer(opts = {}) {
       });
 
       // Start headless PTY capture immediately so scrollback is captured from session start
-      setTimeout(() => ptyManager.startCapture(tmuxTarget), 1000);
+      setTimeout(() => launcher.startCapture(tmuxTarget), 1000);
 
       const autoApproveDbVal = autoApprove === 'none' ? 0 : autoApprove === 'readonly' ? 2 : 1;
 
@@ -2664,14 +2763,21 @@ export async function buildServer(opts = {}) {
     const cwd = session.cwd || process.env.HOME;
 
     try {
+      const cloudOpenCodePort = plan.cli_type === 'opencode-cloud'
+        ? await cloudPortAllocator()
+        : null;
       const tmuxTarget = launcher.createTmuxSession({
         label: session.label,
         cwd,
         cli_type: plan.cli_type,
         resumeId: plan.resumeId,
-        // Codex takes its prompt on the command line; Claude's is delivered
-        // from the SessionStart handler, where the CLI is provably running.
-        initialPrompt: plan.cli_type === 'codex' ? notice : undefined,
+        // Codex and OpenCode take this on the command line; Claude's is
+        // delivered from SessionStart, where the CLI is provably running.
+        initialPrompt: ['codex', 'opencode-cloud'].includes(plan.cli_type) ? notice : undefined,
+        resumeOpenCode: plan.cli_type === 'opencode-cloud',
+        environment: plan.cli_type === 'opencode-cloud'
+          ? cloudOpenCodeEnvironment(session.local_session_dir, cloudOpenCodePort)
+          : {},
         reservedNames: db.getReservedTmuxTargets(),
       });
       setTimeout(() => launcher.startCapture(tmuxTarget), 1000);
@@ -2681,6 +2787,14 @@ export async function buildServer(opts = {}) {
       db.insertEvent({ session_id: session.session_id, event: RESUMED_EVENT });
       // Which the source row's card has to hear about, so its button goes away.
       broadcastSessionUpdate(db.getSession(session.session_id));
+
+      if (plan.cli_type === 'opencode-cloud') {
+        db.updateSession(session.session_id, { tmux_target: tmuxTarget });
+        db.updateStatus(session.session_id, 'active');
+        const revived = db.getSession(session.session_id);
+        if (revived) broadcastSessionUpdate(revived);
+        return { success: true, tmux_target: tmuxTarget, session_id: session.session_id, resumed_from: null };
+      }
 
       if (plan.cli_type === 'codex') {
         // Codex has no hook system, so nothing will report this pane: the row
@@ -2961,6 +3075,8 @@ export async function buildServer(opts = {}) {
     codexCompactAt: config.codexCompactAt,
     claudeAutocompact: config.claudeAutocompact,
     localModelEnabled,
+    unionAlphaEnabled,
+    unionAlphaModel: config.unionAlphaModel,
   }));
 
   // Plan usage: how much of each window both CLIs have consumed. Codex records

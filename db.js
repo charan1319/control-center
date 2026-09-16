@@ -75,8 +75,8 @@ try { db.exec("ALTER TABLE sessions ADD COLUMN resumed_from TEXT DEFAULT NULL");
 // transcript records that its usage window was exhausted.
 try { db.exec("ALTER TABLE sessions ADD COLUMN auto_continue INTEGER DEFAULT 0"); } catch { /* already exists */ }
 // OpenCode's conversation lives in an isolated on-disk XDG state directory.
-// This path lets a paused or host-interrupted local session resume its own
-// history without guessing among other OpenCode sessions.
+// This path lets a paused or host-interrupted local/cloud session resume its
+// own history without guessing among other OpenCode sessions.
 try { db.exec("ALTER TABLE sessions ADD COLUMN local_session_dir TEXT DEFAULT NULL"); } catch { /* already exists */ }
 
 db.exec(`
@@ -431,7 +431,7 @@ const stmts = {
 
   setLocalSessionDir: db.prepare(`
     UPDATE sessions SET local_session_dir=@local_session_dir, updated_at=datetime('now')
-    WHERE session_id=@session_id AND cli_type='opencode'
+    WHERE session_id=@session_id AND cli_type IN ('opencode', 'opencode-cloud')
   `),
 
   // A paused local session has no TUI attached: killing it before stopping

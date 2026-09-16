@@ -430,7 +430,22 @@ export function buildCliCommand({ cli_type = 'claude', initialPrompt, autocompac
       // session has an isolated state directory, making --continue unambiguous.
       if (resumeId) throw new Error('OpenCode uses its isolated state directory to resume');
       const head = shellWord(config.localOpenCodeRunner);
-      if (resumeOpenCode) return `${head} --continue`;
+      if (resumeOpenCode) return initialPrompt
+        ? `${head} --continue --prompt ${shellQuote(initialPrompt)}`
+        : `${head} --continue`;
+      return initialPrompt ? `${head} --prompt ${shellQuote(initialPrompt)}` : head;
+    }
+    case 'opencode-cloud': {
+      // Cloud OpenCode has the same isolated-state resume contract as the
+      // local runner, but its wrapper pins a cloud model and a random control
+      // port without touching llama.cpp or the managed GPU lifecycle.
+      if (resumeId) throw new Error('OpenCode uses its isolated state directory to resume');
+      // Invoke through bash so a candidate worktree on a no-exec mount (our
+      // /tmp staging setup) behaves exactly like an installed executable.
+      const head = `bash ${shellWord(config.cloudOpenCodeRunner)}`;
+      if (resumeOpenCode) return initialPrompt
+        ? `${head} --continue --prompt ${shellQuote(initialPrompt)}`
+        : `${head} --continue`;
       return initialPrompt ? `${head} --prompt ${shellQuote(initialPrompt)}` : head;
     }
     case 'claude':
@@ -487,8 +502,8 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
   const hookHost = ['0.0.0.0', '::', ''].includes(config.host) ? '127.0.0.1' : config.host;
   const envArgs = ['-e', `CC_SERVER_URL=http://${hookHost}:${config.port}`];
   for (const [key, value] of Object.entries(environment)) {
-    if (!/^CC_LOCAL_[A-Z0-9_]+$/.test(key) || typeof value !== 'string' || /[\0\r\n]/.test(value)) {
-      throw new Error(`Invalid local session environment value for ${key}`);
+    if (!/^CC_(?:LOCAL|OPENCODE)_[A-Z0-9_]+$/.test(key) || typeof value !== 'string' || /[\0\r\n]/.test(value)) {
+      throw new Error(`Invalid managed session environment value for ${key}`);
     }
     envArgs.push('-e', `${key}=${value}`);
   }
@@ -496,7 +511,7 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
     tmuxNewSession([...args, ...envArgs], { quiet: true });
   } catch (err) {
     if (Object.keys(environment).length) {
-      throw new Error(`tmux must support per-session environment for local sessions: ${err.message}`);
+      throw new Error(`tmux must support per-session environment for managed OpenCode sessions: ${err.message}`);
     }
     // tmux < 3.2 has no -e: fall back to the inherited environment.
     tmuxNewSession(args);

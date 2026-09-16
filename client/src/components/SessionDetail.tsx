@@ -62,12 +62,13 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
   const [localBusy, setLocalBusy] = useState(false);
   const isLocal = session.cli_type === 'opencode';
+  const isOpenCode = isLocal || session.cli_type === 'opencode-cloud';
   const isPaused = session.status === 'paused';
   const isLocalTransitioning = session.status === 'starting' || session.status === 'pausing';
 
   useEffect(() => {
-    if (isLocal && hasTmux) setActiveTab('terminal');
-  }, [isLocal, hasTmux, session.session_id]);
+    if (isOpenCode && hasTmux) setActiveTab('terminal');
+  }, [isOpenCode, hasTmux, session.session_id]);
 
   // Fetch initial context usage
   useEffect(() => {
@@ -220,7 +221,7 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
             </button>
           )}
         </div>
-        {session.status !== 'stopped' && !isLocal && !isPaused && !isLocalTransitioning && (
+        {session.status !== 'stopped' && !isOpenCode && !isPaused && !isLocalTransitioning && (
           <select
             className="sd-auto-approve"
             value={session.auto_approve}

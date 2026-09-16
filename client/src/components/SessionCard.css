@@ -153,6 +153,11 @@
   color: var(--ctp-blue);
   border: 1px solid color-mix(in srgb, var(--ctp-blue) 30%, transparent);
 }
+.cli-badge-opencode-cloud {
+  background: color-mix(in srgb, var(--ctp-mauve) 20%, transparent);
+  color: var(--ctp-mauve);
+  border: 1px solid color-mix(in srgb, var(--ctp-mauve) 30%, transparent);
+}
 
 /* Auto-approve dropdown on card */
 .card-auto-approve {
