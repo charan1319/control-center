@@ -496,7 +496,8 @@ interface TranscriptViewProps {
 }
 
 export function TranscriptView({ sessionId, session, queuedMessages, hidden }: TranscriptViewProps) {
-  const { entries, loading, error, loadOlder, hasMore, turnComplete, prependVersion } = useTranscript(sessionId);
+  const mutableTranscript = session?.cli_type === 'opencode' || session?.cli_type === 'opencode-cloud';
+  const { entries, loading, error, loadOlder, hasMore, turnComplete, prependVersion } = useTranscript(sessionId, mutableTranscript);
   const { showToast } = useToast();
   const containerRef = useRef<HTMLDivElement>(null);
   const [isScrolledUp, setIsScrolledUp] = useState(false);

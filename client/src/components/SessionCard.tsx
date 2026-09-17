@@ -45,6 +45,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   const isLocal = session.cli_type === 'opencode';
   const isCloudOpenCode = session.cli_type === 'opencode-cloud';
   const isOpenCode = isLocal || isCloudOpenCode;
+  const previewAgent = isOpenCode ? 'OpenCode' : session.cli_type === 'codex' ? 'Codex' : session.cli_type === 'gemini' ? 'Gemini' : 'Claude';
   const isPaused = session.status === 'paused';
   const isTransitioning = session.status === 'starting' || session.status === 'pausing';
   const canInteract = !isStopped && !isPaused && !isTransitioning;
@@ -63,9 +64,9 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
 
   const { data: previewData, settled: previewSettled } = useApi(fetchPreview, {
     refreshInterval: 20000,
-    // No transcript yet (e.g. a Codex session still in discovery): there is
-    // nothing to preview, and the request would 404.
-    enabled: canInteract && !!session.transcript,
+    // OpenCode stores its conversation in its isolated SQLite state rather
+    // than the JSONL transcript column.
+    enabled: canInteract && (!!session.transcript || isOpenCode),
   });
   const { data: summaryData, settled: summarySettled } = useApi(fetchSummary, {
     refreshInterval: 90000,
@@ -76,7 +77,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   const summary = summaryData?.summary || '';
   const isActive = canInteract;
   // Shimmer only while the first request is in flight; a null answer is a real answer
-  const showPreviewShimmer = isActive && !preview && !previewSettled && !!session.transcript;
+  const showPreviewShimmer = isActive && !preview && !previewSettled && (!!session.transcript || isOpenCode);
   const showSummaryShimmer = isActive && !summary && !summarySettled && serverInfo.aiSummaryEnabled;
 
   const pendingDetail = statusClass === 'waiting' && session.pending_tool
@@ -294,7 +295,7 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
 
       {preview ? (
         <div className="card-preview">
-          <span className="card-preview-label">Claude</span>
+          <span className="card-preview-label">{previewAgent}</span>
           {preview}
         </div>
       ) : showPreviewShimmer ? (

@@ -1,8 +1,9 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import Database from 'better-sqlite3';
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'cc-opencode-cloud-'));
 process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
@@ -124,6 +125,35 @@ describe('Union Alpha launch and messaging', () => {
     assert.equal(delivered.length, 1);
     assert.equal(delivered[0].session.session_id, id);
     assert.equal(delivered[0].text, 'Reply FOLLOWUP_OK');
+
+    // OpenCode does not write JSONL. Its SQLite state must still drive Chat
+    // and card previews even though the Control Center transcript column is null.
+    const openCodeDir = join(options.environment.CC_OPENCODE_SESSION_DIR, 'data', 'opencode');
+    mkdirSync(openCodeDir, { recursive: true });
+    const history = new Database(join(openCodeDir, 'opencode.db'));
+    history.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, metadata TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `);
+    const t = Date.parse('2026-09-16T12:00:00Z');
+    history.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?)').run('root', null, '/tmp/project', 'Root', null, t, t + 4);
+    history.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)').run('user', 'root', t + 1, t + 1, JSON.stringify({ role: 'user', time: { created: t + 1 } }));
+    history.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)').run('up', 'user', 'root', t + 1, t + 1, JSON.stringify({ type: 'text', text: 'Question from OpenCode' }));
+    history.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)').run('assistant', 'root', t + 2, t + 4, JSON.stringify({ role: 'assistant', time: { created: t + 2, completed: t + 4 }, finish: 'stop', tokens: { input: 10, output: 3, cache: { read: 5, write: 0 } } }));
+    history.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)').run('ap', 'assistant', 'root', t + 3, t + 4, JSON.stringify({ type: 'text', text: 'Complete OpenCode answer' }));
+    history.close();
+
+    const transcript = await app.inject({ method: 'GET', url: `/api/sessions/${id}/transcript` });
+    assert.equal(transcript.statusCode, 200, transcript.body);
+    assert.deepEqual(transcript.json().entries.map(entry => [entry.type, entry.content]), [
+      ['user', 'Question from OpenCode'],
+      ['assistant', 'Complete OpenCode answer'],
+    ]);
+    assert.equal(transcript.json().turnComplete, true);
+    assert.deepEqual(transcript.json().contextUsage, { used: 15, output: 3, contextWindow: null });
+    const preview = await app.inject({ method: 'GET', url: `/api/sessions/${id}/preview` });
+    assert.equal(preview.json().text, 'Complete OpenCode answer');
   });
 
   it('does not claim the one-GPU slot and can coexist with a local OpenCode launch', async () => {

@@ -71,7 +71,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const turnCompleteMap = useRef(new Map<string, boolean>());
   const todoStopEvents = useRef<TodoStopEvent[]>([]);
   const todoStopSeq = useRef(0);
-  const refetchMarks = useRef(new Map<string, number>()); // session_id (or '*') → time of request
+  const refetchMarks = useRef(new Map<string, number>()); // session_id (or '*') → monotonic request sequence
+  const refetchSeq = useRef(0);
   const hadInit = useRef(false);
 
   const getTranscriptRefetchMark = useCallback((sessionId: string): number => {
@@ -162,7 +163,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             if (hadInit.current) {
               // Reconnected: open transcript views must catch up on what was
               // written while the socket was down.
-              refetchMarks.current.set('*', Date.now());
+              refetchMarks.current.set('*', ++refetchSeq.current);
               setTranscriptRefetchVersion(v => v + 1);
             }
             hadInit.current = true;
@@ -174,7 +175,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             break;
 
           case 'transcript_ready':
-            refetchMarks.current.set(msg.session_id, Date.now());
+            refetchMarks.current.set(msg.session_id, ++refetchSeq.current);
             setTranscriptRefetchVersion(v => v + 1);
             break;
 

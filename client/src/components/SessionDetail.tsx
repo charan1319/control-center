@@ -67,8 +67,8 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
   const isLocalTransitioning = session.status === 'starting' || session.status === 'pausing';
 
   useEffect(() => {
-    if (isOpenCode && hasTmux) setActiveTab('terminal');
-  }, [isOpenCode, hasTmux, session.session_id]);
+    setActiveTab('transcript');
+  }, [session.session_id]);
 
   // Fetch initial context usage
   useEffect(() => {

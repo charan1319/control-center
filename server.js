@@ -19,6 +19,7 @@ import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
 import * as limits from './limits.js';
 import { LocalModelManager, hasOpenCodeConversation, isWithinDirectory, localPauseDecision, localResumeDecision } from './local-model.js';
+import { getOpenCodePreview, getOpenCodeTranscriptFingerprint, readOpenCodeTranscript } from './opencode-transcript.js';
 
 // Configure web-push VAPID keys (no-op if keys not set)
 if (config.pushEnabled) {
@@ -28,7 +29,8 @@ if (config.pushEnabled) {
 // Global WebSocket clients for dashboard
 const dashboardClients = new Set();
 
-// Transcript file watchers: session_id → { watcher, subscribers: Set<socket>, lastSize, filePath }
+// Transcript watchers. Claude/Codex use append-only file watchers; OpenCode
+// uses a polling fingerprint because it updates SQLite/WAL rows in place.
 const transcriptWatchers = new Map();
 
 // Pending transcript subscriptions for sessions whose transcript path isn't known yet (e.g. Codex)
@@ -1422,15 +1424,81 @@ export async function buildServer(opts = {}) {
     return { armed, searching };
   }
   fastify.decorate('rearmCodexSessions', rearmCodexSessions);
-  fastify.addHook('onClose', async () => codexWatcher.stopAll());
+  fastify.addHook('onClose', async () => {
+    codexWatcher.stopAll();
+    for (const entry of transcriptWatchers.values()) {
+      if (entry.timer) clearInterval(entry.timer);
+      if (entry.watcher) {
+        try { entry.watcher.close(); } catch { /* ignore */ }
+      }
+    }
+    transcriptWatchers.clear();
+    pendingTranscriptSubs.clear();
+  });
 
   // ──────────────────────────────────────────────
   // Transcript watcher helpers
   // ──────────────────────────────────────────────
 
+  function openCodeStateDir(session) {
+    if (!session?.local_session_dir) return null;
+    const root = session.cli_type === 'opencode'
+      ? config.localModelStateRoot
+      : session.cli_type === 'opencode-cloud'
+        ? config.cloudOpenCodeStateRoot
+        : null;
+    return root && isWithinDirectory(session.local_session_dir, root)
+      ? session.local_session_dir
+      : null;
+  }
+
+  function subscribeOpenCodeTranscript(socket, session) {
+    let entry = transcriptWatchers.get(session.session_id);
+    if (entry) {
+      entry.subscribers.add(socket);
+      try {
+        if (socket.readyState === 1) socket.send(JSON.stringify({ type: 'transcript_ready', session_id: session.session_id }));
+      } catch { /* gone */ }
+      return;
+    }
+
+    const stateDir = openCodeStateDir(session);
+    if (!stateDir) return;
+    entry = {
+      kind: 'opencode',
+      subscribers: new Set([socket]),
+      stateDir,
+      fingerprint: getOpenCodeTranscriptFingerprint(stateDir),
+      timer: null,
+    };
+    entry.timer = setInterval(() => {
+      const current = transcriptWatchers.get(session.session_id);
+      if (!current || current.kind !== 'opencode' || current.subscribers.size === 0) return;
+      const fingerprint = getOpenCodeTranscriptFingerprint(current.stateDir);
+      if (!fingerprint || fingerprint === current.fingerprint) return;
+      current.fingerprint = fingerprint;
+      const ready = JSON.stringify({ type: 'transcript_ready', session_id: session.session_id });
+      for (const sub of current.subscribers) {
+        try { if (sub.readyState === 1) sub.send(ready); } catch { /* gone */ }
+      }
+    }, 1000);
+    entry.timer.unref();
+    transcriptWatchers.set(session.session_id, entry);
+    // Establishing the fingerprint can race the view's initial HTTP snapshot:
+    // an update between that GET and this baseline would otherwise look seen.
+    // Force one authoritative refetch after the subscription is attached.
+    try {
+      if (socket.readyState === 1) socket.send(JSON.stringify({ type: 'transcript_ready', session_id: session.session_id }));
+    } catch { /* gone */ }
+  }
+
   function subscribeTranscript(socket, sessionId) {
     if (!sessionId) return;
     const session = db.getSession(sessionId);
+    if (openCodeStateDir(session)) {
+      subscribeOpenCodeTranscript(socket, session);
+      return;
+    }
     if (!session?.transcript) {
       // Transcript not yet known (e.g. Codex discovery in progress) — queue for later
       if (!pendingTranscriptSubs.has(sessionId)) pendingTranscriptSubs.set(sessionId, new Set());
@@ -1555,6 +1623,7 @@ export async function buildServer(opts = {}) {
     if (!entry) return;
     entry.subscribers.delete(socket);
     if (entry.subscribers.size === 0) {
+      if (entry.timer) clearInterval(entry.timer);
       if (entry.watcher) {
         try { entry.watcher.close(); } catch { /* ignore */ }
       }
@@ -2955,6 +3024,8 @@ export async function buildServer(opts = {}) {
   fastify.get('/api/sessions/:id/preview', async (request, reply) => {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
+    const stateDir = openCodeStateDir(session);
+    if (stateDir) return { text: getOpenCodePreview(stateDir, session.cwd) };
     // A known session with no transcript yet is not an error — it has no
     // preview. 404 here only made the client log a console error.
     if (!session.transcript) return { text: null };
@@ -2968,16 +3039,28 @@ export async function buildServer(opts = {}) {
   fastify.get('/api/sessions/:id/transcript', async (request, reply) => {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
-    // Transcript may not exist yet (e.g. Codex sessions where discovery is still polling)
-    if (!session.transcript) return { entries: [], hasMore: false, turnComplete: true };
-
     const limit = clampInt(request.query.limit, 100, 1, 1000);
     const before = request.query.before || null;
     // Entries stamped exactly `before` that the caller already shows. Timestamps
-    // are not unique (Codex writes bursts sharing one), so the cursor is the
-    // oldest visible timestamp plus how many entries at that timestamp are
-    // visible; those are the newest of the "older" set and are dropped.
+    // are not unique, so pagination includes a count at the boundary.
     const skip = clampInt(request.query.skip, 0, 0, 1000);
+
+    const stateDir = openCodeStateDir(session);
+    if (stateDir) {
+      const snapshot = readOpenCodeTranscript(stateDir, session.cwd, { limit, before, skip });
+      return {
+        entries: snapshot.entries,
+        hasMore: snapshot.hasMore,
+        turnComplete: snapshot.turnComplete,
+        ...(snapshot.contextUsage ? { contextUsage: snapshot.contextUsage } : {}),
+      };
+    }
+    // Transcript may not exist yet (e.g. Codex sessions where discovery is still polling)
+    if (!session.transcript) return { entries: [], hasMore: false, turnComplete: true };
+
+    // For JSONL, the cursor is the oldest visible timestamp plus how many
+    // entries at that timestamp are visible; those are the newest of the
+    // "older" set and are dropped.
     const fileSize = getTranscriptSize(session.transcript);
     const baseBytes = limit * 1024;
 

@@ -1,9 +1,10 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import WebSocket from 'ws';
+import Database from 'better-sqlite3';
 
 // ──────────────────────────────────────────────
 // Setup: isolated temp database, real listener (WebSocket streaming)
@@ -11,7 +12,9 @@ import WebSocket from 'ws';
 const tmpDir = mkdtempSync(join(tmpdir(), 'cc-stream-'));
 process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
+process.env.CC_CLOUD_OPENCODE_STATE_ROOT = join(tmpDir, 'cloud-opencode');
 const { buildServer } = await import('../server.js');
+const db = await import('../db.js');
 
 let app;
 let base;
@@ -91,6 +94,65 @@ describe('Transcript streaming', () => {
     writeFileSync(transcript, line('user', 'hello'));
     await injectHook({ event: 'SessionStart', session_id: sid, cwd: '/tmp/stream2', transcript_path: transcript, tmux_session: 'cctest-none' });
     assert.equal(await waitFor('transcript_ready', 1500), null);
+    ws.close();
+  });
+
+  it('refetches OpenCode Chat when SQLite rows are inserted or updated in place', async () => {
+    const sid = 'stream-opencode';
+    const stateDir = join(tmpDir, 'cloud-opencode', sid);
+    db.upsertSession({
+      session_id: sid,
+      cwd: '/tmp/open-project',
+      model: 'opencode/union-alpha',
+      transcript: null,
+      cli_type: 'opencode-cloud',
+    });
+    db.setLocalSessionDir(sid, stateDir);
+
+    const { ws, messages } = await openEvents();
+    ws.send(JSON.stringify({ type: 'subscribe_transcript', session_id: sid }));
+    await sleep(200);
+    const initialReadyCount = messages.filter(
+      message => message.type === 'transcript_ready' && message.session_id === sid,
+    ).length;
+    assert.equal(initialReadyCount, 1, 'subscribing should close the initial GET/baseline race');
+
+    const historyDir = join(stateDir, 'data', 'opencode');
+    mkdirSync(historyDir, { recursive: true });
+    const history = new Database(join(historyDir, 'opencode.db'));
+    history.pragma('journal_mode = WAL');
+    history.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, metadata TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `);
+    const now = Date.now();
+    history.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?)').run('root', null, '/tmp/open-project', 'Root', null, now, now);
+    history.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)').run('assistant', 'root', now + 1, now + 1, JSON.stringify({ role: 'assistant', time: { created: now + 1 } }));
+    history.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)').run('text', 'assistant', 'root', now + 2, now + 2, JSON.stringify({ type: 'text', text: 'partial' }));
+
+    const waitForReadyCount = async (count, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (messages.filter(message => message.type === 'transcript_ready' && message.session_id === sid).length >= count) return true;
+        await sleep(100);
+      }
+      return false;
+    };
+    assert.equal(await waitForReadyCount(initialReadyCount + 1), true, 'database creation should trigger a Chat refetch');
+
+    const second = await openEvents();
+    second.ws.send(JSON.stringify({ type: 'subscribe_transcript', session_id: sid }));
+    assert.ok(
+      await second.waitFor('transcript_ready', 1500),
+      'a later subscriber sharing the watcher should also get an authoritative initial refetch',
+    );
+
+    history.prepare('UPDATE part SET data = ?, time_updated = ? WHERE id = ?')
+      .run(JSON.stringify({ type: 'text', text: 'partial, then completed' }), now + 3, 'text');
+    assert.equal(await waitForReadyCount(initialReadyCount + 2), true, 'an in-place WAL update should trigger another refetch');
+    history.close();
+    second.ws.close();
     ws.close();
   });
 });

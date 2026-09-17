@@ -39,7 +39,7 @@ function isCodexDuplicate(entry: TranscriptEntry, prev: TranscriptEntry[]): bool
   return false;
 }
 
-export function useTranscript(sessionId: string | null) {
+export function useTranscript(sessionId: string | null, mutableTranscript = false) {
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -57,6 +57,9 @@ export function useTranscript(sessionId: string | null) {
   entriesRef.current = entries;
   // Refetch requests older than the initial fetch are already covered by it
   const lastRefetchMark = useRef(0);
+  // An authoritative refetch can supersede the initial request. Only the most
+  // recently started snapshot may commit, or a slower stale GET can win.
+  const fetchGeneration = useRef(0);
 
   // Fetch transcript via HTTP — independent of WebSocket status
   useEffect(() => {
@@ -73,13 +76,16 @@ export function useTranscript(sessionId: string | null) {
     setLoading(true);
     setTurnComplete(true);
     setContextUsage(null);
-    lastRefetchMark.current = Date.now();
+    // Seed from the current monotonic refetch sequence. Any ready event after
+    // this fetch starts must be observed, even if it arrives in the same ms.
+    lastRefetchMark.current = getTranscriptRefetchMark(sessionId);
 
     let cancelled = false;
+    const generation = ++fetchGeneration.current;
 
     api.getTranscript(sessionId, 100)
       .then(data => {
-        if (cancelled) return;
+        if (cancelled || generation !== fetchGeneration.current) return;
         // Live chunks that arrived while the fetch was in flight were already
         // appended to the (cleared) entries by the update effect; keep the ones
         // the response does not contain.
@@ -91,15 +97,15 @@ export function useTranscript(sessionId: string | null) {
         if (data.contextUsage) setContextUsage(data.contextUsage);
       })
       .catch(err => {
-        if (cancelled) return;
+        if (cancelled || generation !== fetchGeneration.current) return;
         setError(err.message);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && generation === fetchGeneration.current) setLoading(false);
       });
 
     return () => { cancelled = true; };
-  }, [sessionId]);
+  }, [sessionId, getTranscriptRefetchMark, getTranscriptUpdates, mutableTranscript]);
 
   // Refetch when the server says the transcript became available after we
   // subscribed, or after a reconnect. The API response is authoritative, so
@@ -110,17 +116,20 @@ export function useTranscript(sessionId: string | null) {
     if (mark <= lastRefetchMark.current) return;
     lastRefetchMark.current = mark;
     let cancelled = false;
+    const generation = ++fetchGeneration.current;
     api.getTranscript(sessionId, 100)
       .then(data => {
-        if (cancelled) return;
+        if (cancelled || generation !== fetchGeneration.current) return;
         const queued = getTranscriptUpdates(sessionId).flat();
-        // Pages the user had scrolled up to are older than the fetched tail and
-        // still valid (the file is append-only): keep them in front of it.
+        // Keep pages older than the fetched tail. OpenCode updates its latest
+        // rows in place, so its overlapping tail must be replaced rather than
+        // content-deduped against stale versions.
         let keptOlder = 0;
         setEntries(prev => {
           const head = data.entries.find(e => e.timestamp)?.timestamp;
           const older = head ? prev.filter(e => e.timestamp && e.timestamp < head) : [];
           keptOlder = older.length;
+          if (mutableTranscript) return [...older, ...data.entries];
           return mergeNewer([...older, ...data.entries], [...prev, ...queued]);
         });
         if (keptOlder === 0) setHasMore(data.hasMore); // else hasMore still describes the oldest kept page
@@ -128,9 +137,12 @@ export function useTranscript(sessionId: string | null) {
         if (data.turnComplete !== undefined) setTurnComplete(data.turnComplete);
         if (data.contextUsage) setContextUsage(data.contextUsage);
       })
-      .catch(() => { /* the next update or refetch will catch up */ });
+      .catch(() => { /* the next update or refetch will catch up */ })
+      .finally(() => {
+        if (!cancelled && generation === fetchGeneration.current) setLoading(false);
+      });
     return () => { cancelled = true; };
-  }, [sessionId, transcriptRefetchVersion, getTranscriptRefetchMark, getTranscriptUpdates]);
+  }, [sessionId, transcriptRefetchVersion, getTranscriptRefetchMark, getTranscriptUpdates, mutableTranscript]);
 
   // Subscribe to live transcript updates via WebSocket (separate from fetch)
   useEffect(() => {
