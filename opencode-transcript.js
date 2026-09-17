@@ -120,7 +120,7 @@ export function getOpenCodeTranscriptFingerprint(stateDir) {
 function readEventRows(db, { before = null, maxRows = null } = {}) {
   const beforeMs = before ? Date.parse(before) : null;
   return db.prepare(`
-    SELECT source, event_id, time_created, payload, message_data
+    SELECT source, event_id, time_created, payload, message_data, root_id
     FROM (
       SELECT 'part' AS source, p.id AS event_id, p.time_created,
              p.data AS payload, m.data AS message_data,
@@ -135,7 +135,6 @@ function readEventRows(db, { before = null, maxRows = null } = {}) {
           CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') END = 'tool'
           OR COALESCE(CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.text') END, '') <> ''
         )
-
       UNION ALL
 
       SELECT 'error' AS source, m.id AS event_id, COALESCE(m.time_updated, m.time_created) AS time_created,
@@ -182,6 +181,9 @@ function entriesFromRows(rows) {
         type: message.role,
         content: part.text,
         timestamp,
+        ...(message.role === 'assistant' && message.parentID
+          ? { group_id: `opencode:${row.root_id || ''}:${message.parentID}` }
+          : {}),
         ...(message.role === 'assistant' && message.finish
           ? { stop_reason: message.finish === 'stop' ? 'end_turn' : message.finish }
           : {}),

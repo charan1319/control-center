@@ -331,6 +331,95 @@ describe('OpenCode SQLite transcript adapter', () => {
     assert.equal(getOpenCodePreview(fixture.stateDir, PROJECT_DIR), newAnswer);
   });
 
+  it('preserves every unknown-finish chunk and annotates its stable logical turn', (t) => {
+    const fixture = createFixture(t);
+    fixture.session({ id: 'ses_root', created: 3_000, updated: 3_900 });
+    fixture.message({
+      id: 'msg_user', sessionId: 'ses_root', created: 3_100,
+      data: userMessage(3_100),
+    });
+    fixture.part({
+      id: 'prt_user', messageId: 'msg_user', sessionId: 'ses_root', created: 3_101,
+      data: { type: 'text', text: 'Give me the full assessment.' },
+    });
+
+    const addAssistantText = ({ id, partId, created, finish, text }) => {
+      fixture.message({
+        id, sessionId: 'ses_root', created, updated: created + 9,
+        data: assistantMessage(created, {
+          parentID: 'msg_user', completed: created + 9, finish,
+        }),
+      });
+      fixture.part({
+        id: partId, messageId: id, sessionId: 'ses_root', created: created + 1,
+        data: { type: 'text', text },
+      });
+    };
+
+    addAssistantText({
+      id: 'msg_draft_1', partId: 'prt_draft_1', created: 3_200, finish: 'unknown',
+      text: '## My assessment\n\nThis first attempt was truncated and restarted.',
+    });
+    addAssistantText({
+      id: 'msg_draft_2', partId: 'prt_draft_2', created: 3_300, finish: 'unknown',
+      text: '## Bottom line\n\nThis second attempt was also restarted.',
+    });
+    addAssistantText({
+      id: 'msg_final_start', partId: 'prt_final_start', created: 3_400, finish: 'unknown',
+      text: '# Consolidated assessment\n\nThis is the retained beginning.',
+    });
+    addAssistantText({
+      id: 'msg_final_middle', partId: 'prt_final_middle', created: 3_500, finish: 'unknown',
+      text: '## Assessment (continued)\n\nThis is the retained middle.',
+    });
+    addAssistantText({
+      id: 'msg_final_end', partId: 'prt_final_end', created: 3_600, finish: 'stop',
+      text: '5. (continued) This is the retained end.',
+    });
+
+    const transcript = readOpenCodeTranscript(fixture.stateDir);
+    const assistants = transcript.entries.filter(entry => entry.type === 'assistant');
+    assert.deepEqual(assistants.map(entry => entry.content), [
+      '## My assessment\n\nThis first attempt was truncated and restarted.',
+      '## Bottom line\n\nThis second attempt was also restarted.',
+      '# Consolidated assessment\n\nThis is the retained beginning.',
+      '## Assessment (continued)\n\nThis is the retained middle.',
+      '5. (continued) This is the retained end.',
+    ]);
+    assert.equal(new Set(assistants.map(entry => entry.group_id)).size, 1);
+    assert.match(assistants[0].group_id, /^opencode:ses_root:msg_user$/);
+    assert.equal(assistants.at(-1).stop_reason, 'end_turn');
+  });
+
+  it('keeps an unknown-finish response when no replacement exists', (t) => {
+    const fixture = createFixture(t);
+    fixture.session({ id: 'ses_root', created: 4_000, updated: 4_300 });
+    fixture.message({
+      id: 'msg_user', sessionId: 'ses_root', created: 4_100,
+      data: userMessage(4_100),
+    });
+    fixture.part({
+      id: 'prt_user', messageId: 'msg_user', sessionId: 'ses_root', created: 4_101,
+      data: { type: 'text', text: 'Answer briefly.' },
+    });
+    fixture.message({
+      id: 'msg_answer', sessionId: 'ses_root', created: 4_200, updated: 4_210,
+      data: assistantMessage(4_200, {
+        parentID: 'msg_user', completed: 4_210, finish: 'unknown',
+      }),
+    });
+    fixture.part({
+      id: 'prt_answer', messageId: 'msg_answer', sessionId: 'ses_root', created: 4_201,
+      data: { type: 'text', text: 'This is the only available response.' },
+    });
+
+    const transcript = readOpenCodeTranscript(fixture.stateDir);
+    assert.deepEqual(
+      transcript.entries.filter(entry => entry.type === 'assistant').map(entry => entry.content),
+      ['This is the only available response.'],
+    );
+  });
+
   it('distinguishes busy, stopped, and terminal-error turns', (t) => {
     const fixture = createFixture(t);
     fixture.session({ id: 'ses_root', created: 10_000, updated: 10_500 });

@@ -84,6 +84,9 @@ export interface TranscriptEntry {
   is_error?: boolean;
   timestamp?: string;
   stop_reason?: string;
+  // Consecutive provider chunks belonging to one logical assistant response.
+  // OpenCode uses this when a nonterminal response is continued in a new row.
+  group_id?: string;
 }
 
 export interface ScheduledMessage {

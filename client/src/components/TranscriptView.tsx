@@ -5,6 +5,7 @@ import { useToast } from './Toast';
 import { RunningAgents } from './RunningAgents';
 import { formatToolDetail, getStatusClass } from '../utils';
 import type { TranscriptEntry, Session, FileInfo } from '../types';
+import { prepareOpenCodeEntries } from '../opencode-display.js';
 import './TranscriptView.css';
 
 // ─── Inline text formatting (no markdown library) ───
@@ -160,7 +161,7 @@ interface PairedEntry {
 
 function pairEntries(entries: TranscriptEntry[]): PairedEntry[] {
   // Filter out entries with empty content (these render as empty bars)
-  const filtered = entries.filter(e => {
+  const filtered = prepareOpenCodeEntries(entries).filter((e: TranscriptEntry) => {
     if (e.type === 'tool_use') return true; // tool_use always has tool_name
     if (e.type === 'tool_result') return true; // tool_result paired with tool_use
     const content = typeof e.content === 'string' ? e.content.trim() : '';
