@@ -2148,6 +2148,12 @@ export async function buildServer(opts = {}) {
     if (auto_continue === 1 && session.cli_type !== 'claude') {
       return reply.status(400).send({ error: 'Automatic limit continuation is currently available for Claude sessions' });
     }
+    if (auto_continue === 1 && session.auto_continue !== 1) {
+      // A deliberate off -> on toggle is the one action that may supersede a
+      // prior cancellation. Free its dedupe key so discovery can create a new
+      // row; an individual row's Cancel button must otherwise remain final.
+      db.releaseCancelledAutoDedupeKeys(request.params.id);
+    }
     db.updateSession(request.params.id, { label, tmux_target, project, pulse_enabled, auto_approve, compact_threshold, auto_continue });
     if (auto_continue === 0) db.cancelAutoScheduledMessages(request.params.id);
 
@@ -4609,7 +4615,21 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
         const limit = limits.readClaudeLimitFromTranscript(session.transcript);
         if (!limit?.detectedAt) continue; // cannot safely tell whether work resumed after it
         const plan = autoContinuationPlan({ limit, now });
-        if (!plan) continue;
+        if (!plan) {
+          // A matching row may already be due when a repeated rejection is
+          // first observed (for example after a server restart). Refresh its
+          // activity cutoff, but never create a surprise job for an old limit.
+          const pastPlan = autoContinuationPlan({ limit, now: 0 });
+          if (pastPlan) {
+            db.refreshPendingAutoScheduledMessage({
+              dedupe_key: `${session.session_id}:${pastPlan.dedupeKey}`,
+              message: continuation,
+              scheduled_for: pastPlan.scheduledFor,
+              triggered_at: limit.detectedAt,
+            });
+          }
+          continue;
+        }
         const row = db.createScheduledMessage({
           session_id: session.session_id,
           message: continuation,
@@ -4649,9 +4669,24 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
         // dialog. Keep it pending and try again after the dialog clears.
         if (current?.status === 'waiting_permission' || current?.status === 'paused' || current?.status === 'pausing' || current?.status === 'starting') continue;
         if (message.kind === 'limit_reset') {
-          if (!current || current.auto_continue !== 1 ||
-              (message.triggered_at && limits.hasClaudeActivityAfter(current.transcript, message.triggered_at))) {
+          const scheduledForMs = Date.parse(message.scheduled_for || '');
+          const resetAt = Number.isFinite(scheduledForMs)
+            ? new Date(scheduledForMs - AUTO_CONTINUE_GRACE_MS).toISOString()
+            : message.triggered_at;
+          const cancellationReason = !current
+            ? 'session_missing'
+            : current.auto_continue !== 1
+              ? 'auto_continue_disabled'
+              : message.triggered_at && limits.hasClaudeActivityAfter(current.transcript, message.triggered_at, { humanSince: resetAt })
+                ? 'session_resumed'
+                : null;
+          if (cancellationReason) {
             db.cancelScheduledMessage(message.session_id, message.id);
+            fastify.log.info({
+              session_id: message.session_id,
+              scheduled_message_id: message.id,
+              reason: cancellationReason,
+            }, 'cancelled scheduled limit-reset message');
             continue;
           }
         }

@@ -817,8 +817,8 @@ const scheduledStmts = {
     VALUES (@session_id, @message, @scheduled_for, @kind, @dedupe_key, @triggered_at, @after_limit_reset)
     ON CONFLICT(dedupe_key) DO UPDATE SET
       message=excluded.message, scheduled_for=excluded.scheduled_for,
-      triggered_at=excluded.triggered_at, status='pending', attempts=0, last_error=NULL
-    WHERE scheduled_messages.status='cancelled' AND excluded.kind='limit_reset'
+      triggered_at=excluded.triggered_at
+    WHERE scheduled_messages.status='pending' AND excluded.kind='limit_reset'
   `),
   get: db.prepare(`SELECT * FROM scheduled_messages WHERE id=@id`),
   list: db.prepare(`
@@ -877,6 +877,16 @@ const scheduledStmts = {
     UPDATE scheduled_messages SET message=@message
     WHERE kind='limit_reset' AND status='pending'
   `),
+  refreshPendingAuto: db.prepare(`
+    UPDATE scheduled_messages
+    SET message=@message, scheduled_for=@scheduled_for, triggered_at=@triggered_at
+    WHERE dedupe_key=@dedupe_key AND kind='limit_reset' AND status='pending'
+  `),
+  releaseCancelledAutoDedupeKeys: db.prepare(`
+    UPDATE scheduled_messages SET dedupe_key=NULL
+    WHERE session_id=@session_id AND kind='limit_reset' AND status='cancelled'
+      AND dedupe_key IS NOT NULL
+  `),
 };
 
 export function createScheduledMessage({ session_id, message, scheduled_for, kind = 'manual', dedupe_key = null, triggered_at = null, after_limit_reset = 0 }) {
@@ -899,6 +909,12 @@ export function cancelAutoScheduledMessages(session_id) { return scheduledStmts.
 export function cancelOtherAutoScheduledMessages(session_id, keep_id) { return scheduledStmts.cancelOtherAuto.run({ session_id, keep_id }); }
 export function getAutoContinueSessions() { return scheduledStmts.autoSessions.all(); }
 export function updatePendingAutoMessageText(message) { return scheduledStmts.updatePendingAutoText.run({ message }); }
+export function refreshPendingAutoScheduledMessage({ dedupe_key, message, scheduled_for, triggered_at }) {
+  return scheduledStmts.refreshPendingAuto.run({ dedupe_key, message, scheduled_for, triggered_at });
+}
+export function releaseCancelledAutoDedupeKeys(session_id) {
+  return scheduledStmts.releaseCancelledAutoDedupeKeys.run({ session_id });
+}
 
 const settingsStmts = {
   get: db.prepare('SELECT value FROM app_settings WHERE key=@key'),

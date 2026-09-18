@@ -8,7 +8,7 @@ const tmpDir = mkdtempSync(join(tmpdir(), 'cc-scheduled-'));
 process.env.CC_DB_PATH = join(tmpDir, 'test.sqlite');
 process.env.CC_PORT = '0';
 
-const { readClaudeLimitFromTranscript } = await import('../limits.js');
+const { readClaudeLimitFromTranscript, hasClaudeActivityAfter } = await import('../limits.js');
 const { buildServer, autoContinuationPlan } = await import('../server.js');
 
 const deliveries = [];
@@ -109,6 +109,51 @@ describe('Claude limit reset planning', () => {
       limit: { status: 'rejected', resetsAt: 'not-a-date' },
       now: resetMs - 1,
     }), null);
+  });
+
+  it('does not mistake local commands or task notifications for resumed work', () => {
+    const transcript = join(tmpDir, 'local-command-after-limit.jsonl');
+    const rejectedAt = '2026-09-17T17:07:03.565Z';
+    writeFileSync(transcript, [
+      JSON.stringify({
+        type: 'assistant', timestamp: rejectedAt,
+        message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'Limit reached' }] },
+        quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: 1789671600 },
+      }),
+      JSON.stringify({
+        type: 'user', timestamp: '2026-09-17T17:33:18.108Z', isMeta: true,
+        message: { role: 'user', content: '<local-command-caveat>Local command output follows.</local-command-caveat>' },
+      }),
+      JSON.stringify({
+        type: 'user', timestamp: '2026-09-17T17:33:18.109Z',
+        message: { role: 'user', content: '<command-name>/login</command-name>\n<command-message>login</command-message>' },
+      }),
+      JSON.stringify({
+        type: 'user', timestamp: '2026-09-17T17:33:18.110Z',
+        message: { role: 'user', content: '<local-command-stdout>Login successful</local-command-stdout>' },
+      }),
+      JSON.stringify({
+        type: 'queue-operation', operation: 'enqueue', timestamp: '2026-09-17T17:34:00.000Z',
+        content: '<task-notification><status>failed</status><summary>Background agent hit the same limit</summary></task-notification>',
+      }),
+      JSON.stringify({
+        type: 'queue-operation', operation: 'enqueue', timestamp: '2026-09-17T17:34:00.500Z',
+        content: '<agent-message agent-id="reviewer">The focused checks pass.</agent-message>',
+      }),
+      JSON.stringify({
+        type: 'user', timestamp: '2026-09-17T17:34:01.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: 'ok' }] },
+      }),
+    ].join('\n') + '\n');
+
+    assert.equal(hasClaudeActivityAfter(transcript, rejectedAt), false);
+
+    appendFileSync(transcript, JSON.stringify({
+      type: 'user', timestamp: '2026-09-17T17:35:00.000Z',
+      promptSource: 'typed', origin: { kind: 'human' },
+      message: { role: 'user', content: 'Resume manually now.' },
+    }) + '\n');
+    assert.equal(hasClaudeActivityAfter(transcript, rejectedAt), true);
   });
 });
 
@@ -293,6 +338,19 @@ describe('scheduled message API', () => {
     })).json().messages;
     assert.equal(cancelled[0].status, 'cancelled');
 
+    const reenabled = await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${id}`,
+      payload: { auto_continue: 1 },
+    });
+    assert.equal(reenabled.statusCode, 200);
+    await app.runMessageScheduler(Date.now());
+    const afterReenable = (await app.inject({
+      method: 'GET', url: `/api/sessions/${id}/scheduled-messages`,
+    })).json().messages;
+    assert.equal(afterReenable.filter(message => message.status === 'pending').length, 1);
+    assert.equal(afterReenable.filter(message => message.status === 'cancelled').length, 1);
+
     const codexId = 'schedule-codex';
     await startSession(codexId, { cliType: 'codex' });
     const codexToggle = await app.inject({
@@ -301,6 +359,153 @@ describe('scheduled message API', () => {
       payload: { auto_continue: 1 },
     });
     assert.equal(codexToggle.statusCode, 400);
+  });
+
+  it('delivers automatic continuation despite Claude local-command bookkeeping after the limit', async () => {
+    const id = 'schedule-auto-after-login';
+    const transcript = join(tmpDir, `${id}.jsonl`);
+    const triggeredMs = Date.now();
+    const resetAtSeconds = Math.ceil((triggeredMs + 2 * 60_000) / 1000);
+    writeFileSync(transcript, JSON.stringify({
+      type: 'assistant',
+      timestamp: new Date(triggeredMs).toISOString(),
+      message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'Limit reached' }] },
+      quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: resetAtSeconds },
+    }) + '\n');
+    await startSession(id, { transcript });
+    const enabled = await app.inject({
+      method: 'PATCH', url: `/api/sessions/${id}`, payload: { auto_continue: 1 },
+    });
+    assert.equal(enabled.statusCode, 200);
+
+    await app.runMessageScheduler(triggeredMs);
+    appendFileSync(transcript, [
+      JSON.stringify({
+        type: 'user', timestamp: new Date(triggeredMs + 1_000).toISOString(), isMeta: true,
+        message: { role: 'user', content: '<local-command-caveat>Local command output follows.</local-command-caveat>' },
+      }),
+      JSON.stringify({
+        type: 'user', timestamp: new Date(triggeredMs + 1_001).toISOString(),
+        message: { role: 'user', content: '<command-name>/login</command-name>\n<command-message>login</command-message>' },
+      }),
+      JSON.stringify({
+        type: 'user', timestamp: new Date(triggeredMs + 1_002).toISOString(),
+        message: { role: 'user', content: '<local-command-stdout>Login successful</local-command-stdout>' },
+      }),
+      JSON.stringify({
+        type: 'queue-operation', operation: 'enqueue', timestamp: new Date(triggeredMs + 2_000).toISOString(),
+        content: '<task-notification><status>failed</status><summary>Background agent hit the same limit</summary></task-notification>',
+      }),
+    ].join('\n') + '\n');
+
+    const dueMs = resetAtSeconds * 1000 + 60_000;
+    await app.runMessageScheduler(dueMs);
+    const row = (await app.inject({
+      method: 'GET', url: `/api/sessions/${id}/scheduled-messages`,
+    })).json().messages[0];
+    assert.equal(row.status, 'sent');
+    assert.equal(row.attempts, 1);
+    assert.equal(deliveries.filter(item => item.sessionId === id).length, 1);
+  });
+
+  it('does not treat a human retry before reset as a successful manual resume', async () => {
+    const id = 'schedule-auto-before-reset-retry';
+    const transcript = join(tmpDir, `${id}.jsonl`);
+    const triggeredMs = Date.now();
+    const resetAtSeconds = Math.ceil((triggeredMs + 2 * 60_000) / 1000);
+    writeFileSync(transcript, JSON.stringify({
+      timestamp: new Date(triggeredMs).toISOString(),
+      quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: resetAtSeconds },
+    }) + '\n');
+    await startSession(id, { transcript });
+    assert.equal((await app.inject({
+      method: 'PATCH', url: `/api/sessions/${id}`, payload: { auto_continue: 1 },
+    })).statusCode, 200);
+    await app.runMessageScheduler(triggeredMs);
+
+    appendFileSync(transcript, JSON.stringify({
+      type: 'user', timestamp: new Date(triggeredMs + 1_000).toISOString(),
+      promptSource: 'user', origin: { kind: 'human' },
+      message: { role: 'user', content: 'Try to continue.' },
+    }) + '\n');
+    const dueMs = resetAtSeconds * 1000 + 60_000;
+    await app.runMessageScheduler(dueMs);
+
+    const row = (await app.inject({
+      method: 'GET', url: `/api/sessions/${id}/scheduled-messages`,
+    })).json().messages[0];
+    assert.equal(row.status, 'sent');
+    assert.equal(row.attempts, 1);
+    assert.equal(deliveries.filter(item => item.sessionId === id).length, 1);
+  });
+
+  it('keeps an explicitly cancelled automatic continuation cancelled', async () => {
+    const id = 'schedule-auto-explicit-cancel';
+    const transcript = join(tmpDir, `${id}.jsonl`);
+    const triggeredMs = Date.now();
+    const resetAtSeconds = Math.ceil((triggeredMs + 2 * 60_000) / 1000);
+    writeFileSync(transcript, JSON.stringify({
+      timestamp: new Date(triggeredMs).toISOString(),
+      quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: resetAtSeconds },
+    }) + '\n');
+    await startSession(id, { transcript });
+    assert.equal((await app.inject({
+      method: 'PATCH', url: `/api/sessions/${id}`, payload: { auto_continue: 1 },
+    })).statusCode, 200);
+    await app.runMessageScheduler(triggeredMs);
+    let row = (await app.inject({
+      method: 'GET', url: `/api/sessions/${id}/scheduled-messages`,
+    })).json().messages[0];
+
+    assert.equal((await app.inject({
+      method: 'DELETE', url: `/api/sessions/${id}/scheduled-messages/${row.id}`,
+    })).statusCode, 200);
+    await app.runMessageScheduler(triggeredMs + 5_000);
+    row = (await app.inject({
+      method: 'GET', url: `/api/sessions/${id}/scheduled-messages`,
+    })).json().messages[0];
+    assert.equal(row.status, 'cancelled');
+    assert.equal(row.attempts, 0);
+    assert.equal(deliveries.some(item => item.sessionId === id), false);
+  });
+
+  it('refreshes the activity cutoff when the same reset rejects a later turn', async () => {
+    const id = 'schedule-auto-repeated-rejection';
+    const transcript = join(tmpDir, `${id}.jsonl`);
+    const firstRejectedMs = Date.now();
+    const resetAtSeconds = Math.ceil((firstRejectedMs + 2 * 60_000) / 1000);
+    const firstRejectedAt = new Date(firstRejectedMs).toISOString();
+    const secondRejectedAt = new Date(firstRejectedMs + 2_000).toISOString();
+    writeFileSync(transcript, JSON.stringify({
+      timestamp: firstRejectedAt,
+      quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: resetAtSeconds },
+    }) + '\n');
+    await startSession(id, { transcript });
+    assert.equal((await app.inject({
+      method: 'PATCH', url: `/api/sessions/${id}`, payload: { auto_continue: 1 },
+    })).statusCode, 200);
+    await app.runMessageScheduler(firstRejectedMs);
+
+    appendFileSync(transcript, [
+      JSON.stringify({
+        type: 'assistant', timestamp: new Date(firstRejectedMs + 1_000).toISOString(),
+        message: { role: 'assistant', model: 'claude-fable-5-1', content: [{ type: 'text', text: 'A brief alternate allowance worked.' }] },
+      }),
+      JSON.stringify({
+        timestamp: secondRejectedAt,
+        quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: resetAtSeconds },
+      }),
+    ].join('\n') + '\n');
+    // The later rejection is first discovered just after the row became due.
+    // Its cutoff still has to supersede the earlier assistant activity.
+    await app.runMessageScheduler(resetAtSeconds * 1000 + 60_001);
+    const row = (await app.inject({
+      method: 'GET', url: `/api/sessions/${id}/scheduled-messages`,
+    })).json().messages[0];
+    assert.equal(row.status, 'sent');
+    assert.equal(row.attempts, 1);
+    assert.equal(row.triggered_at, secondRejectedAt);
+    assert.equal(deliveries.filter(item => item.sessionId === id).length, 1);
   });
 
   it('dispatches a due message exactly once through the injected sender', async () => {
@@ -336,6 +541,7 @@ describe('scheduled message API', () => {
     const activityCases = [
       {
         suffix: 'human',
+        afterReset: true,
         record: (timestamp) => ({
           type: 'user',
           timestamp,
@@ -347,6 +553,7 @@ describe('scheduled message API', () => {
       },
       {
         suffix: 'assistant',
+        afterReset: false,
         record: (timestamp) => ({
           type: 'assistant',
           timestamp,
@@ -383,8 +590,9 @@ describe('scheduled message API', () => {
       assert.equal(messages[0].status, 'pending');
       assert.equal(messages[0].triggered_at, triggeredAt);
 
-      const activityAt = new Date(triggeredMs + 1_000).toISOString();
-      assert.ok(Date.parse(activityAt) < resetAtSeconds * 1000);
+      const activityAt = new Date(activity.afterReset
+        ? resetAtSeconds * 1000 + 1_000
+        : triggeredMs + 1_000).toISOString();
       appendFileSync(transcript, JSON.stringify(activity.record(activityAt)) + '\n');
       await app.runMessageScheduler(Date.parse(messages[0].scheduled_for) + 1_000);
 

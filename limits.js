@@ -24,6 +24,7 @@
 import { readFileSync, readdirSync, statSync, openSync, readSync, fstatSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { classifySystemInjection } from './transcript.js';
 
 const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const CACHE_MS = 60_000;
@@ -153,9 +154,19 @@ export function readClaudeLimitFromTranscript(path, maxBytes = 524288) {
 // True when the target session has genuinely moved on since a rejection. This
 // prevents an old reset job from interrupting work that the user already
 // resumed manually (or that Claude completed through an alternate allowance).
-export function hasClaudeActivityAfter(path, since, maxBytes = 2 * 1024 * 1024) {
+export function hasClaudeActivityAfter(path, since, options = {}) {
+  // Keep accepting the old numeric third argument for callers outside this
+  // module, while allowing the scheduler to use a later boundary for human
+  // input. A retry before the quota resets cannot have resumed the session;
+  // a real assistant response after the rejection can.
+  const activityOptions = options && typeof options === 'object' ? options : {};
+  const maxBytes = typeof options === 'number'
+    ? options
+    : activityOptions.maxBytes ?? 2 * 1024 * 1024;
   const sinceMs = Date.parse(since || '');
   if (!Number.isFinite(sinceMs)) return false;
+  const requestedHumanSinceMs = Date.parse(activityOptions.humanSince || '');
+  const humanSinceMs = Number.isFinite(requestedHumanSinceMs) ? requestedHumanSinceMs : sinceMs;
   for (const line of tailLines(path, maxBytes)) {
     let obj;
     try { obj = JSON.parse(line); } catch { continue; }
@@ -163,13 +174,29 @@ export function hasClaudeActivityAfter(path, since, maxBytes = 2 * 1024 * 1024) 
     if (!Number.isFinite(at) || at <= sinceMs) continue;
     if (obj.quotaLimits) continue; // repeated synthetic rejection, not resumed work
     if (obj.type === 'queue-operation' && obj.operation === 'enqueue' && typeof obj.content === 'string') {
-      if (!obj.content.trimStart().startsWith('<agent-message')) return true;
+      // Claude stores task notifications, peer messages, and other transport
+      // records in the same queue as user-authored prompts. They do not mean
+      // that the human resumed the session.
+      if (obj.content.trimStart().startsWith('<agent-message') ||
+          classifySystemInjection(obj.content, obj.timestamp, obj)) continue;
+      if (at > humanSinceMs) return true;
       continue;
     }
     if (obj.type === 'user') {
-      if (obj.isMeta === true || obj.promptSource === 'system' || obj.sourceToolAssistantUUID) continue;
+      if (obj.isSidechain === true || obj.isMeta === true || obj.promptSource === 'system' || obj.sourceToolAssistantUUID) continue;
       if (obj.origin?.kind === 'peer' || obj.origin?.kind === 'task-notification') continue;
-      return true;
+      const content = obj.message?.content;
+      const text = typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content.filter(block => block?.type === 'text').map(block => block.text || '').join('\n')
+          : '';
+      if (text && classifySystemInjection(text, obj.timestamp, obj)) continue;
+      // A user record containing only tool results is model/tool plumbing even
+      // when an older Claude release omitted sourceToolAssistantUUID.
+      if (Array.isArray(content) && content.length > 0 && content.every(block => block?.type === 'tool_result')) continue;
+      if (at > humanSinceMs) return true;
+      continue;
     }
     if (obj.type === 'assistant' && obj.message?.model !== '<synthetic>') return true;
   }
