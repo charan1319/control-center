@@ -1,4 +1,5 @@
 import { openSync, closeSync, readSync, fstatSync, existsSync, statSync, readdirSync, readFileSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 
 /**
  * Read the last `maxBytes` of a JSONL transcript and return parsed user/assistant turns.
@@ -625,6 +626,122 @@ export function readCodexModel(filePath, maxBytes = 512 * 1024) {
       return null;
     } finally { closeSync(fd); }
   } catch { return null; }
+}
+
+// The directory a Claude conversation was started in: the cwd on the first
+// record that carries one. Claude files a conversation under that directory's
+// project folder, so `claude --resume` has to run there. Resumed from a
+// subdirectory the agent had since moved into, Claude keeps appending to the
+// original file but reports a transcript_path built from the new directory —
+// one that never exists — and the chat view goes blank. Reads only the head.
+export function readClaudeStartCwd(filePath, maxBytes = 65536) {
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const { size } = fstatSync(fd);
+      if (size === 0) return null;
+      const len = Math.min(maxBytes, size);
+      const buf = Buffer.allocUnsafe(len);
+      readSync(fd, buf, 0, len, 0);
+      for (const line of buf.toString('utf8').split('\n')) {
+        const t = line.trim();
+        if (!t || t.indexOf('"cwd"') === -1) continue;
+        try {
+          const obj = JSON.parse(t);
+          if (typeof obj.cwd === 'string' && obj.cwd) return obj.cwd;
+        } catch { /* a truncated final line */ }
+      }
+      return null;
+    } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
+// The directory to resume a Claude conversation from. Claude names the project
+// folder a transcript lives in after the directory the conversation started in,
+// with every character that is not a letter or digit replaced by '-'; checked
+// against all 31 transcripts here, including 8 whose cwd later drifted. So the
+// right candidate is the one that maps to that folder: the transcript's first
+// cwd, else the row's cwd or a directory above it. Failing all of those (a
+// folder name Claude shortened, say), the first cwd, else nothing.
+export function claudeResumeDir(transcriptPath, rowCwd) {
+  const folder = basename(dirname(transcriptPath || ''));
+  const first = readClaudeStartCwd(transcriptPath);
+  const candidates = [first];
+  for (let d = rowCwd; d && d !== dirname(d); d = dirname(d)) candidates.push(d);
+  const match = candidates.find(c => c && c.replace(/[^a-zA-Z0-9]/g, '-') === folder && existsSync(c));
+  return match ?? (first && existsSync(first) ? first : null);
+}
+
+// Whether a Claude session still had background work going when its transcript
+// stops, though its last turn had ended. A turn can finish with `end_turn`
+// while an Agent or Bash it launched with run_in_background carries on, and a
+// host restart kills that silently; isLastTurnComplete reads it as idle.
+//
+// A launch counts once its result says it started ("Command running in
+// background with ID: <task>", "Async agent launched successfully … agentId:
+// <task>"); a denied one never ran. It is finished by a completion notification
+// naming its `<tool-use-id>`, or by a TaskStop/KillShell naming its task id.
+// Checked against every background launch in the transcripts here: 242 of 255
+// are matched by the tag, and the rest were denied, stopped, or never reported
+// back. Also pending: a notification delivered after the last finished reply,
+// which the agent was in the middle of answering.
+//
+// Only a record that delivers a notification counts, never text that merely
+// mentions one: a system-prompt snapshot describes `<task-notification>`, users
+// ask about it, and an agent grepping a transcript quotes a `<tool-use-id>` —
+// any of which, matched as raw text, called an idle session busy or a running
+// launch finished.
+const COMPLETION_TAG = /<tool-use-id>(toolu_[A-Za-z0-9_]+)<\/tool-use-id>/g;
+function deliveredNotification(obj) {
+  const notice = (t) => (typeof t === 'string' && t.trimStart().startsWith('<task-notification>') ? t : null);
+  const fromBlocks = (c) => (Array.isArray(c) ? c.map(b => (b?.type === 'text' ? notice(b.text) : null)).find(Boolean) ?? null : notice(c));
+  if (obj.type === 'queue-operation' && obj.operation === 'enqueue') return notice(obj.content);
+  if (obj.type === 'attachment' && obj.attachment?.type === 'queued_command') return fromBlocks(obj.attachment.prompt);
+  if (obj.type === 'user') return fromBlocks(obj.message?.content);
+  return null;
+}
+export function hasPendingBackgroundWork(filePath) {
+  if (!filePath || !existsSync(filePath)) return false;
+  const launches = new Map();          // tool_use id -> task id once it started, else null
+  const finished = new Set();          // tool_use ids with a completion notification
+  const stoppedTasks = new Set();      // task ids stopped by the agent
+  let index = 0;
+  let lastReply = -1;
+  let lastNotification = -1;
+  eachJsonl(filePath, (obj) => {
+    index++;
+    const notification = deliveredNotification(obj);
+    if (notification) {
+      lastNotification = index;
+      for (const [, id] of notification.matchAll(COMPLETION_TAG)) finished.add(id);
+    }
+    const content = obj.message?.content;
+    if (obj.type === 'assistant') {
+      const sr = obj.message?.stop_reason;
+      if (sr && sr !== 'tool_use') lastReply = index;
+    }
+    if (!Array.isArray(content)) return;
+    for (const b of content) {
+      if (b?.type === 'tool_use') {
+        if (b.input?.run_in_background === true) launches.set(b.id, null);
+        const stopped = b.input?.task_id ?? b.input?.shell_id;
+        if (['TaskStop', 'KillShell', 'KillBash'].includes(b.name) && typeof stopped === 'string') stoppedTasks.add(stopped);
+      } else if (b?.type === 'tool_result' && launches.has(b.tool_use_id)) {
+        const text = typeof b.content === 'string' ? b.content : JSON.stringify(b.content ?? '');
+        const task = /running in background with ID: ([A-Za-z0-9_-]+)/.exec(text)?.[1]
+          ?? (/Async agent launched/.test(text) ? (/agentId: ([A-Za-z0-9_-]+)/.exec(text)?.[1] ?? '') : undefined);
+        if (task === undefined) launches.delete(b.tool_use_id); // denied or failed: it never ran
+        else launches.set(b.tool_use_id, task);
+      }
+    }
+  });
+  if (lastNotification > lastReply) return true;
+  for (const [id, task] of launches) {
+    if (task === null) continue; // no result recorded: the launch itself was cut off
+    if (!finished.has(id) && !stoppedTasks.has(task)) return true;
+  }
+  return false;
 }
 
 // A Claude session's subagents get their own transcripts, in a directory named

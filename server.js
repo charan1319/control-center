@@ -3,7 +3,7 @@ import fastifyStatic from '@fastify/static';
 import fastifyWebSocket from '@fastify/websocket';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, basename, resolve, isAbsolute } from 'node:path';
-import { hostname, homedir } from 'node:os';
+import { hostname, homedir, uptime } from 'node:os';
 import { execFileSync, execFile, execSync, spawn } from 'node:child_process';
 import { createServer as createNetServer } from 'node:net';
 import crypto from 'node:crypto';
@@ -13,7 +13,7 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, parseClaudeEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readSubagentTask, readSubagentActivity, readSubagentMeta, readCodexModel, lastUserPromptTime } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, parseClaudeEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readSubagentTask, readSubagentActivity, readSubagentMeta, readCodexModel, claudeResumeDir, hasPendingBackgroundWork, lastUserPromptTime } from './transcript.js';
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
@@ -604,18 +604,29 @@ const ZOMBIE_TMUX_GRACE_MS = 2 * 60 * 1000;
 const ZOMBIE_SILENCE_MS = 4 * 60 * 60 * 1000;
 
 // Written when a session is reaped because the machine went down under it. It
-// is the only record of why the session ended, and what makes its card offer a
-// Resume — so it has to mean what it says.
+// is the only record of why the session ended, and what gets the session
+// resumed at startup (or offered a Resume) — so it has to mean what it says.
 export const INTERRUPTED_EVENT = 'InterruptedByHostRestart';
 // Written when that offer is taken up, so it can only be taken up once.
 export const RESUMED_EVENT = 'ResumeRequested';
 
-// When this machine last booted, or NaN if it will not say.
+// When this machine last booted, or NaN if it will not say. os.uptime() works
+// on Linux and macOS alike, where /proc/uptime exists only on the former.
 function hostBootMs() {
   try {
-    const seconds = parseFloat(readFileSync('/proc/uptime', 'utf8').split(' ')[0]);
-    return Number.isFinite(seconds) ? Date.now() - seconds * 1000 : NaN;
+    const seconds = uptime();
+    return Number.isFinite(seconds) && seconds > 0 ? Date.now() - seconds * 1000 : NaN;
   } catch { return NaN; }
+}
+
+// The last time a row showed any sign of life: created, touched by a hook or a
+// status change, or heartbeating. The database writes UTC 'YYYY-MM-DD HH:MM:SS'.
+export function lastAliveMs(session) {
+  const ms = [session.created_at, session.updated_at, session.last_heartbeat]
+    .filter(Boolean)
+    .map(t => new Date(t.replace(' ', 'T') + 'Z').getTime())
+    .filter(Number.isFinite);
+  return ms.length ? Math.max(...ms) : NaN;
 }
 
 /**
@@ -627,18 +638,25 @@ function hostBootMs() {
  * once. Neither is sufficient: the server restarts on its own for a deploy or a
  * crash while the tmux server, which lives in its own systemd scope, carries on.
  * Such a sweep still reaps whatever exited normally in the meantime, and calling
- * that a host restart would offer to resume a session somebody had finished
- * with. A session created before this boot cannot have exited normally under
- * this one, which is the fact that separates them.
+ * that a host restart would relaunch a session somebody had finished with.
+ *
+ * A session last seen alive before this boot cannot have exited normally under
+ * this one, which is the fact that separates them. Last seen alive, not created:
+ * a resumed Claude session keeps its row, and with it a creation time from a
+ * boot long gone, so creation time would call an ordinary exit a host restart.
  */
-export function interruptedByRestart({ startup, paneVanished, createdMs, bootMs }) {
+export function interruptedByRestart({ startup, paneVanished, lastAliveMs, bootMs }) {
   if (!startup || !paneVanished) return false;
-  if (!Number.isFinite(bootMs)) return true; // no boot clock: the startup sweep alone
-  return createdMs < bootMs;
+  // No boot clock, no evidence: a session is relaunched on this answer, so an
+  // unknown is a no. It stays stopped, as any other ended session does.
+  if (!Number.isFinite(bootMs)) return false;
+  return lastAliveMs < bootMs;
 }
 
-// Returns array of session_ids that were marked stopped.
-export function cleanupZombies({ startup = false } = {}) {
+// Returns array of session_ids that were marked stopped. Those the machine
+// restarting killed are also pushed onto `interrupted`, if one is passed: the
+// startup sweep resumes exactly those, and not an older marker on the same row.
+export function cleanupZombies({ startup = false, interrupted = null } = {}) {
   const live = ptyManager.listTmuxSessions();
   if (live === null) return []; // tmux could not be queried: decide nothing this round
   const liveTmuxNames = new Set(live.map(s => s.name));
@@ -684,9 +702,11 @@ export function cleanupZombies({ startup = false } = {}) {
 
     // The reap is otherwise lossy: the row is left saying 'stopped' with
     // nothing to say it was alive, mid-run, when the machine went down.
-    if (interruptedByRestart({ startup, paneVanished, createdMs, bootMs })) {
-      try { db.insertEvent({ session_id: s.session_id, event: INTERRUPTED_EVENT }); }
-      catch (err) { console.warn(`[startup] Could not record the interruption of ${s.session_id}: ${err.message}`); }
+    if (interruptedByRestart({ startup, paneVanished, lastAliveMs: lastAliveMs(s), bootMs })) {
+      try {
+        db.insertEvent({ session_id: s.session_id, event: INTERRUPTED_EVENT });
+        interrupted?.push(s.session_id);
+      } catch (err) { console.warn(`[startup] Could not record the interruption of ${s.session_id}: ${err.message}`); }
     }
 
     // Notify dashboard if a todo was linked to this zombie session
@@ -964,20 +984,34 @@ export async function buildServer(opts = {}) {
     }
   }
 
+  // Local sessions the startup reconcile paused because the host went down
+  // under them. resumeAfterHostRestart brings them back once the server listens.
+  const localKilledByRestart = [];
+
   async function reconcileManagedLocalSessions() {
     if (opts.reconcileLocal === false) return;
     const live = launcher.listTmuxSessions?.();
     if (live == null) return; // Do not decide while tmux itself is unavailable.
     const liveNames = new Set(live.map(item => item.name));
+    const bootMs = hostBootMs();
     for (const session of db.getManagedLocalOwners()) {
       if (session.status === 'active' && session.tmux_target && liveNames.has(session.tmux_target)) continue;
       // A launch/pause interrupted by a Control Center crash has no reliable
       // interactive client. Finish releasing the service and make its durable
-      // conversation explicitly resumable; never auto-start it after reboot.
+      // conversation explicitly resumable. Only a session that was running when
+      // the host went down is resumed automatically; one caught half-way through
+      // a launch or a pause was a lifecycle step, not work in progress.
+      const killedByRestart = session.status === 'active' && interruptedByRestart({
+        startup: true, paneVanished: !!session.tmux_target, lastAliveMs: lastAliveMs(session), bootMs,
+      });
       db.updateStatus(session.session_id, 'pausing');
       try {
         if (await localModelManager.serviceIsActive()) await localModelManager.stop();
         db.pauseLocalSession(session.session_id);
+        if (killedByRestart) {
+          db.insertEvent({ session_id: session.session_id, event: INTERRUPTED_EVENT });
+          localKilledByRestart.push(session.session_id);
+        }
         fastify.log.info({ session_id: session.session_id }, 'reconciled interrupted local GPU lifecycle');
       } catch (err) {
         // Retain `pausing` as the single persisted owner. Releasing this claim
@@ -2732,23 +2766,30 @@ export async function buildServer(opts = {}) {
     }
   });
 
+  function resumePausedLocalSession(session) {
+    return withLocalLifecycle(async () => {
+      const decision = localResumeDecision({
+        session,
+        activeOwnerId: db.getActiveLocalSession()?.session_id,
+      });
+      if (!decision.ok) {
+        const error = new Error(decision.error);
+        error.statusCode = 409;
+        throw error;
+      }
+      const { tmuxTarget, session: revived } = await reviveLocalOpenCode(session);
+      // Answers a host-restart interruption, if there was one, whichever way
+      // the resume came: OpenCode sends no SessionStart that would.
+      db.insertEvent({ session_id: session.session_id, event: RESUMED_EVENT });
+      return { success: true, tmux_target: tmuxTarget, session: revived };
+    });
+  }
+
   fastify.post('/api/sessions/:id/resume-local-model', async (request, reply) => {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
     try {
-      return await withLocalLifecycle(async () => {
-        const decision = localResumeDecision({
-          session,
-          activeOwnerId: db.getActiveLocalSession()?.session_id,
-        });
-        if (!decision.ok) {
-          const error = new Error(decision.error);
-          error.statusCode = 409;
-          throw error;
-        }
-        const { tmuxTarget, session: revived } = await reviveLocalOpenCode(session);
-        return { success: true, tmux_target: tmuxTarget, session: revived };
-      });
+      return await resumePausedLocalSession(session);
     } catch (err) {
       return reply.status(err.statusCode || 500).send({ error: err.message });
     }
@@ -2800,21 +2841,42 @@ export async function buildServer(opts = {}) {
   });
 
   // ──────────────────────────────────────────────
-  // REST: Resume a session a host restart killed
+  // Resume a session a host restart killed
   //
-  // A button, never an automatic relaunch: silently restarting an
-  // auto-approving agent that was part-way through a write is how a crash
-  // becomes data loss. The pane is created exactly as a launch creates one, so
-  // the reserved-name rule that stops a dead session's card from pointing at a
-  // new terminal applies here too.
+  // Done automatically once the server is back (resumeAfterHostRestart), and
+  // by the card's Resume button for anything that could not be. The danger of
+  // relaunching an auto-approving agent that was part-way through a write is
+  // why it is told, first thing, that the host went down and to re-check the
+  // state of whatever it had running. The pane is created exactly as a launch
+  // creates one, so the reserved-name rule that stops a dead session's card
+  // from pointing at a new terminal applies here too.
+  //
+  // Throws an Error carrying the HTTP statusCode the route answers with.
   // ──────────────────────────────────────────────
 
-  fastify.post('/api/sessions/:id/resume', async (request, reply) => {
-    const session = db.getSession(request.params.id);
-    if (!session) return reply.status(404).send({ error: 'Session not found' });
+  function resumeFailure(statusCode, message) {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    return error;
+  }
 
+  // The startup pass and a click on the card must not both launch the same
+  // conversation, and an OpenCode cloud resume awaits a port before the
+  // ResumeRequested marker that would otherwise refuse the second one.
+  const resumesInFlight = new Set();
+
+  async function resumeInterruptedSession(session) {
+    if (resumesInFlight.has(session.session_id)) {
+      throw resumeFailure(409, 'Cannot resume: it is already being resumed');
+    }
+    resumesInFlight.add(session.session_id);
+    try { return await launchResume(session); }
+    finally { resumesInFlight.delete(session.session_id); }
+  }
+
+  async function launchResume(session) {
     const { interruptedAt, plan } = currentResumePlan(session);
-    if (!plan.resumable) return reply.status(409).send({ error: `Cannot resume: ${plan.reason}` });
+    if (!plan.resumable) throw resumeFailure(409, `Cannot resume: ${plan.reason}`);
 
     if (plan.cli_type === 'opencode') {
       try {
@@ -2824,18 +2886,36 @@ export async function buildServer(opts = {}) {
           return { success: true, tmux_target: tmuxTarget, session_id: session.session_id, resumed_from: null };
         });
       } catch (err) {
-        return reply.status(err.statusCode || 500).send({ error: `Failed to resume session: ${err.message}` });
+        throw resumeFailure(err.statusCode || 500, `Failed to resume session: ${err.message}`);
       }
     }
 
     // What the agent is told the moment it is back, so it does not carry on
-    // from a half-finished step as though nothing had happened.
+    // from a half-finished step as though nothing had happened. Only a session
+    // that was doing something is told anything: mid-turn, or (Claude) waiting
+    // on background agents or shells the restart killed. One that had finished
+    // and was waiting for the user comes back waiting, rather than being nudged
+    // to "continue" work that may be days old, with every tool call
+    // auto-approved. A session with no transcript to judge by (OpenCode cloud)
+    // is told, as before.
     const when = interruptedAt
       ? new Date(interruptedAt.replace(' ', 'T') + 'Z').toLocaleString()
       : 'some point';
-    const notice = `Your host rebooted at ${when} and this session was killed. `
-      + 'Re-check the state of anything you had running before continuing.';
-    const cwd = session.cwd || process.env.HOME;
+    const midTurn = session.transcript
+      ? !isLastTurnComplete(session.transcript)
+        || (plan.cli_type === 'claude' && hasPendingBackgroundWork(session.transcript))
+      : true;
+    const notice = midTurn
+      ? `Your host rebooted at ${when} and this session was killed. `
+        + 'Re-check the state of anything you had running before continuing.'
+      : undefined;
+    // Claude files a conversation under the directory it was started in and has
+    // to be resumed from there. The row's cwd follows the agent into whatever
+    // subdirectory it last reported from (every compaction re-sends it), and
+    // resumed from one of those, Claude reports a transcript path that never
+    // exists while it goes on writing the original — a chat that stays blank.
+    const startCwd = plan.cli_type === 'claude' ? claudeResumeDir(session.transcript, session.cwd) : null;
+    const cwd = startCwd || session.cwd || process.env.HOME;
 
     try {
       const cloudOpenCodePort = plan.cli_type === 'opencode-cloud'
@@ -2906,9 +2986,50 @@ export async function buildServer(opts = {}) {
       });
       return { success: true, tmux_target: tmuxTarget, resumed_from: session.session_id };
     } catch (err) {
-      return reply.status(500).send({ error: `Failed to resume session: ${err.message}` });
+      throw resumeFailure(500, `Failed to resume session: ${err.message}`);
+    }
+  }
+
+  fastify.post('/api/sessions/:id/resume', async (request, reply) => {
+    const session = db.getSession(request.params.id);
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    try {
+      return await resumeInterruptedSession(session);
+    } catch (err) {
+      return reply.status(err.statusCode || 500).send({ error: err.message });
     }
   });
+
+  // After a host restart, bring back everything it killed. Called once the
+  // server is listening, because a resumed Claude session reports in through
+  // its SessionStart hook, which is also where it is told what happened. A
+  // session that cannot be resumed keeps its card's Resume button (or, for the
+  // local GPU session, its paused state) for the user to decide.
+  async function resumeAfterHostRestart(interruptedIds = []) {
+    const resumed = [];
+    for (const id of interruptedIds) {
+      const session = db.getSession(id);
+      if (!session) continue;
+      try {
+        await resumeInterruptedSession(session);
+        resumed.push(id);
+      } catch (err) {
+        fastify.log.warn({ session_id: id, err: err.message }, 'could not resume a session the host restart killed');
+      }
+    }
+    for (const id of localKilledByRestart.splice(0)) {
+      const session = db.getSession(id);
+      if (!session) continue;
+      try {
+        await resumePausedLocalSession(session);
+        resumed.push(id);
+      } catch (err) {
+        fastify.log.warn({ session_id: id, err: err.message }, 'could not resume the local session the host restart killed');
+      }
+    }
+    return resumed;
+  }
+  fastify.decorate('resumeAfterHostRestart', resumeAfterHostRestart);
 
   // ──────────────────────────────────────────────
   // REST: Grant permission (resolves the hook's long-poll)
@@ -4771,9 +4892,10 @@ if (isMainModule) {
   // Zombie cleanup on startup: mark sessions as stopped if their tmux target
   // is gone and they haven't had a heartbeat in 4+ hours. This is the sweep
   // that follows a host reboot, so a session reaped here for a vanished pane
-  // also gets the marker that lets its card offer a Resume.
+  // also gets the marker, and is resumed once the server is listening.
+  const interruptedByHostRestart = [];
   {
-    const stopped = cleanupZombies({ startup: true });
+    const stopped = cleanupZombies({ startup: true, interrupted: interruptedByHostRestart });
     if (stopped.length > 0) console.log(`[startup] Marked ${stopped.length} zombie session(s) as stopped`);
   }
 
@@ -4856,4 +4978,10 @@ if (isMainModule) {
 
   await server.listen({ port: config.port, host: config.host });
   console.log(`Control Center running at http://localhost:${config.port}`);
+
+  server.resumeAfterHostRestart(interruptedByHostRestart)
+    .then(resumed => {
+      if (resumed.length) console.log(`[startup] Resumed ${resumed.length} session(s) the host restart killed`);
+    })
+    .catch(err => console.warn('[startup] Resuming sessions after the host restart failed:', err.message));
 }

@@ -19,22 +19,29 @@ const { buildCliCommand } = await import('../pty-manager.js');
 after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
 // A transcript on disk, since resumability is gated on the conversation still
-// being there to resume from.
-function transcript(name) {
+// being there to resume from. By default it ends on a prompt with no reply yet:
+// the turn the machine went down in the middle of.
+const MID_TURN = {
+  claude: '{"type":"user","message":{"role":"user","content":"carry on"}}\n',
+  codex: '{"type":"event_msg","payload":{"type":"user_message","message":"carry on"}}\n',
+};
+function transcript(name, body = name.startsWith('rollout-') ? MID_TURN.codex : MID_TURN.claude) {
   const path = join(tmpDir, name);
-  writeFileSync(path, '{"type":"user"}\n');
+  writeFileSync(path, body);
   return path;
 }
 
 const markerCount = (id) =>
   raw.prepare(`SELECT COUNT(*) AS n FROM events WHERE session_id = ? AND event = ?`).get(id, INTERRUPTED_EVENT).n;
 
-// Seed a row directly so creation time and status can be controlled.
-// tmux names use a synthetic prefix that never matches a real session.
-function seed(id, { tmux = null, createdAgo = '10 minutes', status = 'active', cli = 'claude', path = null, compactAt = null } = {}) {
+// Seed a row directly so creation time, last activity and status can be
+// controlled. A row nothing has touched since it was created is the default,
+// as for a session killed along with the machine. tmux names use a synthetic
+// prefix that never matches a real session.
+function seed(id, { tmux = null, createdAgo = '10 minutes', aliveAgo = createdAgo, status = 'active', cli = 'claude', path = null, compactAt = null } = {}) {
   db.upsertSession({ session_id: id, cwd: tmpDir, model: null, transcript: path, cli_type: cli });
-  raw.prepare(`UPDATE sessions SET tmux_target = ?, status = ?, created_at = datetime('now', ?), compact_threshold = ? WHERE session_id = ?`)
-    .run(tmux, status, `-${createdAgo}`, compactAt, id);
+  raw.prepare(`UPDATE sessions SET tmux_target = ?, status = ?, created_at = datetime('now', ?), updated_at = datetime('now', ?), compact_threshold = ? WHERE session_id = ?`)
+    .run(tmux, status, `-${createdAgo}`, `-${aliveAgo}`, compactAt, id);
 }
 
 // ──────────────────────────────────────────────
@@ -150,7 +157,7 @@ describe('resumePlan', () => {
 // ──────────────────────────────────────────────
 
 describe('what makes a reap a host restart', () => {
-  const base = { startup: true, paneVanished: true, createdMs: 1_000, bootMs: 2_000 };
+  const base = { startup: true, paneVanished: true, lastAliveMs: 1_000, bootMs: 2_000 };
 
   it('is a pane that vanished, on the startup sweep, from before this boot', () => {
     assert.equal(interruptedByRestart(base), true);
@@ -159,8 +166,8 @@ describe('what makes a reap a host restart', () => {
   // The server restarts on its own for a deploy or a crash, while the tmux
   // server — which lives in its own systemd scope — carries on. Such a sweep
   // still reaps whatever exited normally in the meantime.
-  it('is not a session that was started under this boot', () => {
-    assert.equal(interruptedByRestart({ ...base, createdMs: 3_000 }), false);
+  it('is not a session that was alive under this boot', () => {
+    assert.equal(interruptedByRestart({ ...base, lastAliveMs: 3_000 }), false);
   });
 
   it('is not the periodic sweep, and not the silence rule', () => {
@@ -168,11 +175,10 @@ describe('what makes a reap a host restart', () => {
     assert.equal(interruptedByRestart({ ...base, paneVanished: false }), false);
   });
 
-  // Without /proc/uptime there is no boot clock; the startup sweep alone is
-  // then the best available answer rather than no answer at all.
-  it('falls back to the startup sweep when the machine will not say when it booted', () => {
-    assert.equal(interruptedByRestart({ ...base, bootMs: NaN }), true);
-    assert.equal(interruptedByRestart({ ...base, bootMs: NaN, startup: false }), false);
+  // A session is relaunched on this answer, so without a boot clock there is
+  // no evidence and the answer is no.
+  it('is not a host restart when the machine will not say when it booted', () => {
+    assert.equal(interruptedByRestart({ ...base, bootMs: NaN }), false);
   });
 });
 
@@ -186,7 +192,7 @@ describe('the reason a session ended', () => {
   // A host reboot takes the tmux server with it, and the sweep that runs at
   // startup then finds every session's pane gone at once.
   it('records a host restart for a pane that vanished, on the startup sweep', async () => {
-    seed('r-startup-pane', { tmux: 'cctest-resume-gone-a', createdAgo: '30 days' });
+    seed('r-startup-pane', { tmux: 'cctest-resume-gone-a', createdAgo: '3650 days' });
     cleanupZombies({ startup: true });
     assert.equal(await status('r-startup-pane'), 'stopped');
     assert.equal(markerCount('r-startup-pane'), 1);
@@ -201,10 +207,31 @@ describe('the reason a session ended', () => {
     assert.equal(markerCount('r-startup-recent'), 0);
   });
 
+  // A resumed Claude session keeps its row, and with it a creation time from a
+  // boot long gone. Exited during a deploy's restart, it must not be taken for
+  // a session the machine killed — it would be relaunched.
+  it('says nothing about an old row that was alive under this boot', async () => {
+    seed('r-startup-resumed', { tmux: 'cctest-resume-gone-d', createdAgo: '3650 days', aliveAgo: '1 minute' });
+    const interrupted = [];
+    cleanupZombies({ startup: true, interrupted });
+    assert.equal(await status('r-startup-resumed'), 'stopped');
+    assert.equal(markerCount('r-startup-resumed'), 0);
+    assert.deepEqual(interrupted, []);
+  });
+
+  it('reports exactly the sessions it marked', async () => {
+    seed('r-startup-report', { tmux: 'cctest-resume-gone-e', createdAgo: '3650 days' });
+    seed('r-startup-report-silent', { createdAgo: '5 hours' });
+    const interrupted = [];
+    const stopped = cleanupZombies({ startup: true, interrupted });
+    assert.ok(stopped.includes('r-startup-report-silent'), 'reaped for silence');
+    assert.deepEqual(interrupted, ['r-startup-report'], 'but only the vanished pane is an interruption');
+  });
+
   // The periodic sweep reaps sessions one at a time as people exit them; a
   // marker there would offer to resume a session somebody deliberately closed.
   it('says nothing on the periodic sweep', async () => {
-    seed('r-periodic-pane', { tmux: 'cctest-resume-gone-b', createdAgo: '30 days' });
+    seed('r-periodic-pane', { tmux: 'cctest-resume-gone-b', createdAgo: '3650 days' });
     const res = await app.inject({ method: 'POST', url: '/api/sessions/cleanup-zombies' });
     assert.equal(res.statusCode, 200);
     assert.equal(await status('r-periodic-pane'), 'stopped');
@@ -221,7 +248,7 @@ describe('the reason a session ended', () => {
   });
 
   it('says nothing when the user kills a session', async () => {
-    seed('r-killed', { createdAgo: '30 days' });
+    seed('r-killed', { createdAgo: '3650 days' });
     const res = await app.inject({ method: 'POST', url: '/api/sessions/r-killed/kill' });
     assert.equal(res.statusCode, 204);
     assert.equal(await status('r-killed'), 'stopped');

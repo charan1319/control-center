@@ -106,5 +106,8 @@ describe('managed local session lifecycle routes', () => {
     assert.equal(resumed.statusCode, 200, resumed.body);
     assert.equal(resumed.json().session.status, 'active');
     assert.ok(calls.includes('stop'));
+    // Recorded, so a host-restart interruption it answers cannot be offered again.
+    const events = await app.inject({ method: 'GET', url: `/api/sessions/${id}/events` });
+    assert.ok(JSON.stringify(events.json()).includes('ResumeRequested'), events.body);
   });
 });
