@@ -13,6 +13,14 @@ function Bar({ percent }: { percent: number }) {
   );
 }
 
+// A kept reading is not as fresh as one fetched for this request, so say when
+// it was taken.
+function readAgo(iso: string): string {
+  const mins = Math.round((Date.now() - Date.parse(iso)) / 60_000);
+  if (!Number.isFinite(mins)) return 'from the last scheduled check';
+  return mins < 1 ? 'read just now' : mins < 60 ? `read ${mins}m ago` : `read ${Math.floor(mins / 60)}h ${mins % 60}m ago`;
+}
+
 function CliLimits({ name, data }: { name: string; data: PlanLimits | undefined }) {
   return (
     <div className="limits-cli">
@@ -42,6 +50,7 @@ function CliLimits({ name, data }: { name: string; data: PlanLimits | undefined 
       )}
 
       {data?.limits?.length && data.error ? <div className="limits-note">{data.error}</div> : null}
+      {data?.source === 'kept' && data.measuredAt ? <div className="limits-note">{readAgo(data.measuredAt)}</div> : null}
       {!data?.limits?.length && data?.local && data?.error ? <div className="limits-note">{data.error}</div> : null}
     </div>
   );

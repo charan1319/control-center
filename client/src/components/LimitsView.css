@@ -148,7 +148,8 @@
 .lv-chart-line,
 .lv-chart-unknown,
 .lv-chart-even,
-.lv-chart-now {
+.lv-chart-now,
+.lv-chart-dot {
   fill: none;
   vector-effect: non-scaling-stroke;
 }
@@ -156,6 +157,7 @@
 .lv-chart-unknown { stroke: currentColor; stroke-width: 2; stroke-dasharray: 2 4; opacity: 0.6; }
 .lv-chart-even { stroke: var(--ctp-overlay0); stroke-width: 1; stroke-dasharray: 4 4; }
 .lv-chart-now { stroke: var(--ctp-surface2); stroke-width: 1; }
+.lv-chart-dot { stroke: currentColor; stroke-width: 7; stroke-linecap: round; }
 
 .lv-none {
   padding: 12px 0;

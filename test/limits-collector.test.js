@@ -571,6 +571,44 @@ describe('LimitsCollector: snapshot and history', () => {
   });
 });
 
+describe('LimitsCollector: filling the header reader\'s gaps', () => {
+  const none = { source: 'local', limits: [], local: null, error: 'disabled (CC_CLAUDE_LIMITS_API=false)' };
+
+  it('leaves the reader alone when it has percentages of its own', () => {
+    const { collector } = collectorWith();
+    collector.recordStatusline(statusline('s1', 23.5, 41.2));
+    const own = { source: 'api', limits: [{ kind: 'session', label: 'session', percent: 20 }], error: null };
+    assert.equal(collector.planLimitsFallback('claude', own), own);
+  });
+
+  it('fills an empty gauge from the kept reading, in the labels the header uses', () => {
+    const { collector, store } = collectorWith();
+    collector.recordStatusline(statusline('s1', 23.5, 41.2));
+    store.record([{ provider: 'claude', key: 'seven_day:Fable', percent: 4, resetsAt: iso(T0 + 86_400_000), windowMinutes: 10080, scope: 'Fable' }], { source: 'usage-endpoint' });
+    const filled = collector.planLimitsFallback('claude', none);
+    assert.equal(filled.source, 'kept');
+    assert.equal(filled.error, null);
+    assert.equal(filled.measuredAt, iso(T0));
+    assert.deepEqual(filled.limits.map(limit => [limit.label, limit.percent, limit.group, limit.severity]), [
+      ['session', 24, 'session', 'normal'],
+      ['weekly', 41, 'weekly', 'normal'],
+      ['weekly · Fable', 4, 'weekly', 'normal'],
+    ]);
+
+    store.record([{ provider: 'codex', key: 'five_hour', percent: 85, resetsAt: iso(T0 + 3_600_000), windowMinutes: 300, scope: null }], { source: 'app-server' });
+    const codex = collector.planLimitsFallback('codex', { source: null, limits: [], error: 'no rate-limit data in any recent rollout' });
+    assert.deepEqual(codex.limits.map(limit => [limit.label, limit.percent, limit.severity]), [['5h', 85, 'warning']]);
+  });
+
+  it('shows no gauge rather than an old number or a window that has reset', () => {
+    const { collector, clock } = collectorWith();
+    assert.equal(collector.planLimitsFallback('claude', none), none, 'nothing kept yet');
+    collector.recordStatusline(statusline('s1', 23.5, 41.2));
+    clock.ms += 2 * 3_600_000;
+    assert.equal(collector.planLimitsFallback('claude', none), none, 'two hours old is past the stale threshold');
+  });
+});
+
 // ─── the two runners, against stand-in CLIs ───
 
 function fakeCli(name, source) {

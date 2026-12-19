@@ -293,7 +293,9 @@ export interface PlanLimitWindow {
 // Claude publishes none locally — in which case `local` may carry the fact that
 // a limit was hit, and `error` says why there is no gauge.
 export interface PlanLimits {
-  source: 'api' | 'rollout' | 'local' | null;
+  // 'kept': this reader had no percentages, so the server filled in the
+  // reading its scheduled checks hold; measuredAt says when that was taken.
+  source: 'api' | 'rollout' | 'local' | 'kept' | null;
   limits: PlanLimitWindow[];
   plan?: string | null;
   measuredAt?: string | null;

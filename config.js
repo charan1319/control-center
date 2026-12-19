@@ -142,7 +142,8 @@ const config = {
   // Claude Code publishes no usage percentage locally, so the dashboard asks
   // the same endpoint its own /usage view uses, with the OAuth token the CLI
   // already stores. Set CC_CLAUDE_LIMITS_API=false to stop it touching those
-  // credentials; the view then falls back to the local "limit was hit" record.
+  // credentials; the header then shows the reading the scheduled checks keep
+  // (see below), or failing that the local "limit was hit" record.
   claudeLimitsApi: process.env.CC_CLAUDE_LIMITS_API !== 'false',
 
   // Plan limits kept on a schedule (limits-collector.js), so the numbers are

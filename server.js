@@ -925,9 +925,12 @@ export async function buildServer(opts = {}) {
       codexBin: config.codexBin,
     },
     log: fastify.log,
-    // An empty folder of its own: a `claude -p` run loads the CLAUDE.md, hooks
-    // and MCP servers of wherever it starts.
-    probeCwd: resolve(dirname(config.dbPath), 'limits-probe'),
+    // An empty folder of its own, outside every project: a `claude -p` run
+    // loads the CLAUDE.md, hooks and MCP servers of wherever it starts and of
+    // the folders above it, and this checkout is one of those. Under the home
+    // directory rather than the shared temp folder, because whatever sits in
+    // the starting folder gets run.
+    probeCwd: join(homedir(), '.cache', 'control-center', 'limits-probe'),
     clientVersion: LOCAL_VERSION,
     readCodexRolloutImpl: () => limits.readCodexLimits(),
   });
@@ -3717,6 +3720,7 @@ export async function buildServer(opts = {}) {
 
   // Plan usage: how much of each window both CLIs have consumed. Codex records
   // this itself; Claude's comes from its own usage endpoint, falling back to the
+  // reading the scheduled checks keep (limits-collector.js) and then to the
   // local "limit was hit" record. Read-only, cached in limits.js, and the OAuth
   // token never leaves the server.
   fastify.get('/api/limits', async () => {
@@ -3726,9 +3730,14 @@ export async function buildServer(opts = {}) {
         : Promise.resolve({ source: 'local', limits: [], local: limits.readLocalClaudeLimit(), error: 'disabled (CC_CLAUDE_LIMITS_API=false)' }),
       Promise.resolve().then(() => limits.readCodexLimits()).catch(() => ({ source: null, limits: [], error: 'unavailable' })),
     ]);
-    // Keep what was just read, so the Limits view and this one never disagree.
+    // Keep what was just read, so the Limits view and this one never disagree;
+    // and where this reader came back with no percentages, show the kept
+    // reading rather than an empty gauge.
     limitsCollector.recordPlanLimits({ claude, codex });
-    return { claude, codex };
+    return {
+      claude: limitsCollector.planLimitsFallback('claude', claude),
+      codex: limitsCollector.planLimitsFallback('codex', codex),
+    };
   });
 
   fastify.get('/api/stats', async () => db.getStats());

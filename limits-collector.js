@@ -936,6 +936,41 @@ export class LimitsCollector {
     };
   }
 
+  // For the header's reader (limits.js, GET /api/limits) when it has no
+  // percentages for a CLI: its endpoint is switched off or unreachable, or no
+  // rollout is recent. The kept reading fills the gauge instead of leaving it
+  // empty, in the shape and labels that reader uses — unless the reading is old
+  // enough to mislead, in which case the header goes on saying what it said.
+  planLimitsFallback(provider, base) {
+    if (Array.isArray(base?.limits) && base.limits.length > 0) return base;
+    const kept = this.providerSnapshot(provider);
+    const current = kept.windows.filter(window => !window.expired);
+    if (kept.stale || current.length === 0) return base;
+    return {
+      ...(base || {}),
+      source: 'kept',
+      limits: current.map(window => {
+        const base5h = baseKey(window.key) === 'five_hour';
+        const weekly = baseKey(window.key) === 'seven_day';
+        const name = base5h ? (provider === 'claude' ? 'session' : '5h')
+          : weekly ? 'weekly'
+            : windowLabel(window.windowMinutes) || baseKey(window.key);
+        return {
+          kind: window.key,
+          group: base5h ? 'session' : weekly ? 'weekly' : null,
+          label: window.scope ? `${name} · ${window.scope}` : name,
+          percent: Math.round(window.percent),
+          severity: window.severity,
+          resetsAt: window.resetsAt,
+          scope: window.scope,
+        };
+      }),
+      measuredAt: kept.measuredAt,
+      local: null,
+      error: null,
+    };
+  }
+
   snapshot() {
     const claudeProbe = this.store.getState('claude.probe');
     const claudeLine = this.store.getState('claude.statusline');

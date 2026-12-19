@@ -77,14 +77,17 @@ function WindowChart({ win, points, now }: { win: LimitWindowReading; points: Li
     .filter(point => Number.isFinite(point.t) && point.t >= start && point.t <= end);
   if (inWindow.length === 0) return null;
 
-  // Usage is flat between readings and steps up at each one.
-  let path = `M0,${y(0).toFixed(1)}`;
-  let last = 0;
-  for (const point of inWindow) {
+  // Usage is flat between readings and steps up at each one. The line starts
+  // at the first reading: before it, nothing was being recorded, and a line
+  // along the floor would claim the window sat at zero.
+  let last = inWindow[0].percent;
+  let path = `M${x(inWindow[0].t).toFixed(1)},${y(last).toFixed(1)}`;
+  for (const point of inWindow.slice(1)) {
     path += ` L${x(point.t).toFixed(1)},${y(last).toFixed(1)} L${x(point.t).toFixed(1)},${y(point.percent).toFixed(1)}`;
     last = point.percent;
   }
   const lastX = x(inWindow[inWindow.length - 1].t);
+  const lastY = y(last);
   const nowX = x(Math.min(now, end));
 
   return (
@@ -98,8 +101,11 @@ function WindowChart({ win, points, now }: { win: LimitWindowReading; points: Li
       <line className="lv-chart-even" x1="0" y1={H} x2={W} y2="0" />
       <path className="lv-chart-line" d={path} />
       {/* Past the last reading nothing is known, so the line stops there. */}
-      {nowX > lastX + 1 && <line className="lv-chart-unknown" x1={lastX} y1={y(last)} x2={nowX} y2={y(last)} />}
+      {nowX > lastX + 1 && <line className="lv-chart-unknown" x1={lastX} y1={lastY} x2={nowX} y2={lastY} />}
       <line className="lv-chart-now" x1={nowX} y1="0" x2={nowX} y2={H} />
+      {/* The latest reading. A zero-length round-capped stroke stays a dot
+          however the chart is stretched; a circle would not. */}
+      <line className="lv-chart-dot" x1={lastX} y1={lastY} x2={lastX} y2={lastY} />
     </svg>
   );
 }

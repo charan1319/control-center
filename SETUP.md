@@ -424,10 +424,15 @@ Where a reading comes from:
 | Source | What it is | Cost |
 |--------|------------|------|
 | Claude Code status line | The `rate_limits` block Claude Code gives a status line script after every reply in an interactive session. Both windows. Pro, Max and Ultra plans. | None |
-| Headless check | One `claude -p` run with no tools, the cheapest model and a one-line prompt, read for its `rate_limit_event`. Run by the timer only when no Claude reading is newer than `CC_LIMITS_CLAUDE_STALE_MINUTES`. | One tiny request against your plan. It also starts a 5-hour window if none is running. |
+| Headless check | One `claude -p` run with no tools, the cheapest model and a one-line prompt, read for its `rate_limit_event`. Run by the timer only when no Claude reading is newer than `CC_LIMITS_CLAUDE_STALE_MINUTES`. It starts in an empty folder, `~/.cache/control-center/limits-probe`, so no project's instructions or hooks load. | One tiny request against your plan. It also starts a 5-hour window if none is running. |
 | `codex app-server` | The Codex CLI's own `account/rateLimits/read`. Needs Codex signed in with ChatGPT. | None |
 | Codex session file | The windows Codex records in its rollouts, as of the last time it ran. Used when `codex app-server` gives no answer. | None |
 | Usage endpoint | What the header's on-demand reader fetched (see `CC_CLAUDE_LIMITS_API` in `.env.example`). Recorded when that reader runs; the timer never calls it. | None |
+
+The header keeps its own on-demand reader. Where that reader has no percentages
+for a CLI (for example with `CC_CLAUDE_LIMITS_API=false`, or when its endpoint
+asks for a new sign-in), the header shows the kept reading instead, with the
+time it was read, as long as that reading is recent.
 
 ### Turn on the status line
 
