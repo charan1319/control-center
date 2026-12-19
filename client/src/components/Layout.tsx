@@ -9,6 +9,7 @@ import { SessionList } from './SessionList';
 import { EventLog } from './EventLog';
 import { HistoryView } from './HistoryView';
 import { UsagePanel } from './UsagePanel';
+import { LimitsView } from './LimitsView';
 import { NewSessionModal } from './modals/NewSessionModal';
 import { SessionDetail } from './SessionDetail';
 import type { ServerInfo } from '../types';
@@ -30,6 +31,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
+  const [limitsOpen, setLimitsOpen] = useState(false);
 
   const { data: serverInfo } = useApi<ServerInfo>(fetchInfo);
 
@@ -55,7 +57,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
   const hasAnySelection = !!(selectedSessionLeft || selectedSessionRight);
   const hasSplit = !!(selectedSessionLeft && selectedSessionRight && isDesktop);
 
-  // The full-panel views (history, cost) are opened from header buttons; give
+  // The full-panel views (history, cost, limits) are opened from header buttons; give
   // focus back to that button when the view closes, as the dialogs do.
   const openerRef = useRef<HTMLElement | null>(null);
   const rememberOpener = () => {
@@ -68,6 +70,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
   };
   const closeHistory = useCallback(() => { setHistoryOpen(false); restoreOpener(); }, []);
   const closeUsage = useCallback(() => { setUsageOpen(false); restoreOpener(); }, []);
+  const closeLimits = useCallback(() => { setLimitsOpen(false); restoreOpener(); }, []);
 
   // Escape closes right panel first, then left, then an open full-panel view.
   // Registered unconditionally so it is always the bottom layer: a session
@@ -78,9 +81,10 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
     else if (selectedLeft) onCloseLeft();
     else if (historyOpen) closeHistory();
     else if (usageOpen) closeUsage();
+    else if (limitsOpen) closeLimits();
     else return false; // nothing open: leave the key to the browser
     return true;
-  }, [selectedLeft, selectedRight, onCloseLeft, onCloseRight, historyOpen, usageOpen, closeHistory, closeUsage]);
+  }, [selectedLeft, selectedRight, onCloseLeft, onCloseRight, historyOpen, usageOpen, limitsOpen, closeHistory, closeUsage, closeLimits]);
   useEscape(closeTopPanel);
 
   const handleNewSession = useCallback(() => {
@@ -90,13 +94,22 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
   const handleHistoryOpen = useCallback(() => {
     rememberOpener();
     setUsageOpen(false);
+    setLimitsOpen(false);
     setHistoryOpen(true);
   }, []);
 
   const handleUsageOpen = useCallback(() => {
     rememberOpener();
     setHistoryOpen(false);
+    setLimitsOpen(false);
     setUsageOpen(true);
+  }, []);
+
+  const handleLimitsOpen = useCallback(() => {
+    rememberOpener();
+    setHistoryOpen(false);
+    setUsageOpen(false);
+    setLimitsOpen(true);
   }, []);
 
   // Picking a session hands focus to the detail panel, not back to the button.
@@ -114,7 +127,7 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
 
   return (
     <div className="layout">
-      <Header onNewSession={handleNewSession} onHistoryOpen={handleHistoryOpen} onUsageOpen={handleUsageOpen} />
+      <Header onNewSession={handleNewSession} onHistoryOpen={handleHistoryOpen} onUsageOpen={handleUsageOpen} onLimitsOpen={handleLimitsOpen} />
 
       <main className="layout-main">
         <div className={`layout-left${hasAnySelection ? ' has-selection' : ''}${hasSplit ? ' has-split' : ''}`}>
@@ -128,7 +141,8 @@ export function Layout({ selectedLeft, selectedRight, onSelectSession, onSelectR
               onClose={closeUsage}
               onSelectSession={handleUsageSelect}
             />
-
+          ) : limitsOpen ? (
+            <LimitsView onClose={closeLimits} />
           ) : (
             <>
               <SessionList

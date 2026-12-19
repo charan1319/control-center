@@ -13,6 +13,14 @@ function Bar({ percent }: { percent: number }) {
   );
 }
 
+// A kept reading is not as fresh as one fetched for this request, so say when
+// it was taken.
+function readAgo(iso: string): string {
+  const mins = Math.round((Date.now() - Date.parse(iso)) / 60_000);
+  if (!Number.isFinite(mins)) return 'from the last scheduled check';
+  return mins < 1 ? 'read just now' : mins < 60 ? `read ${mins}m ago` : `read ${Math.floor(mins / 60)}h ${mins % 60}m ago`;
+}
+
 function CliLimits({ name, data }: { name: string; data: PlanLimits | undefined }) {
   return (
     <div className="limits-cli">
@@ -42,6 +50,7 @@ function CliLimits({ name, data }: { name: string; data: PlanLimits | undefined 
       )}
 
       {data?.limits?.length && data.error ? <div className="limits-note">{data.error}</div> : null}
+      {data?.source === 'kept' && data.measuredAt ? <div className="limits-note">{readAgo(data.measuredAt)}</div> : null}
       {!data?.limits?.length && data?.local && data?.error ? <div className="limits-note">{data.error}</div> : null}
     </div>
   );
@@ -50,7 +59,7 @@ function CliLimits({ name, data }: { name: string; data: PlanLimits | undefined 
 // Plan usage for both CLIs. Opened from the header, because the question it
 // answers — "how much have I got left?" — is asked about the machine, not about
 // any one session.
-export function LimitsMenu() {
+export function LimitsMenu({ onOpenDetails }: { onOpenDetails?: () => void }) {
   const [open, setOpen] = useState(false);
   // Refreshed faster while the panel is open than while it is only a number on
   // a button; the server's own cache keeps that free.
@@ -122,7 +131,16 @@ export function LimitsMenu() {
           <CliLimits name="Claude Code" data={data?.claude} />
           <CliLimits name="Codex" data={data?.codex} />
           <div className="limits-foot">
-            {loading ? 'refreshing…' : 'percent of each window used'}
+            <span>{loading ? 'refreshing…' : 'percent of each window used'}</span>
+            {onOpenDetails && (
+              <button
+                type="button"
+                className="limits-open-btn"
+                onClick={() => { setOpen(false); onOpenDetails(); }}
+              >
+                Pace &amp; history
+              </button>
+            )}
           </div>
         </div>
       )}

@@ -51,12 +51,13 @@ interface HeaderProps {
   onNewSession: () => void;
   onHistoryOpen: () => void;
   onUsageOpen: () => void;
+  onLimitsOpen: () => void;
 }
 
 const fetchStats = () => api.getStats();
 const fetchVersion = () => api.getVersion();
 
-export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps) {
+export function Header({ onNewSession, onHistoryOpen, onUsageOpen, onLimitsOpen }: HeaderProps) {
   const { connectionStatus, newVersionReady } = useWebSocket();
   // 1280px, not the 768px the CSS uses for the stats row. Centring the limits
   // gives the counts only a third of the width, and below about 1280 the stats
@@ -121,7 +122,7 @@ export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps
         <NotificationToggle />
         {/* On a phone this stays a button: there is no room beside the title,
             and a header wrapping to four lines is worse than a tap. */}
-        {!wideHeader && <LimitsMenu />}
+        {!wideHeader && <LimitsMenu onOpenDetails={onLimitsOpen} />}
         <button type="button" className="btn-usage" onClick={onUsageOpen}>
           Cost
         </button>
@@ -163,7 +164,7 @@ export function Header({ onNewSession, onHistoryOpen, onUsageOpen }: HeaderProps
           )}
         </div>
 
-        {wideHeader && <LimitsInline />}
+        {wideHeader && <LimitsInline onOpenDetails={onLimitsOpen} />}
       </div>
 
       {/* The dashboard's own frontend was rebuilt under this tab. Without this,

@@ -142,8 +142,39 @@ const config = {
   // Claude Code publishes no usage percentage locally, so the dashboard asks
   // the same endpoint its own /usage view uses, with the OAuth token the CLI
   // already stores. Set CC_CLAUDE_LIMITS_API=false to stop it touching those
-  // credentials; the view then falls back to the local "limit was hit" record.
+  // credentials; the header then shows the reading the scheduled checks keep
+  // (see below), or failing that the local "limit was hit" record.
   claudeLimitsApi: process.env.CC_CLAUDE_LIMITS_API !== 'false',
+
+  // Plan limits kept on a schedule (limits-collector.js), so the numbers are
+  // there with no dashboard open. Every reading it goes and gets comes from the
+  // CLIs' own reports: Claude Code's status line and a one-line `claude -p`,
+  // Codex's `app-server` and its rollouts.
+  //
+  // How often the timer runs, in minutes (0 = no timer). A Codex check costs no
+  // usage. A Claude check is one tiny request to the cheapest model, and is
+  // only made when no Claude reading is newer than CC_LIMITS_CLAUDE_STALE_MINUTES
+  // — with the status line installed that means only when no Claude Code
+  // session on this machine has had a reply for that long.
+  limitsCheckMinutes: (() => {
+    const n = parseInt(process.env.CC_LIMITS_CHECK_MINUTES || '15', 10);
+    return Number.isInteger(n) && n >= 0 && n <= 1440 ? n : 15;
+  })(),
+  limitsClaudeProbe: process.env.CC_LIMITS_CLAUDE_PROBE !== 'false',
+  limitsClaudeStaleMinutes: (() => {
+    const n = parseInt(process.env.CC_LIMITS_CLAUDE_STALE_MINUTES || '60', 10);
+    return Number.isInteger(n) && n >= 10 && n <= 1440 ? n : 60;
+  })(),
+  limitsClaudeProbeModel: process.env.CC_LIMITS_CLAUDE_PROBE_MODEL || 'haiku',
+  limitsCodexAppServer: process.env.CC_LIMITS_CODEX_APP_SERVER !== 'false',
+  limitsHistoryDays: (() => {
+    const n = parseInt(process.env.CC_LIMITS_HISTORY_DAYS || '30', 10);
+    return Number.isInteger(n) && n >= 1 && n <= 365 ? n : 30;
+  })(),
+  // The CLIs these checks run. Set a full path when the service's PATH does
+  // not include them (a systemd unit does not read your shell profile).
+  claudeBin: process.env.CC_CLAUDE_BIN || 'claude',
+  codexBin: process.env.CC_CODEX_BIN || 'codex',
 
   // Usage stats — disable with CC_TELEMETRY=false in .env
   telemetryEnabled: process.env.CC_TELEMETRY !== 'false',

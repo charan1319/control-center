@@ -32,6 +32,7 @@ It works by hooking into Claude Code's lifecycle events. Sessions register thems
 - **Push notifications** — get notified on your phone when a session needs permission approval or Claude needs an answer or option selection, including in full auto mode
 - **Session launcher** — start new Claude Code sessions from the dashboard with project presets and initial prompts
 - **AI session summaries** — optional 2-3 sentence status summaries via any OpenAI-compatible API (DeepSeek, OpenAI, etc.)
+- **Plan limits** — 5-hour and weekly usage for Claude Code and Codex in the header, and a Limits view with when each number was read, its pace against the reset, and its history. Readings are taken on a schedule and kept, so `/api/limits/snapshot` has them with no dashboard open. [Plan limits setup](SETUP.md#plan-limits-claude-code-and-codex)
 - **Usage analytics** — sessions per week, tool counts, average duration, AI cost tracking
 - **Project grouping** — organize sessions by project with collapsible stopped-session section
 - **Works from any device** — access over your local network or remotely via Tailscale
@@ -77,6 +78,9 @@ Copy `.env.example` to `.env` and edit as needed. Key variables:
 | `CC_GEMINI_BIN` | `gemini` | Gemini CLI executable on the server’s `PATH` or an absolute path |
 | `CC_ANTIGRAVITY_ENABLED` | `false` | Offer Antigravity CLI launches |
 | `CC_ANTIGRAVITY_BIN` | `agy` | Antigravity CLI executable on the server’s `PATH` or an absolute path |
+| `CC_LIMITS_CHECK_MINUTES` | `15` | Minutes between scheduled plan-limit checks (`0` = off) |
+| `CC_LIMITS_CLAUDE_STALE_MINUTES` | `60` | A scheduled check asks Claude for its limits only when no reading is newer than this |
+| `CC_LIMITS_CLAUDE_PROBE` | `true` | Set `false` to never spend a request on a Claude limit check |
 | `CC_LOCAL_MODEL_SERVICE` | `local-coding-lab-llama-server.service` | On-demand llama.cpp user service for managed local OpenCode sessions |
 | `CC_UNION_ALPHA_ENABLED` | `true` | Show/allow the temporary Union Alpha launch option |
 | `CC_UNION_ALPHA_MODEL` | `opencode/union-alpha` | Cloud OpenCode model used by that option |

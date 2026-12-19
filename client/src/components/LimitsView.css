@@ -1,0 +1,184 @@
+/* The kept plan limits, one card per CLI. Shares the Cost view's frame
+   (.usage-view, .usage-header) so the two full-panel views read as siblings. */
+
+.lv-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Side by side when the panel has the room, stacked on a phone. */
+.lv-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.lv-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--ctp-mantle);
+  border: 1px solid var(--ctp-surface0);
+}
+
+.lv-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lv-card-head h3 {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ctp-subtext1);
+}
+
+.lv-check-btn {
+  padding: 6px 12px;
+  min-height: 36px;
+  font-size: 13px;
+  border-radius: 6px;
+  border: 1px solid var(--ctp-surface1);
+  background: var(--ctp-surface0);
+  color: var(--ctp-subtext0);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.lv-check-btn:hover:not(:disabled) { border-color: var(--color-accent); color: var(--ctp-text); }
+.lv-check-btn:disabled { opacity: 0.6; cursor: default; }
+
+/* When the numbers were read and from what: the difference between a figure
+   and a figure you can lean on. */
+.lv-read {
+  font-size: 12px;
+  color: var(--color-muted);
+}
+.lv-read-stale { color: var(--color-warning); }
+
+.lv-windows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.lv-window {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lv-window-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lv-window-label {
+  font-size: 14px;
+  color: var(--ctp-text);
+}
+
+.lv-window-percent {
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--ctp-text);
+}
+.lv-window-percent.limit-warning { color: var(--color-warning); }
+.lv-window-percent.limit-exhausted { color: var(--color-danger); }
+
+.lv-bar {
+  display: block;
+  height: 10px;
+  border-radius: 5px;
+}
+.lv-bar .limit-bar-fill {
+  border-radius: 5px;
+  /* A 1% window still shows a sliver rather than an empty track. */
+  min-width: 3px;
+}
+
+.lv-window-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--color-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lv-pace-over { color: var(--color-warning); }
+
+/* A window that has reset since it was read: the number is history, so it is
+   shown as such rather than as a live gauge. */
+.lv-window-expired .lv-window-percent,
+.lv-window-expired .lv-window-label { color: var(--color-muted); }
+.lv-window-expired .lv-bar { opacity: 0.4; }
+.lv-expired { font-style: italic; }
+
+.lv-chart {
+  display: block;
+  width: 100%;
+  height: 56px;
+  border-radius: 6px;
+  background: var(--ctp-base);
+  border: 1px solid var(--ctp-surface0);
+  color: var(--ctp-green);
+}
+.lv-chart.limit-warning { color: var(--color-warning); }
+.lv-chart.limit-exhausted { color: var(--color-danger); }
+
+.lv-chart-line,
+.lv-chart-unknown,
+.lv-chart-even,
+.lv-chart-now,
+.lv-chart-dot {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+}
+.lv-chart-line { stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
+.lv-chart-unknown { stroke: currentColor; stroke-width: 2; stroke-dasharray: 2 4; opacity: 0.6; }
+.lv-chart-even { stroke: var(--ctp-overlay0); stroke-width: 1; stroke-dasharray: 4 4; }
+.lv-chart-now { stroke: var(--ctp-surface2); stroke-width: 1; }
+.lv-chart-dot { stroke: currentColor; stroke-width: 7; stroke-linecap: round; }
+
+.lv-none {
+  padding: 12px 0;
+  font-size: 13px;
+  color: var(--color-muted);
+}
+
+.lv-resets {
+  font-size: 13px;
+  color: var(--ctp-subtext1);
+}
+
+.lv-note {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-warning);
+}
+.lv-note-quiet { color: var(--color-muted); }
+
+@media (pointer: coarse) {
+  .lv-check-btn {
+    min-height: 44px;
+  }
+}

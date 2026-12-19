@@ -29,6 +29,7 @@ import { JobStore, registerJobRoutes } from './jobs.js';
 import { createResultsStore, extractDownloadMarkers, registerResultsRoutes } from './results.js';
 import { CheckpointStore, registerCheckpointRoutes } from './project-checkpoints.js';
 import { UsageCheckpointStore, registerUsageCheckpointRoutes, usageDelta } from './usage-checkpoints.js';
+import { LimitReadingStore, LimitsCollector, registerLimitCollectorRoutes } from './limits-collector.js';
 import { registerResourceRoutes } from './resources.js';
 import { readClaudeQuestionState } from './claude-attention.js';
 
@@ -909,6 +910,30 @@ export async function buildServer(opts = {}) {
   const resultsStore = opts.resultsStore ?? createResultsStore(db.default, opts.resultsStoreOptions || {});
   const checkpointStore = opts.checkpointStore ?? new CheckpointStore(db.default, opts.checkpointStoreOptions || {});
   const usageCheckpointStore = opts.usageCheckpointStore ?? new UsageCheckpointStore(db.default, opts.usageCheckpointStoreOptions || {});
+  // Plan limits, kept. Built here so tests can hand in their own; its timer is
+  // only started when the server runs for real (see the end of this file), so
+  // building a server never runs a CLI.
+  const limitsCollector = opts.limitsCollector ?? new LimitsCollector({
+    store: new LimitReadingStore(db.default, { historyDays: config.limitsHistoryDays }),
+    settings: {
+      checkMinutes: config.limitsCheckMinutes,
+      codexAppServer: config.limitsCodexAppServer,
+      claudeProbe: config.limitsClaudeProbe,
+      claudeStaleMinutes: config.limitsClaudeStaleMinutes,
+      claudeProbeModel: config.limitsClaudeProbeModel,
+      claudeBin: config.claudeBin,
+      codexBin: config.codexBin,
+    },
+    log: fastify.log,
+    // An empty folder of its own, outside every project: a `claude -p` run
+    // loads the CLAUDE.md, hooks and MCP servers of wherever it starts and of
+    // the folders above it, and this checkout is one of those. Under the home
+    // directory rather than the shared temp folder, because whatever sits in
+    // the starting folder gets run.
+    probeCwd: join(homedir(), '.cache', 'control-center', 'limits-probe'),
+    clientVersion: LOCAL_VERSION,
+    readCodexRolloutImpl: () => limits.readCodexLimits(),
+  });
   const openCodeResultsCache = new Map();
   const nativeCliSettings = {
     gemini: { name: 'Gemini CLI', env: 'CC_GEMINI', enabled: opts.geminiEnabled ?? config.geminiEnabled, bin: config.geminiBin },
@@ -1332,6 +1357,9 @@ export async function buildServer(opts = {}) {
     getUsageDelta: usageDelta,
   });
   registerUsageCheckpointRoutes(fastify, { store: usageCheckpointStore, getSession: db.getSession, getUsage: checkpointUsage });
+  registerLimitCollectorRoutes(fastify, { collector: limitsCollector, rateLimited: hookRateLimited });
+  fastify.decorate('limitsCollector', limitsCollector);
+  fastify.addHook('onClose', async () => limitsCollector.stop());
   registerResultsRoutes(fastify, {
     store: resultsStore,
     getSession: db.getSession,
@@ -3692,6 +3720,7 @@ export async function buildServer(opts = {}) {
 
   // Plan usage: how much of each window both CLIs have consumed. Codex records
   // this itself; Claude's comes from its own usage endpoint, falling back to the
+  // reading the scheduled checks keep (limits-collector.js) and then to the
   // local "limit was hit" record. Read-only, cached in limits.js, and the OAuth
   // token never leaves the server.
   fastify.get('/api/limits', async () => {
@@ -3701,7 +3730,14 @@ export async function buildServer(opts = {}) {
         : Promise.resolve({ source: 'local', limits: [], local: limits.readLocalClaudeLimit(), error: 'disabled (CC_CLAUDE_LIMITS_API=false)' }),
       Promise.resolve().then(() => limits.readCodexLimits()).catch(() => ({ source: null, limits: [], error: 'unavailable' })),
     ]);
-    return { claude, codex };
+    // Keep what was just read, so the Limits view and this one never disagree;
+    // and where this reader came back with no percentages, show the kept
+    // reading rather than an empty gauge.
+    limitsCollector.recordPlanLimits({ claude, codex });
+    return {
+      claude: limitsCollector.planLimitsFallback('claude', claude),
+      codex: limitsCollector.planLimitsFallback('codex', codex),
+    };
   });
 
   fastify.get('/api/stats', async () => db.getStats());
@@ -5305,6 +5341,11 @@ if (isMainModule) {
   {
     const { armed, searching } = server.rearmCodexSessions();
     if (armed || searching) console.log(`[startup] Codex: re-armed ${armed} watcher(s), resuming discovery for ${searching} session(s)`);
+  }
+
+  // Plan limits: check on a timer from here on (CC_LIMITS_CHECK_MINUTES, 0 = off)
+  if (server.limitsCollector.start()) {
+    console.log(`[startup] Plan limits: checking every ${config.limitsCheckMinutes} min`);
   }
 
   // Auto-cleanup: delete stopped sessions older than configured days

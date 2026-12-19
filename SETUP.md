@@ -405,6 +405,82 @@ Before restarting, verify that the tmux server and agent processes are outside
 
 ---
 
+## Plan Limits (Claude Code and Codex)
+
+The header shows how much of the 5-hour and weekly windows each CLI has used.
+**Pace & history** (or **Details** on a wide screen) opens the Limits view: each
+window with the time it was read and what it was read from, where it will end
+at the current rate, and the line it has followed since it opened.
+
+The server takes readings on a timer and keeps them in the database, so the
+numbers are there with no dashboard open:
+
+```bash
+curl -s http://127.0.0.1:7700/api/limits/snapshot | jq '.providers.claude.windows'
+```
+
+Where a reading comes from:
+
+| Source | What it is | Cost |
+|--------|------------|------|
+| Claude Code status line | The `rate_limits` block Claude Code gives a status line script after every reply in an interactive session. Both windows. Pro, Max and Ultra plans. | None |
+| Headless check | One `claude -p` run with no tools, the cheapest model and a one-line prompt, read for its `rate_limit_event`. Run by the timer only when no Claude reading is newer than `CC_LIMITS_CLAUDE_STALE_MINUTES`. It starts in an empty folder, `~/.cache/control-center/limits-probe`, so no project's instructions or hooks load. | One tiny request against your plan. It also starts a 5-hour window if none is running. |
+| `codex app-server` | The Codex CLI's own `account/rateLimits/read`. Needs Codex signed in with ChatGPT. | None |
+| Codex session file | The windows Codex records in its rollouts, as of the last time it ran. Used when `codex app-server` gives no answer. | None |
+| Usage endpoint | What the header's on-demand reader fetched (see `CC_CLAUDE_LIMITS_API` in `.env.example`). Recorded when that reader runs; the timer never calls it. | None |
+
+The header keeps its own on-demand reader. Where that reader has no percentages
+for a CLI (for example with `CC_CLAUDE_LIMITS_API=false`, or when its endpoint
+asks for a new sign-in), the header shows the kept reading instead, with the
+time it was read, as long as that reading is recent.
+
+### Turn on the status line
+
+`./install.sh` offers this. On an existing install:
+
+```bash
+cp hooks/cc-statusline.sh ~/.claude/hooks/cc-statusline.sh
+chmod +x ~/.claude/hooks/cc-statusline.sh
+python3 hooks/register-claude-statusline.py ~/.claude/hooks/cc-statusline.sh ~/.claude/settings.json
+```
+
+Claude Code has one status line. If you already have one, it keeps working: its
+command is saved to `~/.claude/hooks/cc-statusline.next` and run after the
+limits are reported, so the terminal shows what it showed before. If you have
+none, the script prints the model and the two percentages. Sessions pick the
+change up when they next start. To undo it:
+
+```bash
+python3 hooks/register-claude-statusline.py --remove ~/.claude/hooks/cc-statusline.sh ~/.claude/settings.json
+```
+
+If you later replace the status line with `/statusline` in Claude Code, the
+reports stop; run the register command again to put the script back in front.
+
+### Settings
+
+All optional, in `.env` (see `.env.example` for the full notes):
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `CC_LIMITS_CHECK_MINUTES` | `15` | Minutes between scheduled checks. `0` turns the timer off. |
+| `CC_LIMITS_CLAUDE_STALE_MINUTES` | `60` | The timer asks Claude only when no reading is newer than this (minimum 10). Higher means fewer requests. |
+| `CC_LIMITS_CLAUDE_PROBE` | `true` | `false` never spends a request: Claude readings then come from the status line only. |
+| `CC_LIMITS_CODEX_APP_SERVER` | `true` | `false` reads Codex from its session files only. |
+| `CC_CLAUDE_BIN`, `CC_CODEX_BIN` | `claude`, `codex` | Full paths, when the service's `PATH` does not include the CLIs. |
+
+Headless checks that return no limits are spaced out on their own (two tries,
+then one every six hours, then one a day), and none is made while a window is
+already at its limit. **Check now** on the Claude card runs one regardless.
+
+The view shows no number it does not have. A window that has reset since it was
+read is marked as such, and a failed source leaves the last reading in place
+with its age and the reason. Claude's banked limit resets and Claude Duet
+credit are not reported by Claude Code, so they are not shown; banked Codex
+resets appear when `codex app-server` includes them.
+
+---
+
 ## Jobs
 
 Use the job wrapper when starting a long command whose process, exit receipt,
