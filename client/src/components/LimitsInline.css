@@ -102,3 +102,9 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* After the two columns, centred on them: the way into the Limits view. */
+.header-limits .limits-open-btn {
+  align-self: center;
+  margin-left: 4px;
+}

@@ -301,6 +301,66 @@ export interface PlanLimits {
   error: string | null;
 }
 
+// ─── Plan limits, as kept by the server (limits-collector.js) ───
+
+// Where a reading came from. All but the last are the CLIs' own reports; the
+// last is what the header's on-demand reader fetched.
+export type LimitSource = 'statusline' | 'headless' | 'app-server' | 'rollout' | 'usage-endpoint';
+
+export interface LimitWindowReading {
+  key: string;
+  label: string;
+  percent: number;
+  severity: 'normal' | 'warning' | 'exhausted';
+  resetsAt: string | null;
+  windowMinutes: number | null;
+  scope: string | null;
+  source: LimitSource;
+  measuredAt: string;
+  // The window has reset since this was read; nothing newer is known.
+  expired: boolean;
+  // Where the window ends at the rate so far; null early in a window.
+  pace: { elapsedPercent: number; projectedPercent: number } | null;
+}
+
+export interface LimitProviderSnapshot {
+  windows: LimitWindowReading[];
+  measuredAt: string | null;
+  staleAfterMinutes: number;
+  stale: boolean;
+  plan: string | null;
+  resetCredits: { available: number; nextExpiresAt: string | null } | null;
+  credits: { unlimited: boolean; balance: string | null } | null;
+  statusline: { seenAt: string | null; reporting: boolean; version: string | null } | null;
+  check: {
+    enabled: boolean;
+    lastAttemptAt: string | null;
+    lastOkAt: string | null;
+    error: string | null;
+    via: string | null;
+    // Why no check is due right now, when one is not.
+    waiting: string | null;
+  };
+}
+
+export interface LimitSnapshot {
+  generatedAt: string;
+  providers: { claude: LimitProviderSnapshot; codex: LimitProviderSnapshot };
+  settings: { checkMinutes: number; claudeProbe: boolean; claudeStaleMinutes: number; codexAppServer: boolean };
+}
+
+export interface LimitHistoryPoint { t: string; percent: number; resetsAt: string | null }
+
+export interface LimitHistory {
+  hours: number;
+  providers: Record<'claude' | 'codex', Record<string, LimitHistoryPoint[]>>;
+}
+
+export interface LimitCheckResult {
+  results: Partial<Record<'claude' | 'codex', { ok: boolean; skipped?: string; error?: string }>>;
+  snapshot: LimitSnapshot;
+}
+
 // A subagent running inside a session. It has no card of its own, so this is
 // the only place the parent's chat can show that work is happening beneath it.
 export interface RunningSubagent {
