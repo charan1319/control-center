@@ -340,6 +340,26 @@ info "Registering hooks in $SETTINGS..."
 python3 "$INSTALL_DIR/hooks/register-claude-hooks.py" "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh" "$SETTINGS"
 success "Hooks registered in $SETTINGS"
 
+# ── Plan limits from Claude Code's status line (optional) ────
+# Claude Code tells a status line script how much of the 5-hour and weekly
+# windows is used. Ours passes that to the dashboard and then runs whatever
+# status line was configured before, so the terminal looks the same. Asked
+# rather than assumed: Claude Code has only one status line.
+echo ""
+info "Claude Code can report your plan limits (5-hour and weekly) to the dashboard through its status line."
+if confirm "Enable that? Any status line you already have keeps working"; then
+  rm -f "$HOOKS_DIR/cc-statusline.sh"
+  cp "$INSTALL_DIR/hooks/cc-statusline.sh" "$HOOKS_DIR/cc-statusline.sh"
+  chmod +x "$HOOKS_DIR/cc-statusline.sh"
+  if python3 "$INSTALL_DIR/hooks/register-claude-statusline.py" "$HOOKS_DIR/cc-statusline.sh" "$SETTINGS"; then
+    success "Status line registered in $SETTINGS"
+  else
+    warn "Could not register the status line; plan limits will come from the scheduled checks only."
+  fi
+else
+  info "Skipped -- enable it later with the two commands under 'Plan limits' in SETUP.md"
+fi
+
 # ── System service ────────────────────────────────
 NODE_BIN="$(command -v node)"
 

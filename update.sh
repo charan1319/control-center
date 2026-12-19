@@ -22,6 +22,12 @@ for h in cc-report.sh cc-heartbeat.sh; do
   cp "hooks/$h" "$HOOKS_DIR/$h"
   chmod +x "$HOOKS_DIR/$h"
 done
+# The status line script is refreshed only where it is already installed:
+# turning it on is a choice made in install.sh (or by hand, see SETUP.md).
+if [[ -f "$HOOKS_DIR/cc-statusline.sh" && ! -L "$HOOKS_DIR/cc-statusline.sh" ]]; then
+  cp "hooks/cc-statusline.sh" "$HOOKS_DIR/cc-statusline.sh"
+  chmod +x "$HOOKS_DIR/cc-statusline.sh"
+fi
 # Register any lifecycle events added since the last install (idempotent)
 if command -v python3 >/dev/null 2>&1; then
   python3 hooks/register-claude-hooks.py "$HOOKS_DIR/cc-report.sh" "$HOOKS_DIR/cc-heartbeat.sh" "$HOME/.claude/settings.json" \
