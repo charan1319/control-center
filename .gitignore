@@ -10,3 +10,6 @@ CLAUDE.md
 DEVELOPMENT.md
 google-apps-script.js
 __pycache__/
+
+# Research outputs written while a session ran from this checkout; not part of the product
+exports/
