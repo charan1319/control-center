@@ -1,5 +1,17 @@
 import { openSync, closeSync, readSync, fstatSync, existsSync, statSync, readdirSync, readFileSync } from 'node:fs';
 
+/** Detect same-length rewrites, replacement, and appends to a local transcript. */
+export function getTranscriptFileFingerprint(filePath) {
+  if (!filePath) return null;
+  try {
+    const stat = statSync(filePath, { bigint: true });
+    if (!stat.isFile()) return null;
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Read the last `maxBytes` of a JSONL transcript and return parsed user/assistant turns.
  * Reads from the end of the file — avoids loading large transcripts into memory.

@@ -18,8 +18,14 @@ export interface Session {
   last_tool: string | null;
   last_heartbeat: string | null;
   tool_count: number;
+  // Authoritative server-side activity, separate from the DB lifecycle status.
+  // Optional while the frontend may still connect to an older server build.
+  activity_state?: 'running' | 'idle' | 'unknown';
+  // Server-verified working descendants, including native Codex workers.
+  // An explicit zero overrides legacy hook rows that may have gone stale.
+  running_subagents?: number;
   // Added in later phases (optional until then)
-  cli_type?: 'claude' | 'gemini' | 'codex' | 'opencode' | 'opencode-cloud';
+  cli_type?: 'claude' | 'gemini' | 'antigravity' | 'codex' | 'opencode' | 'opencode-cloud';
   local_session_dir?: string | null;
   snapshot_hash?: string | null;
   pulse_enabled?: number;
@@ -145,11 +151,19 @@ export interface SessionTemplate {
 export interface ServerInfo {
   serverCwd: string;
   aiSummaryEnabled: boolean;
+  // New clients require this before sending guarded voice input. It is optional
+  // so a newly built frontend fails closed while an older server is still live.
+  voiceInputGuard?: boolean;
   // Server-wide Codex auto-compact threshold (0 = off) inherited by sessions without their own
   codexCompactAt?: number;
   // Auto-compact window applied to launched Claude sessions ('auto' = model default)
   claudeAutocompact?: number | 'auto';
   localModelEnabled?: boolean;
+  // Launches require an explicit server opt-in and an available Gemini CLI.
+  // Absent on older servers, so new clients keep this option disabled.
+  geminiEnabled?: boolean;
+  // Launches require an explicit server opt-in and an available Antigravity CLI.
+  antigravityEnabled?: boolean;
   unionAlphaEnabled?: boolean;
   unionAlphaModel?: string;
 }
@@ -341,4 +355,4 @@ export type WSOutgoing =
 
 // ─── Derived UI types ───
 
-export type StatusClass = 'starting' | 'active' | 'idle' | 'waiting' | 'pausing' | 'paused' | 'stopped';
+export type StatusClass = 'starting' | 'active' | 'idle' | 'unknown' | 'waiting' | 'pausing' | 'paused' | 'stopped';

@@ -2,10 +2,11 @@ import React, { useState, useCallback, useMemo } from 'react';
 import { useApi } from '../hooks/useApi';
 import { api } from '../api';
 import { useWebSocket } from '../hooks/useWebSocket';
+import { useNow } from '../hooks/useNow';
 import { useToast } from './Toast';
 import {
   getStatusClass, getStatusText, getDetailText,
-  formatToolDetail, timeAgo,
+  formatToolDetail, isWaitingForInput, timeAgo,
 } from '../utils';
 import type { Session, SessionEvent, ServerInfo } from '../types';
 import { EditSessionModal } from './modals/EditSessionModal';
@@ -34,23 +35,28 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   const [dragOver, setDragOver] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [localBusy, setLocalBusy] = useState(false);
+  const now = useNow();
 
   const sessionPulses = pulseMemberships.filter(m => m.session_id === session.session_id);
   const mainPulse = sessionPulses.find(m => m.is_main);
   const topicPulses = sessionPulses.filter(m => !m.is_main);
 
-  const statusClass = getStatusClass(session);
-  const statusText = getStatusText(session);
+  const statusClass = getStatusClass(session, now);
+  const waitingForInput = isWaitingForInput(session);
+  const statusText = waitingForInput ? 'Answer needed' : getStatusText(session, now);
   const isStopped = session.status === 'stopped';
   const isLocal = session.cli_type === 'opencode';
   const isCloudOpenCode = session.cli_type === 'opencode-cloud';
   const isOpenCode = isLocal || isCloudOpenCode;
-  const previewAgent = isOpenCode ? 'OpenCode' : session.cli_type === 'codex' ? 'Codex' : session.cli_type === 'gemini' ? 'Gemini' : 'Claude';
+  const isGemini = session.cli_type === 'gemini';
+  const isAntigravity = session.cli_type === 'antigravity';
+  const usesTerminalApproval = isGemini || isAntigravity;
+  const previewAgent = isOpenCode ? 'OpenCode' : session.cli_type === 'codex' ? 'Codex' : isAntigravity ? 'Antigravity' : isGemini ? 'Gemini' : 'Claude';
   const isPaused = session.status === 'paused';
   const isTransitioning = session.status === 'starting' || session.status === 'pausing';
   const canInteract = !isStopped && !isPaused && !isTransitioning;
   const label = session.label || session.session_id.slice(0, 12);
-  const age = session.created_at ? timeAgo(session.created_at) : '';
+  const age = session.created_at ? timeAgo(session.created_at, now) : '';
   const toolCount = session.tool_count || 0;
 
   const fetchPreview = useMemo(
@@ -255,6 +261,9 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
         {session.cli_type === 'gemini' && (
           <span className="cli-badge cli-badge-gemini" title="Gemini CLI">G</span>
         )}
+        {isAntigravity && (
+          <span className="cli-badge cli-badge-antigravity" title="Antigravity CLI">A</span>
+        )}
         {session.cli_type === 'codex' && (
           <span className="cli-badge cli-badge-codex" title="Codex CLI">X</span>
         )}
@@ -308,7 +317,13 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
         <div className="card-summary-loading" />
       ) : null}
 
-      {statusClass === 'waiting' && session.tmux_target && session.cli_type !== 'codex' && (
+      {(waitingForInput || (statusClass === 'waiting' && usesTerminalApproval)) && (
+        <div className="card-input-needed">
+          {usesTerminalApproval ? `Open Terminal to answer ${previewAgent} approval prompts or pick an option` : 'Open Terminal to answer or pick an option'}
+        </div>
+      )}
+
+      {statusClass === 'waiting' && !waitingForInput && session.tmux_target && session.cli_type !== 'codex' && !usesTerminalApproval && (
         <div className="card-grant-row">
           <button className="btn-grant" onClick={handleGrant}>
             Grant Permission
@@ -333,12 +348,12 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
       )}
 
       <div className="card-actions">
-        {statusClass === 'waiting' && session.cli_type === 'codex' && (
+        {statusClass === 'waiting' && !waitingForInput && session.cli_type === 'codex' && (
           <span className="codex-approval-note" title="Codex approval policy is set at launch">
             Codex approval policy is set at launch
           </span>
         )}
-        {!isStopped && !isOpenCode && !isPaused && !isTransitioning && (
+        {!isStopped && !isOpenCode && !usesTerminalApproval && !isPaused && !isTransitioning && (
           <select
             className="card-auto-approve"
             value={session.auto_approve}
@@ -426,17 +441,4 @@ function SessionCardInner({ session, isSelected, isSelectedRight, serverInfo, on
   );
 }
 
-export const SessionCard = React.memo(SessionCardInner, (prev, next) => {
-  return (
-    prev.session.session_id === next.session.session_id &&
-    prev.session.updated_at === next.session.updated_at &&
-    prev.session.last_heartbeat === next.session.last_heartbeat &&
-    prev.session.status === next.session.status &&
-    prev.session.pending_tool === next.session.pending_tool &&
-    prev.session.auto_approve === next.session.auto_approve &&
-    prev.session.resumable === next.session.resumable &&
-    prev.isSelected === next.isSelected &&
-    prev.isSelectedRight === next.isSelectedRight &&
-    prev.serverInfo === next.serverInfo // memoized in Layout; changes once /api/info resolves
-  );
-});
+export const SessionCard = React.memo(SessionCardInner);

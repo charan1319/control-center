@@ -155,4 +155,26 @@ describe('Transcript streaming', () => {
     second.ws.close();
     ws.close();
   });
+
+  it('refetches Gemini history when a reply changes without growing the file', async () => {
+    const sid = 'stream-gemini';
+    const transcript = join(tmpDir, 'stream-gemini.json');
+    db.upsertSession({ session_id: sid, cwd: tmpDir, cli_type: 'gemini', transcript });
+    const snapshot = content => JSON.stringify({ sessionId: sid, messages: [{
+      id: 'answer', type: 'gemini', timestamp: '2026-12-10T12:00:00Z', content,
+    }] });
+    writeFileSync(transcript, snapshot('Draft'));
+    const { ws, messages, waitFor } = await openEvents();
+    try {
+      ws.send(JSON.stringify({ type: 'subscribe_transcript', session_id: sid }));
+      assert.ok(await waitFor('transcript_ready', 1500));
+      messages.length = 0;
+      writeFileSync(transcript, snapshot('Final'));
+      assert.ok(await waitFor('transcript_ready', 4000));
+      const result = await app.inject(`/api/sessions/${sid}/transcript`);
+      assert.deepEqual(result.json().entries.map(entry => entry.content), ['Final']);
+    } finally {
+      ws.close();
+    }
+  });
 });

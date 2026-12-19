@@ -75,8 +75,8 @@ describe('the command that resumes a CLI', () => {
     }
   });
 
-  it('has no resume form for Gemini', () => {
-    assert.throws(() => buildCliCommand({ cli_type: 'gemini', resumeId: claudeId }), /no resume form/);
+  it('resumes Gemini by UUID with an interactive initial prompt', () => {
+    assert.equal(buildCliCommand({ cli_type: 'gemini', resumeId: claudeId, geminiBin: '/bin/gemini' }), `/bin/gemini --resume ${claudeId}`);
   });
 });
 
@@ -140,8 +140,11 @@ describe('resumePlan', () => {
     assert.equal(resumePlan({ session: { ...codex, transcript: '/tmp/rollout.jsonl' }, ...on }).resumable, false);
   });
 
-  it('refuses a CLI with no resume form', () => {
-    assert.equal(resumePlan({ session: { ...claude, cli_type: 'gemini' }, ...on }).resumable, false);
+  it('resumes Gemini by the native ID and rejects legacy IDs that were not UUIDs', () => {
+    const gemini = { ...claude, cli_type: 'gemini', transcript: '/tmp/session-gemini.jsonl' };
+    assert.deepEqual(resumePlan({ session: gemini, ...on }), { resumable: true, cli_type: 'gemini', resumeId: claudeId });
+    assert.equal(resumePlan({ session: { ...gemini, session_id: 'gemini-legacy' }, ...on }).resumable, false);
+    assert.equal(resumePlan({ session: gemini, ...on, transcriptExists: false }).resumable, false);
   });
 });
 

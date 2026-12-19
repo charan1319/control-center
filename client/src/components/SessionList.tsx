@@ -1,4 +1,3 @@
-import { useState, useEffect } from 'react';
 import { useSessions } from '../hooks/useSessions';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { PendingLaunchCard } from './PendingLaunchCard';
@@ -18,13 +17,6 @@ interface SessionListProps {
 export function SessionList({ selectedSessionId, selectedRightId, onSelectSession, onSelectRight, serverInfo }: SessionListProps) {
   const { sessions, recentEvents, byProject, pendingSessions, stoppedSessions, subagentCounts } = useSessions();
   const { initialized, connectionStatus, pendingLaunches } = useWebSocket();
-
-  // 15s tick for age refresh
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const t = setInterval(() => setTick(v => v + 1), 15000);
-    return () => clearInterval(t);
-  }, []);
 
   // Until the first snapshot arrives (or while the server is unreachable) the
   // list is unknown, not empty — the onboarding copy would be misleading.
@@ -79,7 +71,7 @@ export function SessionList({ selectedSessionId, selectedRightId, onSelectSessio
         {pendingSessions.length > 0 && (
           <div className="pending-section">
             <h2 className="pending-heading">
-              Pending Permission ({pendingSessions.length})
+              Needs attention ({pendingSessions.length})
             </h2>
             <div className="project-sessions pending-sessions">
               {pendingSessions.map(s => (

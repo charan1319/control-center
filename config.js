@@ -20,6 +20,15 @@ const config = {
   // tmux
   tmuxSessionPrefix: 'cc-',
 
+  // Gemini CLI runs under the same user as Control Center and uses its own
+  // authentication and hook settings.
+  geminiEnabled: process.env.CC_GEMINI_ENABLED === 'true',
+  geminiBin: process.env.CC_GEMINI_BIN || 'gemini',
+
+  // Antigravity CLI uses Google's account sign-in under the server user.
+  antigravityEnabled: process.env.CC_ANTIGRAVITY_ENABLED === 'true',
+  antigravityBin: process.env.CC_ANTIGRAVITY_BIN || 'agy',
+
   // AI summaries via DeepSeek (OpenAI-compatible API)
   // Set CC_AI_SUMMARY=false in .env to disable without removing the key
   deepseekApiKey: process.env.DEEPSEEK_API_KEY || '',

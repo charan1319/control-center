@@ -6,15 +6,21 @@ function parseDate(dateStr: string): Date {
   return new Date(s);
 }
 
-export function getStatusClass(session: Session): StatusClass {
+export function getStatusClass(session: Session, now = Date.now()): StatusClass {
   if (session.status === 'starting') return 'starting';
   if (session.status === 'pausing') return 'pausing';
   if (session.status === 'paused') return 'paused';
   if (session.status === 'waiting_permission') return 'waiting';
   if (session.status === 'stopped') return 'stopped';
   if (session.status === 'active') {
+    if ((session.running_subagents ?? 0) > 0) return 'active';
+    if (session.activity_state === 'running') return 'active';
+    if (session.activity_state === 'idle') return 'idle';
+    if (session.activity_state === 'unknown') return 'unknown';
+
+    // Compatibility with servers that predate activity_state.
     if (session.last_heartbeat) {
-      const age = (Date.now() - parseDate(session.last_heartbeat).getTime()) / 1000;
+      const age = (now - parseDate(session.last_heartbeat).getTime()) / 1000;
       if (age > 120) return 'idle';
     }
     return 'active';
@@ -22,28 +28,51 @@ export function getStatusClass(session: Session): StatusClass {
   return 'stopped';
 }
 
-export function getStatusText(session: Session): string {
-  const cls = getStatusClass(session);
-  if (cls === 'waiting') return 'Waiting for permission';
+export function getStatusText(session: Session, now = Date.now()): string {
+  const cls = getStatusClass(session, now);
+  if (cls === 'waiting') return isWaitingForInput(session) ? 'Answer needed' : 'Waiting for permission';
   if (cls === 'starting') return 'Starting local model';
   if (cls === 'pausing') return 'Releasing GPU';
   if (cls === 'paused') return 'GPU paused';
-  if (cls === 'active') return `Active${session.last_heartbeat ? ' \u00b7 ' + timeAgo(session.last_heartbeat) : ''}`;
-  if (cls === 'idle') return `Idle \u00b7 ${timeAgo(session.last_heartbeat!)}`;
-  return `Stopped${session.updated_at ? ' \u00b7 ' + timeAgo(session.updated_at) : ''}`;
+  if (cls === 'unknown') return 'Activity unknown';
+  if (cls === 'active') {
+    const workers = session.running_subagents ?? 0;
+    if (workers > 0) return `Active \u00b7 ${workers} agent${workers === 1 ? '' : 's'} working`;
+    return `Active${session.last_heartbeat ? ' \u00b7 ' + timeAgo(session.last_heartbeat, now) : ''}`;
+  }
+  if (cls === 'idle') return `Idle${session.last_heartbeat ? ' \u00b7 ' + timeAgo(session.last_heartbeat, now) : ''}`;
+  return `Stopped${session.updated_at ? ' \u00b7 ' + timeAgo(session.updated_at, now) : ''}`;
 }
 
 const TOOL_ICONS: Record<string, string> = {
   Bash: '\u26a1', Edit: '\u270f\ufe0f', Write: '\u270f\ufe0f', MultiEdit: '\u270f\ufe0f', NotebookEdit: '\u270f\ufe0f',
   Read: '\ud83d\udc41', Glob: '\ud83d\udc41', Grep: '\ud83d\udd0d', LS: '\ud83d\udcc1',
   WebFetch: '\ud83c\udf10', WebSearch: '\ud83c\udf10',
+  AskUserQuestion: '\u2753', Elicitation: '\u2753', ClaudeInput: '\u2753',
 };
+
+const INPUT_REQUEST_TOOLS = new Set(['AskUserQuestion', 'Elicitation', 'ClaudeInput']);
+
+export function isWaitingForInput(session: Pick<Session, 'status' | 'pending_tool'>): boolean {
+  return session.status === 'waiting_permission'
+    && !!session.pending_tool
+    && INPUT_REQUEST_TOOLS.has(session.pending_tool);
+}
+
+function boundedText(value: unknown, maxLength: number): string {
+  if (typeof value !== 'string') return '';
+  const compact = value.replace(/\s+/g, ' ').trim();
+  if (compact.length <= maxLength) return compact;
+  return `${compact.slice(0, maxLength - 1).trimEnd()}\u2026`;
+}
 
 export function formatToolDetail(toolName: string, toolInput: string | null): string {
   const icon = TOOL_ICONS[toolName] || '\u2699';
   const fname = (p: string) => p.split('/').pop() || p;
   try {
     const inp = typeof toolInput === 'string' ? JSON.parse(toolInput) : toolInput;
+    const question = boundedText(inp?.questions?.[0]?.question, 120);
+    if (question) return `${icon} ${question}`;
     if (inp?.command) return `${icon} ${inp.command.trimStart().slice(0, 55)}`;
     if (inp?.file_path) return `${icon} ${fname(inp.file_path)}`;
     if (inp?.path) return `${icon} ${fname(inp.path)}`;
@@ -64,10 +93,10 @@ export function getDetailText(session: Session, recentEvents: { session_id: stri
   return '';
 }
 
-export function timeAgo(dateStr: string): string {
+export function timeAgo(dateStr: string, now = Date.now()): string {
   if (!dateStr) return '';
   const d = parseDate(dateStr);
-  const seconds = Math.floor((Date.now() - d.getTime()) / 1000);
+  const seconds = Math.floor((now - d.getTime()) / 1000);
   if (isNaN(seconds)) return '';
   if (seconds < 5) return 'just now';
   if (seconds < 60) return `${seconds}s ago`;

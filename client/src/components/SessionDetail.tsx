@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { getStatusClass } from '../utils';
 import { api } from '../api';
+import type { SendInputOptions } from '../api';
 import { useToast } from './Toast';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { useMediaQuery } from '../hooks/useMediaQuery';
@@ -8,8 +9,12 @@ import { TranscriptView } from './TranscriptView';
 import type { QueuedMessage } from './TranscriptView';
 import { TerminalView } from './TerminalView';
 import { InputBar } from './InputBar';
+import { JobsView } from './JobsView';
+import { ResultsView } from './ResultsView';
 import type { Session, ContextUsage } from '../types';
 import './SessionDetail.css';
+import { ProgressView } from './ProgressView';
+import { SessionUsageSince } from './SessionUsageSince';
 
 interface SessionDetailProps {
   session: Session;
@@ -18,7 +23,7 @@ interface SessionDetailProps {
   codexCompactAt?: number;
 }
 
-type TabId = 'transcript' | 'terminal';
+type TabId = 'transcript' | 'terminal' | 'progress' | 'jobs' | 'results';
 
 function formatTokenCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -31,8 +36,20 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
   const { transcriptVersion, getLatestContextUsage } = useWebSocket();
   const hasTmux = !!session.tmux_target;
   const [activeTab, setActiveTab] = useState<TabId>('transcript');
-  const tabs: TabId[] = hasTmux ? ['transcript', 'terminal'] : ['transcript'];
+  const tabs: TabId[] = hasTmux ? ['transcript', 'terminal', 'progress', 'jobs', 'results'] : ['transcript', 'progress', 'jobs', 'results'];
   const tablistRef = useRef<HTMLDivElement>(null);
+  const keyboardTabFocus = useRef<TabId | null>(null);
+  useEffect(() => {
+    if (keyboardTabFocus.current !== activeTab) return;
+    keyboardTabFocus.current = null;
+    // The newly mounted composer/terminal focuses itself in its effect. Apply
+    // keyboard tab focus after those effects so arrow/Home/End navigation
+    // keeps focus on the selected tab.
+    const frame = window.requestAnimationFrame(() => {
+      tablistRef.current?.querySelector<HTMLElement>(`[data-tab="${activeTab}"]`)?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeTab]);
   // Tabs keyboard pattern: arrows/Home/End move and activate; only the active
   // tab is in the Tab order.
   const handleTabKey = useCallback((e: React.KeyboardEvent) => {
@@ -44,6 +61,7 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
     else if (e.key === 'End') next = tabs[tabs.length - 1];
     if (!next) return;
     e.preventDefault();
+    keyboardTabFocus.current = next === activeTab ? null : next;
     setActiveTab(next);
     tablistRef.current?.querySelector<HTMLElement>(`[data-tab="${next}"]`)?.focus();
   }, [tabs, activeTab]);
@@ -84,7 +102,7 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
     if (latest) setContextUsage(latest);
   }, [session.session_id, transcriptVersion, getLatestContextUsage]);
 
-  const handleSendMessage = useCallback(async (text: string) => {
+  const handleSendMessage = useCallback(async (text: string, options?: SendInputOptions): Promise<void> => {
     const id = nextQueueId.current++;
     setQueuedMessages(prev => [...prev, { id, text, sent: false }]);
     // Cleanup timer: 10 min. Codex writes transcript entries in bulk at the end of a
@@ -92,14 +110,14 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
     // The visibleQueued filter in TranscriptView hides it as soon as a match appears.
     setTimeout(() => setQueuedMessages(prev => prev.filter(m => m.id !== id)), 600_000);
     try {
-      await api.sendInput(session.session_id, text);
+      await api.sendInput(session.session_id, text, options);
       setQueuedMessages(prev => prev.map(m => m.id === id ? { ...m, sent: true } : m));
-    } catch {
+    } catch (err) {
       // Remove on failure — message was never delivered
       setQueuedMessages(prev => prev.filter(m => m.id !== id));
-      showToast('Failed to send message', 'error');
+      throw err;
     }
-  }, [session.session_id, showToast]);
+  }, [session.session_id]);
 
   const statusClass = getStatusClass(session);
   const label = session.label || session.session_id.slice(0, 12);
@@ -152,14 +170,14 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
   }, []);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
-    if (!isPaused && !isLocalTransitioning && e.dataTransfer.types.includes('application/x-todo')) {
+    if ((activeTab === 'transcript' || activeTab === 'terminal') && !isPaused && !isLocalTransitioning && e.dataTransfer.types.includes('application/x-todo')) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
     }
-  }, [isPaused, isLocalTransitioning]);
+  }, [activeTab, isPaused, isLocalTransitioning]);
 
   const handleDrop = useCallback(async (e: React.DragEvent) => {
-    if (isPaused || isLocalTransitioning) return;
+    if (isPaused || isLocalTransitioning || (activeTab !== 'transcript' && activeTab !== 'terminal')) return;
     const raw = e.dataTransfer.getData('application/x-todo');
     if (!raw) return;
     e.preventDefault();
@@ -171,12 +189,12 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
     } catch {
       showToast('Failed to send todo', 'error');
     }
-  }, [session.session_id, showToast, isPaused, isLocalTransitioning]);
+  }, [session.session_id, showToast, activeTab, isPaused, isLocalTransitioning]);
 
   // On desktop, hide InputBar for terminal tab (xterm captures keyboard).
   // On mobile, show it always. Same breakpoint as the CSS, follows rotation.
   const isMobile = useMediaQuery('(max-width: 767px)');
-  const showInputBar = !isPaused && !isLocalTransitioning && (activeTab === 'transcript' || isMobile);
+  const showInputBar = !isPaused && !isLocalTransitioning && (activeTab === 'transcript' || (activeTab === 'terminal' && isMobile));
 
   return (
     <section className="session-detail" aria-label={`Session ${label}`} onDragOver={handleDragOver} onDrop={handleDrop}>
@@ -220,6 +238,20 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
               Terminal
             </button>
           )}
+          {(['progress', 'jobs', 'results'] as const).map(tab => (
+            <button
+              key={tab}
+              type="button"
+              role="tab"
+              data-tab={tab}
+              aria-selected={activeTab === tab}
+              tabIndex={activeTab === tab ? 0 : -1}
+              className={`sd-tab${activeTab === tab ? ' active' : ''}`}
+              onClick={() => setActiveTab(tab)}
+            >
+              {tab === 'progress' ? 'Progress' : tab === 'jobs' ? 'Jobs' : 'Results'}
+            </button>
+          ))}
         </div>
         {session.status !== 'stopped' && !isOpenCode && !isPaused && !isLocalTransitioning && (
           <select
@@ -271,14 +303,18 @@ export function SessionDetail({ session, onClose, codexCompactAt }: SessionDetai
             onWsReady={handleWsReady}
           />
         )}
+        {activeTab === 'jobs' && <JobsView key={session.session_id} sessionId={session.session_id} />}
+        {activeTab === 'progress' && <div className="sd-progress" key={session.session_id}><ProgressView sessionId={session.session_id} /><SessionUsageSince sessionId={session.session_id} /></div>}
+        {activeTab === 'results' && <ResultsView key={session.session_id} sessionId={session.session_id} />}
       </div>
 
       {/* Input bar */}
       {showInputBar && (
         <InputBar
           sessionId={session.session_id}
-          mode={activeTab}
+          mode={activeTab === 'terminal' ? 'terminal' : 'transcript'}
           terminalWs={terminalWsRef.current}
+          tmuxTarget={session.tmux_target}
           onSendMessage={handleSendMessage}
           cliType={session.cli_type}
           autoContinue={session.auto_continue}

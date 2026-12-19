@@ -270,6 +270,11 @@ if (ftsCount === 0) {
 // ──────────────────────────────────────────────
 
 const stmts = {
+  getLastHookTurnBoundary: db.prepare(`
+    SELECT event FROM events
+    WHERE session_id = ? AND event IN ('SessionStart', 'UserPromptSubmit', 'Stop', 'SessionEnd')
+    ORDER BY id DESC LIMIT 1
+  `),
   upsertSession: db.prepare(`
     INSERT INTO sessions (session_id, cwd, model, transcript, cli_type, status, updated_at)
     VALUES (@session_id, @cwd, @model, @transcript, COALESCE(@cli_type, 'claude'), 'active', datetime('now'))
@@ -303,6 +308,8 @@ const stmts = {
   updateSession: db.prepare(`
     UPDATE sessions SET
       label = COALESCE(@label, label),
+      model = COALESCE(@model, model),
+      transcript = COALESCE(@transcript, transcript),
       tmux_target = COALESCE(@tmux_target, tmux_target),
       project = COALESCE(@project, project),
       auto_approve = COALESCE(@auto_approve, auto_approve),
@@ -785,10 +792,12 @@ export function getTopSessionsByCost(sinceIso, limit = 15) {
   `).all({ since: sinceIso, limit });
 }
 
-export function updateSession(session_id, { label, tmux_target, project, auto_approve, pulse_enabled, compact_threshold, auto_continue, resumed_from }) {
+export function updateSession(session_id, { label, model, transcript, tmux_target, project, auto_approve, pulse_enabled, compact_threshold, auto_continue, resumed_from }) {
   return stmts.updateSession.run({
     session_id,
     label: label ?? null,
+    model: model ?? null,
+    transcript: transcript ?? null,
     tmux_target: tmux_target ?? null,
     project: project ?? null,
     auto_approve: auto_approve ?? null,
@@ -943,6 +952,10 @@ export function getSubagentsBySession(parentId) {
 export function getLastEventTime(session_id, event) {
   const row = stmts.getLastEventTime.get({ session_id, event });
   return row ? row.created_at : null;
+}
+
+export function getLastHookTurnBoundary(sessionId) {
+  return stmts.getLastHookTurnBoundary.get(sessionId)?.event;
 }
 
 export function getSessionEvents(session_id, limit = 50, offset = 0) {

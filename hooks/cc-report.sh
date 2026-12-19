@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code hook — reports lifecycle events to the control center.
-# Used for: SessionStart, SessionEnd, Stop, PermissionRequest, Notification,
-#           SubagentStart, SubagentStop, TeammateIdle
+# Used for lifecycle, notification, prompt, and selected tool events registered
+# by register-claude-hooks.py.
 set -euo pipefail
 
 # Skip reporting for headless/batch runs that shouldn't appear in the dashboard
@@ -20,14 +20,21 @@ fi
 
 PAYLOAD=$(echo "$INPUT" | jq -c \
   --arg tmux_session "$TMUX_SESSION_NAME" \
-  '{
+  'def bounded($limit):
+     if type == "string" then .[0:$limit] else null end;
+  {
   event: .hook_event_name,
   session_id: .session_id,
   cwd: .cwd,
   transcript_path: .transcript_path,
   tool_name: (.tool_name // null),
   tool_input: (.tool_input // null),
+  tool_use_id: ((.tool_use_id // null) | bounded(512)),
+  request_id: ((.request_id // null) | bounded(512)),
   permission_suggestions: (.permission_suggestions // null),
+  notification_type: ((.notification_type // null) | bounded(128)),
+  message: ((.message // null) | bounded(4000)),
+  title: ((.title // null) | bounded(500)),
   source: (.source // null),
   model: (.model // null),
   stop_hook_active: (.stop_hook_active // false),
@@ -43,17 +50,17 @@ PAYLOAD=$(echo "$INPUT" | jq -c \
 # Extract event name for conditional response handling
 EVENT=$(echo "$PAYLOAD" | jq -r '.event' 2>/dev/null || true)
 
-# Post to server with retry logic — PermissionRequest events are critical
-# (a missed POST means the dashboard never shows the permission prompt).
+# Post to server with retry logic. PermissionRequest and Notification events
+# require attention, so a missed POST must get the same bounded retry window.
 RESPONSE=""
 MAX_ATTEMPTS=3
 for attempt in $(seq 1 $MAX_ATTEMPTS); do
-  RESPONSE=$(curl -sS --max-time 10 \
+  RESPONSE=$(curl --fail -sS --max-time 10 \
     -X POST "$CC_SERVER/api/hooks" \
     -H "Content-Type: application/json" \
     -d "$PAYLOAD" 2>/dev/null) && break
-  # Only retry for PermissionRequest — other events are less critical
-  if [ "$EVENT" != "PermissionRequest" ] || [ "$attempt" -eq "$MAX_ATTEMPTS" ]; then
+  if { [ "$EVENT" != "PermissionRequest" ] && [ "$EVENT" != "Notification" ]; } \
+      || [ "$attempt" -eq "$MAX_ATTEMPTS" ]; then
     exit 0
   fi
   sleep 2

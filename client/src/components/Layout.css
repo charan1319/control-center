@@ -97,6 +97,23 @@
 
 /* ─── Tablet (768px - 1199px): slide-over panel, 70% width ─── */
 @media (min-width: 768px) {
+  /* Keep the dashboard in the viewport at narrower desktop widths and zoom
+     levels too. The session list and chat own their scrolling; an unbounded
+     layout lets the list make the page taller than the fixed chat panel. */
+  body {
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  .layout {
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  .layout-main {
+    overflow: hidden;
+  }
+
   .layout-right {
     left: auto;
     right: 0;
@@ -119,20 +136,9 @@
 
 /* ─── Desktop (>=1200px): side-by-side grid ─── */
 @media (min-width: 1200px) {
-  body {
-    height: 100vh;
-    overflow: hidden;
-  }
-
-  .layout {
-    height: 100vh;
-    overflow: hidden;
-  }
-
   .layout-main {
     flex: 1;
     flex-direction: row;
-    overflow: hidden;
   }
 
   .layout-left {

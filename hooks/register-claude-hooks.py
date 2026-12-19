@@ -5,7 +5,7 @@ usage: register-claude-hooks.py <cc-report.sh> <cc-heartbeat.sh> <settings.json>
        register-claude-hooks.py --remove <cc-report.sh> <cc-heartbeat.sh> <settings.json>
 
 Idempotent. Existing hooks are kept; ours are added only where the same command
-is not already registered for that event.
+is not already registered for the same event and matcher.
 
 --remove takes out only the events an older Control Center cannot serve, and
 only entries pointing at OUR script. A version that predates the subagent
@@ -45,6 +45,17 @@ def lifecycle():
     return [{'hooks': [{'type': 'command', 'command': report}]}]
 
 
+def matched_report(matcher):
+    return [{'matcher': matcher,
+             'hooks': [{'type': 'command', 'command': report}]}]
+
+
+def matcher_key(group):
+    """Treat Claude's three spellings of an all-events matcher as equivalent."""
+    matcher = group.get('matcher')
+    return None if matcher in (None, '', '*') else matcher
+
+
 # Every lifecycle event the server understands (see the /api/hooks handler in server.js).
 new_hooks = {
     'SessionStart': lifecycle(),
@@ -55,8 +66,16 @@ new_hooks = {
     'SubagentStart': lifecycle(),
     'SubagentStop': lifecycle(),
     'TeammateIdle': lifecycle(),
-    'PostToolUse': [{'matcher': 'Bash|Write|Edit|MultiEdit',
-                     'hooks': [{'type': 'command', 'command': heartbeat, 'timeout': 5}]}],
+    'UserPromptSubmit': lifecycle(),
+    'Elicitation': lifecycle(),
+    'ElicitationResult': lifecycle(),
+    'PreToolUse': matched_report('AskUserQuestion'),
+    'PostToolUse': [
+        {'matcher': 'Bash|Write|Edit|MultiEdit',
+         'hooks': [{'type': 'command', 'command': heartbeat, 'timeout': 5}]},
+        *matched_report('AskUserQuestion'),
+    ],
+    'PostToolUseFailure': matched_report('AskUserQuestion'),
 }
 
 # Events the pre-subagent server misreads; everything else is safe to leave.
@@ -89,8 +108,14 @@ else:
         if event not in cfg['hooks']:
             cfg['hooks'][event] = handlers
             continue
-        existing = {h.get('command', '') for g in cfg['hooks'][event] for h in g.get('hooks', [])}
         for g in handlers:
+            matcher = matcher_key(g)
+            existing = {
+                h.get('command', '')
+                for current in cfg['hooks'][event]
+                if matcher_key(current) == matcher
+                for h in current.get('hooks', [])
+            }
             for h in g.get('hooks', []):
                 if h.get('command', '') not in existing:
                     entry = {'hooks': [h]}

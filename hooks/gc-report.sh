@@ -1,57 +1,47 @@
 #!/usr/bin/env bash
-# Gemini CLI hook — reports lifecycle events to the control center.
-# Used for: SessionStart (event_name), SessionEnd, BeforeTool
-set -euo pipefail
+# Observational Gemini CLI hooks. Never returns flow-control or permission output.
+# Opt in with register-gemini-hooks.py; headless runs in tmux can set CC_SKIP_REPORT=1.
+set -uo pipefail
 
 [ "${CC_SKIP_REPORT:-0}" = "1" ] && exit 0
 
-CC_SERVER="${CC_SERVER_URL:-http://127.0.0.1:7700}"
+# A native hook's stdin is a pipe even in interactive mode. Only report when its
+# originating tmux pane is known; do not guess using the active client/session.
+[ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] || exit 0
+TMUX_SESSION_NAME=$(tmux display-message -p -t "$TMUX_PANE" '#S' 2>/dev/null) || exit 0
+[ -n "$TMUX_SESSION_NAME" ] || exit 0
 
-INPUT=$(cat)
-
-EVENT=$(echo "$INPUT" | jq -r '.event_name // empty')
-case "$EVENT" in
-  SessionStart) CC_EVENT="SessionStart" ;;
-  SessionEnd)   CC_EVENT="SessionEnd" ;;
-  BeforeTool)   CC_EVENT="PermissionRequest" ;;
-  *)            exit 0 ;;
-esac
-
-TMUX_SESSION_NAME=""
-if [ -n "${TMUX:-}" ]; then
-  TMUX_SESSION_NAME=$(tmux display-message -p '#S' 2>/dev/null || true)
-fi
-
-PAYLOAD=$(echo "$INPUT" | jq -c \
-  --arg cc_event "$CC_EVENT" \
-  --arg tmux_session "$TMUX_SESSION_NAME" \
-  '{
-    event: $cc_event,
-    session_id: .session_id,
-    cwd: .cwd,
-    tool_name: (.tool_name // null),
-    tool_input: (.tool_input // null),
+INPUT=$(cat) || exit 0
+PAYLOAD=$(printf '%s' "$INPUT" | jq -ce --arg tmux_session "$TMUX_SESSION_NAME" '
+  def text($limit): if type == "string" then .[0:$limit] else null end;
+  (.hook_event_name // .event_name) as $native_event |
+  ({SessionStart: "SessionStart", SessionEnd: "SessionEnd",
+    BeforeAgent: "UserPromptSubmit", AfterAgent: "Stop", AfterTool: "Heartbeat"}[$native_event]) as $event |
+  select($event != null) |
+  select((.session_id | type) == "string" and (.session_id | length) > 0) |
+  . as $input |
+  {
+    event: $event,
+    hook_event_name: $native_event,
+    session_id: (.session_id | text(512)),
+    cwd: (.cwd | text(8192)),
+    transcript_path: (.transcript_path | text(8192)),
     cli_type: "gemini",
-    timestamp: (now | todate),
-    tmux_session: (if $tmux_session != "" then $tmux_session else null end)
-  }') || { echo "gc-report: jq parse failed" >&2; exit 0; }
+    timestamp: (if (.timestamp | type) == "string" then .timestamp[0:128] else (now | todate) end),
+    tmux_session: $tmux_session,
+    source: (.source | text(128)),
+    reason: (.reason | text(128)),
+    tool_name: (.tool_name | text(256)),
+    file_path: (if $native_event == "AfterTool" and
+      (["write_file", "replace", "edit_file"] | index($input.tool_name)) != null and
+      (.tool_response.error? // false) == false then
+        (.tool_input.file_path // .tool_input.path | text(8192))
+      else null end)
+  }
+' 2>/dev/null) || exit 0
 
-# Post to server with retry logic — PermissionRequest events are critical
-RESPONSE=""
-MAX_ATTEMPTS=3
-for attempt in $(seq 1 $MAX_ATTEMPTS); do
-  RESPONSE=$(curl -sS --max-time 10 -X POST "$CC_SERVER/api/hooks" \
-    -H "Content-Type: application/json" -d "$PAYLOAD" 2>/dev/null) && break
-  if [ "$CC_EVENT" != "PermissionRequest" ] || [ "$attempt" -eq "$MAX_ATTEMPTS" ]; then
-    exit 0
-  fi
-  sleep 2
-done
-
-# For BeforeTool (mapped to PermissionRequest): communicate auto-approve decision
-if [ "$CC_EVENT" = "PermissionRequest" ]; then
-  AUTO=$(echo "$RESPONSE" | jq -r '.auto_approve' 2>/dev/null || true)
-  if [ "$AUTO" = "true" ]; then
-    echo '{"decision":"approve"}'
-  fi
-fi
+# Telemetry is best effort: one short attempt, silent even for HTTP failures.
+curl -fsS --connect-timeout 0.5 --max-time 1 -X POST \
+  "${CC_SERVER_URL:-http://127.0.0.1:7700}/api/hooks" \
+  -H 'Content-Type: application/json' -d "$PAYLOAD" >/dev/null 2>&1 || true
+exit 0

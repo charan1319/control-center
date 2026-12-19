@@ -1,7 +1,7 @@
 import pty from 'node-pty';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import config from './config.js';
 
 // Map of tmux_target → { ptyProcess, clients: Set<WebSocket>, graceTimer, scrollback }
@@ -403,19 +403,38 @@ function shellWord(text) {
   return /^[A-Za-z0-9_./-]+$/.test(text) ? text : shellQuote(text);
 }
 
+export function findCliExecutable(bin, envPath = process.env.PATH || '') {
+  const candidates = isAbsolute(bin)
+    ? [bin]
+    : bin.includes('/') ? [] : envPath.split(delimiter).filter(Boolean).map(dir => resolve(dir, bin));
+  for (const path of candidates) {
+    try {
+      if (!statSync(path).isFile()) continue;
+      accessSync(path, constants.X_OK);
+      return path;
+    } catch { /* try the next PATH entry */ }
+  }
+  return null;
+}
+
 /**
  * The command line that starts — or, with resumeId, resumes — a CLI in a fresh
  * pane. Exported so both forms can be checked without launching anything.
  */
-export function buildCliCommand({ cli_type = 'claude', initialPrompt, autocompact, resumeId, resumeOpenCode = false } = {}) {
+export function buildCliCommand({ cli_type = 'claude', initialPrompt, autocompact, resumeId, resumeOpenCode = false, geminiBin = config.geminiBin, antigravityBin = config.antigravityBin } = {}) {
   if (resumeId != null && !isResumeId(resumeId)) {
     throw new Error(`Invalid resume id: ${resumeId}`);
   }
   // Permission bypass flags removed — use Claude Code's built-in auto mode (Shift+Tab) instead.
   switch (cli_type) {
     case 'gemini':
-      if (resumeId) throw new Error('Gemini has no resume form');
-      return 'gemini';
+    case 'antigravity': {
+      const isGemini = cli_type === 'gemini';
+      const head = shellWord(isGemini ? geminiBin : antigravityBin);
+      const resume = resumeId ? ` ${isGemini ? '--resume' : '--conversation'} ${resumeId}` : '';
+      const prompt = initialPrompt ? ` ${shellQuote(`--prompt-interactive=${initialPrompt}`)}` : '';
+      return `${head}${resume}${prompt}`;
+    }
     case 'codex': {
       // Codex accepts the prompt as a positional CLI argument.
       // Its Rust TUI doesn't accept pasted text via tmux paste-buffer,
@@ -468,13 +487,13 @@ export function buildCliCommand({ cli_type = 'claude', initialPrompt, autocompac
  * Create a new tmux session and start the CLI in it.
  * Returns the tmux session name.
  *
- * initialPrompt is passed on the command line for Codex. For Claude/Gemini the
+ * initialPrompt is passed on the command line for Codex, Gemini, and Antigravity. For Claude the
  * caller keeps it and delivers it from the SessionStart hook handler (via
  * sendPrompt) — the point where the CLI is provably running. Pasting on a
  * timer instead could land the prompt in a bare shell if the CLI had failed to
  * start, where every line would run as a command.
  */
-export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [], autocompact, resumeId, resumeOpenCode = false, environment = {} }) {
+export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claude', reservedNames = [], autocompact, resumeId, resumeOpenCode = false, environment = {}, geminiBin, antigravityBin }) {
   // Skip names claimed by live tmux sessions AND names still registered to
   // non-stopped DB sessions (reservedNames) — after a reboot wipes the tmux
   // server, numbering would otherwise restart at 0 and reuse a dead session's
@@ -490,7 +509,7 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
   // Before the pane exists: a command this refuses to build (an id that is not
   // a UUID, a CLI with no resume form) would otherwise leave an orphan pane
   // sitting at a shell with nothing to run in it.
-  const cliCmd = buildCliCommand({ cli_type, initialPrompt, autocompact, resumeId, resumeOpenCode });
+  const cliCmd = buildCliCommand({ cli_type, initialPrompt, autocompact, resumeId, resumeOpenCode, geminiBin, antigravityBin });
 
   // Build tmux new-session command — execFileSync avoids shell entirely
   const args = ['new-session', '-d', '-s', sessionName];
@@ -507,17 +526,22 @@ export function createTmuxSession({ label, cwd, initialPrompt, cli_type = 'claud
     }
     envArgs.push('-e', `${key}=${value}`);
   }
+  // Let these CLIs own the pane so exit or startup failure cannot leave a shell
+  // behind that would receive subsequent messages intended for the agent.
+  const paneCommand = ['gemini', 'antigravity'].includes(cli_type) ? [`exec ${cliCmd}`] : [];
   try {
-    tmuxNewSession([...args, ...envArgs], { quiet: true });
+    tmuxNewSession([...args, ...envArgs, ...paneCommand], { quiet: true });
   } catch (err) {
     if (Object.keys(environment).length) {
       throw new Error(`tmux must support per-session environment for managed OpenCode sessions: ${err.message}`);
     }
     // tmux < 3.2 has no -e: fall back to the inherited environment.
-    tmuxNewSession(args);
+    tmuxNewSession([...args, ...paneCommand]);
   }
 
-  execFileSync('tmux', ['send-keys', '-t', exactTarget(sessionName), cliCmd, 'Enter'], { timeout: TMUX_TIMEOUT_MS });
+  if (!paneCommand.length) {
+    execFileSync('tmux', ['send-keys', '-t', exactTarget(sessionName), cliCmd, 'Enter'], { timeout: TMUX_TIMEOUT_MS });
+  }
 
   return sessionName;
 }

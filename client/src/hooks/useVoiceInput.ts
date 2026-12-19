@@ -1,10 +1,9 @@
-import { useState, useRef, useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
-// --- Web Speech API type declarations (not in all TS libs) ---
-
+// The Web Speech API is still vendor-prefixed in some browsers and is not
+// included in every TypeScript DOM library.
 interface SpeechRecognitionAlternative {
   readonly transcript: string;
-  readonly confidence: number;
 }
 
 interface SpeechRecognitionResult {
@@ -25,6 +24,7 @@ interface SpeechRecognitionEvent extends Event {
 
 interface SpeechRecognitionErrorEvent extends Event {
   readonly error: string;
+  readonly message?: string;
 }
 
 interface SpeechRecognitionInstance extends EventTarget {
@@ -44,174 +44,234 @@ type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
 
 function getSpeechRecognition(): SpeechRecognitionCtor | null {
   if (typeof window === 'undefined') return null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition || null;
+  const speechWindow = window as Window & {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition ?? null;
 }
 
-// --- Send-command detection ---
-
-const SEND_COMMANDS = ['send message', 'send it', 'send that'];
-
-function detectSendCommand(text: string): { found: boolean; cleaned: string } {
-  const stripped = text.replace(/[.!?,;:\s]+$/, '');
-  const lower = stripped.toLowerCase();
-  for (const cmd of SEND_COMMANDS) {
-    if (lower.endsWith(cmd)) {
-      return { found: true, cleaned: stripped.slice(0, lower.length - cmd.length).trim() };
-    }
+function recognitionErrorMessage(error: string, detail?: string): string {
+  if (error === 'not-allowed' || error === 'service-not-allowed') {
+    return 'Microphone access was denied. Allow microphone access in the browser and try again.';
   }
-  return { found: false, cleaned: text };
+  if (error === 'audio-capture') return 'No working microphone was found.';
+  if (error === 'network') return 'Voice recognition could not reach the browser speech service.';
+  if (error === 'no-speech') return 'No speech was detected. Try again when you are ready.';
+  return detail?.trim() || `Voice recognition stopped with an error (${error}).`;
 }
 
-// --- Hook ---
+export type VoiceInputStatus = 'idle' | 'requesting' | 'listening' | 'error';
 
 interface UseVoiceInputOptions {
-  onSend: (text: string) => void;
+  onFinalTranscript: (text: string) => void;
+  maxDurationMs?: number;
 }
 
-export function useVoiceInput({ onSend }: UseVoiceInputOptions) {
-  const [isListening, setIsListening] = useState(false);
-  const [transcript, setTranscript] = useState('');
+export function useVoiceInput({ onFinalTranscript, maxDurationMs = 60_000 }: UseVoiceInputOptions) {
+  const [status, setStatus] = useState<VoiceInputStatus>('idle');
   const [interimText, setInterimText] = useState('');
-
+  const [error, setError] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
-  const shouldRestartRef = useRef(false);
-  // Text carried over from previous recognition sessions (across auto-restarts on silence)
-  const accumulatedRef = useRef('');
-  // All final text from the *current* recognition session
-  const lastSessionFinalRef = useRef('');
-  // Ref-based callback to avoid stale closures
-  const onSendRef = useRef(onSend);
-  onSendRef.current = onSend;
-  // Self-reference so onend can call startRecognition without closure issues
-  const startRef = useRef<(() => void) | undefined>(undefined);
+  const generationRef = useRef(0);
+  const durationTimerRef = useRef<number | null>(null);
+  const stopFallbackTimerRef = useRef<number | null>(null);
+  const onFinalTranscriptRef = useRef(onFinalTranscript);
+  onFinalTranscriptRef.current = onFinalTranscript;
 
   const isSupported = getSpeechRecognition() !== null;
+  const isSecureContext = typeof window !== 'undefined' && window.isSecureContext === true;
+  const isActive = status === 'requesting' || status === 'listening';
 
-  const stop = useCallback(() => {
-    shouldRestartRef.current = false;
-    setIsListening(false);
-    setInterimText('');
-    if (recognitionRef.current) {
-      recognitionRef.current.abort();
-      recognitionRef.current = null;
+  const clearTimers = useCallback(() => {
+    if (durationTimerRef.current !== null) {
+      window.clearTimeout(durationTimerRef.current);
+      durationTimerRef.current = null;
+    }
+    if (stopFallbackTimerRef.current !== null) {
+      window.clearTimeout(stopFallbackTimerRef.current);
+      stopFallbackTimerRef.current = null;
     }
   }, []);
 
-  const startRecognition = useCallback(() => {
-    const SR = getSpeechRecognition();
-    if (!SR) return;
+  // Abort invalidates the instance before asking the browser to stop it. Some
+  // implementations emit result/end callbacks after abort(); the generation
+  // check below makes those callbacks harmless.
+  const abort = useCallback(() => {
+    generationRef.current += 1;
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    clearTimers();
+    setInterimText('');
+    setStatus('idle');
+    if (recognition) {
+      try {
+        recognition.abort();
+      } catch {
+        // The browser may already have ended the instance.
+      }
+    }
+  }, [clearTimers]);
 
-    // Always abort existing instance to prevent overlaps
-    if (recognitionRef.current) {
-      recognitionRef.current.onend = null; // prevent restart from old instance
-      recognitionRef.current.abort();
+  const stop = useCallback(() => {
+    const recognition = recognitionRef.current;
+    if (!recognition) return;
+    if (status === 'requesting') {
+      abort();
+      return;
+    }
+    clearTimers();
+    const generation = generationRef.current;
+    stopFallbackTimerRef.current = window.setTimeout(() => {
+      if (recognitionRef.current === recognition && generationRef.current === generation) abort();
+    }, 1_500);
+    try {
+      // A deliberate stop lets the browser publish any final result it already
+      // recognized. External cancellation paths use abort() instead.
+      recognition.stop();
+    } catch {
+      abort();
+    }
+  }, [abort, clearTimers, status]);
+
+  const start = useCallback(() => {
+    if (recognitionRef.current) return;
+    const Recognition = getSpeechRecognition();
+    if (!Recognition || typeof window === 'undefined' || !window.isSecureContext) {
+      setStatus('error');
+      setError(typeof window !== 'undefined' && !window.isSecureContext
+        ? 'Voice input requires a secure HTTPS connection.'
+        : 'Voice input is not available in this browser.');
+      return;
     }
 
-    const recognition = new SR();
+    let recognition: SpeechRecognitionInstance;
+    try {
+      recognition = new Recognition();
+    } catch (constructorError) {
+      setStatus('error');
+      setError(constructorError instanceof Error
+        ? `Could not create voice input: ${constructorError.message}`
+        : 'Could not create voice input.');
+      return;
+    }
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
+    recognitionRef.current = recognition;
+    const committedResultIndexes = new Set<number>();
+
+    const isCurrent = () => (
+      recognitionRef.current === recognition && generationRef.current === generation
+    );
+
+    const fail = (message: string) => {
+      if (!isCurrent()) return;
+      generationRef.current += 1;
+      recognitionRef.current = null;
+      clearTimers();
+      setInterimText('');
+      setError(message);
+      setStatus('error');
+      try {
+        recognition.abort();
+      } catch {
+        // The recognition service may already have stopped.
+      }
+    };
+
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.lang = 'en-US';
 
     recognition.onstart = () => {
-      setIsListening(true);
-      shouldRestartRef.current = true;
+      if (!isCurrent()) return;
+      setStatus('listening');
+      durationTimerRef.current = window.setTimeout(() => {
+        fail('Dictation stopped after 60 seconds. Review the draft before sending.');
+      }, maxDurationMs);
     };
 
     recognition.onresult = (event: SpeechRecognitionEvent) => {
-      let sessionFinal = '';
+      if (!isCurrent()) return;
+      const finalParts: string[] = [];
       let interim = '';
 
-      for (let i = 0; i < event.results.length; i++) {
-        const result = event.results[i];
+      for (let index = 0; index < event.results.length; index += 1) {
+        const result = event.results[index];
+        const text = result[0]?.transcript ?? '';
         if (result.isFinal) {
-          sessionFinal += result[0].transcript;
+          if (!committedResultIndexes.has(index)) {
+            committedResultIndexes.add(index);
+            if (text.trim()) finalParts.push(text.trim());
+          }
         } else {
-          interim += result[0].transcript;
+          interim += text;
         }
       }
 
-      lastSessionFinalRef.current = sessionFinal;
-      const full = (accumulatedRef.current + sessionFinal).trim();
-
-      // Check for voice send command
-      const { found, cleaned } = detectSendCommand(full);
-      if (found) {
-        if (cleaned) onSendRef.current(cleaned);
-        // Reset all text state
-        accumulatedRef.current = '';
-        lastSessionFinalRef.current = '';
-        setTranscript('');
-        setInterimText('');
-        // Abort + restart to get fresh results list (prevents stale finals reappearing)
-        if (recognitionRef.current) recognitionRef.current.abort();
-        return;
-      }
-
-      setTranscript(full);
-      setInterimText(interim);
-    };
-
-    recognition.onend = () => {
-      if (shouldRestartRef.current) {
-        // Carry over finals from the session that just ended
-        accumulatedRef.current = (accumulatedRef.current + lastSessionFinalRef.current).trim();
-        lastSessionFinalRef.current = '';
-        // Restart after brief delay to avoid rapid-fire restarts
-        setTimeout(() => {
-          if (shouldRestartRef.current) startRef.current?.();
-        }, 200);
-      } else {
-        setIsListening(false);
-      }
+      setInterimText(interim.trim());
+      if (finalParts.length > 0) onFinalTranscriptRef.current(finalParts.join(' '));
     };
 
     recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
-      // Normal lifecycle events — not real errors
-      if (event.error === 'aborted' || event.error === 'no-speech') return;
-      // User denied microphone access
-      if (event.error === 'not-allowed') {
-        shouldRestartRef.current = false;
-        setIsListening(false);
-      }
+      if (!isCurrent()) return;
+      fail(recognitionErrorMessage(event.error, event.message));
     };
 
-    recognitionRef.current = recognition;
+    recognition.onend = () => {
+      if (!isCurrent()) return;
+      recognitionRef.current = null;
+      clearTimers();
+      setInterimText('');
+      setStatus('idle');
+    };
+
+    setError(null);
+    setInterimText('');
+    setStatus('requesting');
     try {
       recognition.start();
-    } catch {
-      // Already started or other browser quirk — ignore
+    } catch (startError) {
+      fail(startError instanceof Error
+        ? `Could not start voice input: ${startError.message}`
+        : 'Could not start voice input.');
     }
-  }, []); // No deps: all mutable values accessed via refs
-
-  startRef.current = startRecognition;
+  }, [clearTimers, maxDurationMs]);
 
   const toggle = useCallback(() => {
-    if (isListening) {
-      stop();
-    } else {
-      accumulatedRef.current = '';
-      lastSessionFinalRef.current = '';
-      setTranscript('');
-      setInterimText('');
-      startRecognition();
-    }
-  }, [isListening, stop, startRecognition]);
+    if (status === 'requesting') abort();
+    else if (recognitionRef.current) stop();
+    else start();
+  }, [status, abort, start, stop]);
 
-  const clearTranscript = useCallback(() => {
-    accumulatedRef.current = '';
-    lastSessionFinalRef.current = '';
-    setTranscript('');
-    setInterimText('');
+  const clearError = useCallback(() => {
+    setError(null);
+    setStatus(current => current === 'error' ? 'idle' : current);
   }, []);
 
-  // Cleanup on unmount
   useEffect(() => {
-    return () => {
-      shouldRestartRef.current = false;
-      if (recognitionRef.current) recognitionRef.current.abort();
+    const handleVisibilityChange = () => {
+      if (document.hidden) abort();
     };
-  }, []);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      abort();
+    };
+  }, [abort]);
 
-  return { isListening, isSupported, transcript, interimText, toggle, start: startRecognition, stop, clearTranscript };
+  return {
+    status,
+    isActive,
+    isListening: status === 'listening',
+    isSupported,
+    isSecureContext,
+    interimText,
+    error,
+    toggle,
+    start,
+    stop,
+    abort,
+    clearError,
+  };
 }

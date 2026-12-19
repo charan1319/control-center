@@ -57,6 +57,13 @@ describe('Codex discovery and watcher re-arming', () => {
     // Same cwd, started after this session, but already bound to another live session
     const bound = writeRollout('rollout-bound.jsonl', { cwd, timestamp: new Date(now).toISOString() });
     db.upsertSession({ session_id: 'codex-other', cwd, model: null, transcript: bound, cli_type: 'codex' });
+    // Native children share the cwd. They must not be attached as the root
+    // rollout merely because they appeared first.
+    writeRollout('rollout-subagent.jsonl', {
+      cwd,
+      timestamp: new Date(now + 250).toISOString(),
+      source: { subagent: { thread_spawn: { parent_thread_id: 'parent-thread' } } },
+    });
     // Different cwd
     writeRollout('rollout-elsewhere.jsonl', { cwd: '/tmp/elsewhere', timestamp: new Date(now + 500).toISOString() });
     // The one written for this session

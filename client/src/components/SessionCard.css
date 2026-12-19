@@ -35,6 +35,11 @@
   border-color: var(--ctp-surface1);
 }
 
+.session-card.status-unknown {
+  border-color: var(--ctp-surface1);
+  background: var(--ctp-surface0);
+}
+
 .session-card.status-waiting {
   border-color: color-mix(in srgb, var(--color-warning) 50%, var(--ctp-surface1));
   background: color-mix(in srgb, var(--color-warning) 6%, var(--ctp-surface0));
@@ -54,9 +59,14 @@
 }
 
 .session-card.selected,
-.session-card.selected-right {
+.session-card.selected-right,
+.session-card.selected:hover,
+.session-card.selected-right:hover,
+.session-card.selected:focus-within,
+.session-card.selected-right:focus-within {
   border-color: var(--ctp-peach);
-  box-shadow: inset 3px 0 0 var(--ctp-peach), 0 0 0 1px var(--ctp-peach);
+  outline: 1px solid var(--ctp-peach);
+  outline-offset: 0;
 }
 
 .session-card.drop-target {
@@ -90,6 +100,7 @@
   box-shadow: 0 0 6px color-mix(in srgb, var(--color-success) 50%, transparent);
 }
 .indicator.idle { background: var(--ctp-yellow); }
+.indicator.unknown { background: var(--color-muted); }
 .indicator.waiting {
   background: var(--color-warning);
   animation: indicatorPulse 1.5s infinite;
@@ -142,6 +153,11 @@
   background: color-mix(in srgb, var(--color-info) 20%, transparent);
   color: var(--color-info);
   border: 1px solid color-mix(in srgb, var(--color-info) 30%, transparent);
+}
+.cli-badge-antigravity {
+  background: color-mix(in srgb, var(--ctp-lavender) 20%, transparent);
+  color: var(--ctp-lavender);
+  border: 1px solid color-mix(in srgb, var(--ctp-lavender) 30%, transparent);
 }
 .cli-badge-codex {
   background: color-mix(in srgb, var(--color-warning) 20%, transparent);
@@ -306,6 +322,12 @@
   display: flex;
 }
 
+.session-card .card-input-needed {
+  color: var(--color-warning);
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .session-card .btn-grant {
   min-height: 36px;
   padding: 6px 20px;
@@ -440,7 +462,7 @@
   }
 
   .session-card:hover {
-    border-color: color-mix(in srgb, var(--color-accent) 60%, var(--ctp-surface1));
+    filter: brightness(1.06);
   }
 
   .session-card .btn-grant:hover {
@@ -491,13 +513,6 @@ button.card-label {
   color: inherit;
   text-align: left;
   cursor: pointer;
-}
-
-/* Split view: the right-pane session gets a distinct accent so the list shows
-   which pane each open session is in */
-.session-card.selected-right {
-  border-color: var(--color-accent);
-  box-shadow: inset 3px 0 0 var(--color-accent), 0 0 0 1px var(--color-accent);
 }
 
 /* Subagents run inside a session and have no card of their own — they used to

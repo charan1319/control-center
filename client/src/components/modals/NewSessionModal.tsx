@@ -18,11 +18,13 @@ interface NewSessionModalProps {
   // The server's own auto-compact window for Claude launches ('auto' = the
   // model default), so the first option can say what it will actually do.
   claudeAutocompact?: number | 'auto';
+  geminiEnabled?: boolean;
+  antigravityEnabled?: boolean;
   unionAlphaEnabled?: boolean;
   unionAlphaModel?: string;
 }
 
-export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlphaEnabled, unionAlphaModel }: NewSessionModalProps) {
+export function NewSessionModal({ isOpen, onClose, claudeAutocompact, geminiEnabled, antigravityEnabled, unionAlphaEnabled, unionAlphaModel }: NewSessionModalProps) {
   const { showToast } = useToast();
   const overlayRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -48,6 +50,13 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlpha
 
   const [projects, setProjects] = useState<ProjectPreset[]>([]);
   const [templates, setTemplates] = useState<SessionTemplate[]>([]);
+
+  // A server change must not leave an unavailable CLI selected when reopening
+  // the modal, or while its availability is being refreshed.
+  useEffect(() => {
+    if (cliType === 'gemini' && geminiEnabled !== true) setCliType('claude');
+    if (cliType === 'antigravity' && antigravityEnabled !== true) setCliType('claude');
+  }, [cliType, geminiEnabled, antigravityEnabled]);
 
   // Load projects and templates when modal opens
   useEffect(() => {
@@ -124,6 +133,14 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlpha
 
   const handleLaunch = useCallback(async () => {
     if (!label.trim()) return;
+    if (cliType === 'gemini' && geminiEnabled !== true) {
+      showToast('Gemini CLI launches are unavailable on this server', 'error');
+      return;
+    }
+    if (cliType === 'antigravity' && antigravityEnabled !== true) {
+      showToast('Antigravity CLI launches are unavailable on this server', 'error');
+      return;
+    }
     setLaunching(true);
     const cwd = cwdPreset === '__custom__' ? cwdCustom.trim() : cwdPreset;
     const resolvedProject = (cwdPreset !== '__custom__' && cwdPreset)
@@ -141,7 +158,11 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlpha
         // over any non-zero server default rather than falling through to it.
         compactAt: cliType === 'codex' ? compactAt : undefined,
       });
-      showToast(`Session "${label.trim()}" launched`, 'success');
+      showToast(cliType === 'antigravity'
+        ? `Session "${label.trim()}" launched. Open Terminal for Google sign-in or approvals; it stays pending until the first turn.`
+        : cliType === 'gemini'
+        ? `Session "${label.trim()}" launched. Open Terminal for Gemini setup and approval prompts.`
+        : `Session "${label.trim()}" launched`, 'success');
       // Reset form
       setLabel('');
       setCwdPreset(projects.length > 0 ? projects[0].cwd : '');
@@ -158,7 +179,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlpha
     } finally {
       setLaunching(false);
     }
-  }, [label, cwdPreset, cwdCustom, projects, project, initialPrompt, cliType, autocompact, compactAt, onClose, showToast]);
+  }, [label, cwdPreset, cwdCustom, projects, project, initialPrompt, cliType, geminiEnabled, antigravityEnabled, autocompact, compactAt, onClose, showToast]);
 
   if (!isOpen) return null;
 
@@ -274,7 +295,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlpha
 
           {/* Auto-approve + CLI type row */}
           <div className="modal-row">
-            {!isOpenCode && <div className="modal-field">
+            {!isOpenCode && cliType !== 'gemini' && cliType !== 'antigravity' && <div className="modal-field">
               <label className="modal-label" htmlFor="ns-auto">Auto-approve</label>
               <select
                 id="ns-auto"
@@ -296,7 +317,8 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlpha
                 onChange={e => setCliType(e.target.value)}
               >
                 <option value="claude">Claude Code</option>
-                <option value="gemini">Gemini CLI</option>
+                {geminiEnabled === true && <option value="gemini">Gemini CLI</option>}
+                {antigravityEnabled === true && <option value="antigravity">Antigravity CLI (Google account)</option>}
                 <option value="codex">Codex CLI</option>
                 <option value="opencode">Local model (OpenCode · GPU)</option>
                 {unionAlphaEnabled === true && (
@@ -306,6 +328,12 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlpha
             </div>
           </div>
 
+          {cliType === 'gemini' && (
+            <p className="modal-hint">Gemini uses its own terminal approval prompts. Open Terminal for sign-in, setup, or launch errors.</p>
+          )}
+          {cliType === 'antigravity' && (
+            <p className="modal-hint">Antigravity uses Google account sign-in and its own terminal approval prompts. Sign in through Control Center Terminal, or use SSH on remote hosts, as the same OS user running Control Center. You can leave the initial prompt empty; the launch stays pending until its first turn. Open Terminal for approval prompts after sign-in.</p>
+          )}
           {cliType === 'opencode' && (
             <p className="modal-hint">One local GPU session at a time. Its permissions come from the selected OpenCode profile; pause it from the session card to release the GPU.</p>
           )}
@@ -366,7 +394,7 @@ export function NewSessionModal({ isOpen, onClose, claudeAutocompact, unionAlpha
           <button
             className="modal-btn modal-btn-primary"
             onClick={handleLaunch}
-            disabled={launching || !label.trim()}
+            disabled={launching || !label.trim() || (cliType === 'gemini' && geminiEnabled !== true) || (cliType === 'antigravity' && antigravityEnabled !== true)}
           >
             {launching ? 'Launching...' : 'Launch'}
           </button>

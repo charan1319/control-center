@@ -13,13 +13,24 @@ import config from './config.js';
 import * as db from './db.js';
 import * as ptyManager from './pty-manager.js';
 import * as snapshots from './snapshots.js';
-import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, isLastTurnComplete, isCodexFormat, parseCodexEntries, parseClaudeEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readSubagentTask, readSubagentActivity, readSubagentMeta, readCodexModel, lastUserPromptTime } from './transcript.js';
+import { readTranscriptTail, getLastAssistantText, readTranscriptStructured, getTranscriptSize, getTranscriptFileFingerprint, isLastTurnComplete, isCodexFormat, parseCodexEntries, parseClaudeEntries, readContextUsage, extractContextUsage, sumTranscriptTokens, readClaudeUsageDelta, readCodexUsageAbsolute, readClaudeCostState, sumBuckets, mergeByModel, listSubagentTranscripts, readCodexModel, lastUserPromptTime } from './transcript.js';
 import * as pricing from './pricing.js';
 import * as pulse from './pulse.js';
 import * as codexWatcher from './codex-watcher.js';
 import * as limits from './limits.js';
 import { LocalModelManager, hasOpenCodeConversation, isWithinDirectory, localPauseDecision, localResumeDecision } from './local-model.js';
 import { getOpenCodePreview, getOpenCodeTranscriptFingerprint, readOpenCodeTranscript } from './opencode-transcript.js';
+import { getGeminiPreview, readGeminiTranscript } from './gemini-transcript.js';
+import { getAntigravityPreview, readAntigravityTranscript } from './antigravity-transcript.js';
+import { VoiceInputError, createTmuxVoiceSender, inspectVoicePane, sameVoiceBinding, validateVoiceRequest, voiceComposerDecision } from './voice-input.js';
+import { ACTIVITY_IDLE, ACTIVITY_RUNNING, ACTIVITY_UNKNOWN, SessionActivityTracker, activityFromCodexPane } from './session-activity.js';
+import { SubagentTracker } from './subagent-tracker.js';
+import { JobStore, registerJobRoutes } from './jobs.js';
+import { createResultsStore, extractDownloadMarkers, registerResultsRoutes } from './results.js';
+import { CheckpointStore, registerCheckpointRoutes } from './project-checkpoints.js';
+import { UsageCheckpointStore, registerUsageCheckpointRoutes, usageDelta } from './usage-checkpoints.js';
+import { registerResourceRoutes } from './resources.js';
+import { readClaudeQuestionState } from './claude-attention.js';
 
 // Configure web-push VAPID keys (no-op if keys not set)
 if (config.pushEnabled) {
@@ -29,8 +40,8 @@ if (config.pushEnabled) {
 // Global WebSocket clients for dashboard
 const dashboardClients = new Set();
 
-// Transcript watchers. Claude/Codex use append-only file watchers; OpenCode
-// uses a polling fingerprint because it updates SQLite/WAL rows in place.
+// Claude/Codex use append-only file watchers. Gemini, Antigravity, and OpenCode use a
+// fingerprint because their histories can revise existing messages.
 const transcriptWatchers = new Map();
 
 // Pending transcript subscriptions for sessions whose transcript path isn't known yet (e.g. Codex)
@@ -43,6 +54,31 @@ const sessionsEnded = new Set();
 
 // File change debounce for pulse entries (Phase 2)
 const fileChangeDebounce = new Map(); // session_id → { files: Map<path, tool_name>, timer }
+
+function usesNativeInteractiveHooks(cliType) {
+  return cliType === 'gemini' || cliType === 'antigravity';
+}
+
+function sessionPreview(session) {
+  if (!session?.transcript) return null;
+  if (session.cli_type === 'gemini') return getGeminiPreview(session.transcript);
+  if (session.cli_type === 'antigravity') return getAntigravityPreview(session.transcript);
+  return getLastAssistantText(session.transcript);
+}
+
+function readNativeTranscript(session, options) {
+  const read = session.cli_type === 'gemini' ? readGeminiTranscript : readAntigravityTranscript;
+  return read(session.transcript, options);
+}
+
+function nativeTranscriptPath(reported, current) {
+  if (typeof reported !== 'string' || !isAbsolute(reported)) return undefined;
+  // On resume, startup hooks can report a prospective path before Gemini
+  // reopens its actual history file. Keep a working path until the new one exists.
+  if (current && reported !== current && !getTranscriptFileFingerprint(reported)
+      && getTranscriptFileFingerprint(current)) return undefined;
+  return reported;
+}
 
 // Should a finished stretch of work be announced? Only when it ran long enough
 // that someone would have walked away from it, so ordinary back-and-forth stays
@@ -76,7 +112,7 @@ function notifySessionFinished(session, startedAt) {
   const label = session.label || session.session_id.slice(0, 12);
   let summary = '';
   try {
-    if (session.transcript) summary = (getLastAssistantText(session.transcript) || '').replace(/\s+/g, ' ').trim();
+    summary = (sessionPreview(session) || '').replace(/\s+/g, ' ').trim();
   } catch { /* transcript unreadable */ }
   const body = `Ran ${formatRunLength(minutes)}${summary ? ` · ${summary.slice(0, 90)}` : ''}`;
   sendPushNotification(
@@ -87,13 +123,13 @@ function notifySessionFinished(session, startedAt) {
   ).catch(() => {});
 }
 
-async function sendPushNotification(title, body, tag = 'cc', url = '/') {
+async function sendPushNotification(title, body, tag = 'cc', url = '/', options = {}) {
   if (!config.pushEnabled) return;
   const subscriptions = db.getAllPushSubscriptions();
   const payload = JSON.stringify({ title, body, tag, url });
   await Promise.all(subscriptions.map(async sub => {
     try {
-      await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, payload);
+      await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, payload, options);
     } catch (err) {
       // 404/410 = subscription expired — clean it up
       if (err.statusCode === 404 || err.statusCode === 410) {
@@ -731,12 +767,11 @@ export function resumePlan({ session, interrupted, answered, transcriptExists, l
       : { resumable: false, reason: 'its isolated OpenCode state is gone' };
   }
   if (!transcriptExists) return { resumable: false, reason: 'its transcript is gone' };
-  if (cli_type !== 'claude' && cli_type !== 'codex') {
+  if (!['claude', 'codex'].includes(cli_type) && !usesNativeInteractiveHooks(cli_type)) {
     return { resumable: false, reason: `${cli_type} has no resume form` };
   }
-  // For Claude the row's own session_id IS the id `--resume` takes — it is what
-  // the transcript file is named after. Codex names the rollout after its id
-  // instead: rollout-<timestamp>-<uuid>.jsonl.
+  // The hook-based providers store the CLI's UUID as the row id. Codex stores the
+  // native id in the rollout filename: rollout-<timestamp>-<uuid>.jsonl.
   const resumeId = cli_type === 'codex'
     ? (basename(session.transcript || '').match(/-([0-9a-fA-F-]{36})\.jsonl$/)?.[1] ?? null)
     : session.session_id;
@@ -809,6 +844,171 @@ function withResume(session) {
 
 export async function buildServer(opts = {}) {
   const fastify = Fastify({ logger: opts.logger ?? true });
+  const sendAttentionNotification = opts.sendAttentionNotification ?? sendPushNotification;
+  const INPUT_TOOLS = new Set(['AskUserQuestion', 'Elicitation', 'ClaudeInput']);
+  const isWaitingForInput = session => session?.status === 'waiting_permission' && INPUT_TOOLS.has(session.pending_tool);
+  const pendingInput = session => {
+    try {
+      const input = JSON.parse(session?.pending_tool_input || '{}');
+      return input && typeof input === 'object' ? input : {};
+    } catch { return {}; }
+  };
+  function clearClaudeAttention(session) {
+    if (!session || session.status === 'stopped') return;
+    db.updateStatus(session.session_id, 'active');
+    db.clearPendingPermission(session.session_id);
+    broadcastSessionUpdate(db.getSession(session.session_id));
+  }
+  function requireClaudeInput(session, tool, input = {}, id = null, since = new Date().toISOString()) {
+    if (!session || session.status === 'stopped' || (session.cli_type && session.cli_type !== 'claude')) return;
+    const previous = pendingInput(session);
+    const previousId = previous._cc_attention_id;
+    // PreToolUse, PermissionRequest and the delayed Notification can all
+    // describe the same question. Only a new question gets another alert.
+    if (isWaitingForInput(session) && session.pending_tool === tool && (!id || !previousId || id === previousId)) {
+      // PermissionRequest may lack an ID. The transcript can supply it later
+      // without sending a second alert, so its eventual result clears the wait.
+      if (id && !previousId) db.setPendingPermission(session.session_id, tool, { ...previous, _cc_attention_id: id });
+      return;
+    }
+    const details = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    const stored = { ...details, _cc_attention_since: since, ...(id ? { _cc_attention_id: id } : {}) };
+    db.updateStatus(session.session_id, 'waiting_permission');
+    db.setPendingPermission(session.session_id, tool, stored);
+    broadcastSessionUpdate(db.getSession(session.session_id));
+    const label = session.label || session.session_id.slice(0, 12);
+    const question = details.questions?.[0]?.question || details.message;
+    const body = typeof question === 'string'
+      ? question.replace(/\s+/g, ' ').trim().slice(0, 180)
+      : 'Open the terminal to answer Claude or pick an option.';
+    // A short TTL avoids delivering a stale question after a device reconnects.
+    Promise.resolve(sendAttentionNotification(`Answer needed — ${label}`, body,
+      `input-${session.session_id}`, `/?session=${encodeURIComponent(session.session_id)}`,
+      { TTL: 300, urgency: 'high' })).catch(() => {});
+  }
+  function syncClaudeQuestion(session) {
+    if (!session || session.cli_type !== 'claude' || session.parent_session_id || !session.transcript || session.status === 'stopped') return;
+    const state = readClaudeQuestionState(session.transcript);
+    if (state.state === 'pending') {
+      const q = state.question;
+      requireClaudeInput(session, 'AskUserQuestion', q.tool_input, q.id, q.timestamp || new Date().toISOString());
+    } else if (isWaitingForInput(session) && session.pending_tool === 'AskUserQuestion') {
+      const stored = pendingInput(session);
+      const id = stored._cc_attention_id;
+      const cancelledAfterQuestion = state.cancelledAt && stored._cc_attention_since &&
+        Date.parse(state.cancelledAt) >= Date.parse(stored._cc_attention_since);
+      if (state.state === 'resolved' && (state.resolvedIds?.includes(id) || cancelledAfterQuestion)) {
+        clearClaudeAttention(session);
+      }
+    }
+  }
+  const jobStore = opts.jobStore ?? new JobStore(db.default, {
+    jobsRoot: opts.jobsRoot ?? resolve(dirname(config.dbPath), 'jobs'),
+    ...(opts.jobStoreOptions || {}),
+  });
+  const resultsStore = opts.resultsStore ?? createResultsStore(db.default, opts.resultsStoreOptions || {});
+  const checkpointStore = opts.checkpointStore ?? new CheckpointStore(db.default, opts.checkpointStoreOptions || {});
+  const usageCheckpointStore = opts.usageCheckpointStore ?? new UsageCheckpointStore(db.default, opts.usageCheckpointStoreOptions || {});
+  const openCodeResultsCache = new Map();
+  const nativeCliSettings = {
+    gemini: { name: 'Gemini CLI', env: 'CC_GEMINI', enabled: opts.geminiEnabled ?? config.geminiEnabled, bin: config.geminiBin },
+    antigravity: { name: 'Antigravity CLI', env: 'CC_ANTIGRAVITY', enabled: opts.antigravityEnabled ?? config.antigravityEnabled, bin: config.antigravityBin },
+  };
+  function nativeCliExecutable(cliType) {
+    const { enabled, bin } = nativeCliSettings[cliType];
+    return enabled ? ptyManager.findCliExecutable(bin) : null;
+  }
+  function nativeCliUnavailable(cliType) {
+    const { enabled, name, env } = nativeCliSettings[cliType];
+    return enabled
+      ? `${name} executable was not found. Set ${env}_BIN to its absolute path.`
+      : `${name} launches are disabled. Set ${env}_ENABLED=true after configuring ${name}.`;
+  }
+
+  function nativeCliActivity(session) {
+    if (session.status === 'stopped' || session.status === 'waiting_permission') return ACTIVITY_IDLE;
+    const boundary = db.getLastHookTurnBoundary(session.session_id);
+    if (!boundary) return ACTIVITY_UNKNOWN;
+    return boundary === 'UserPromptSubmit' ? ACTIVITY_RUNNING : ACTIVITY_IDLE;
+  }
+
+  const activityTracker = new SessionActivityTracker({
+    openCodeIdentity(session) {
+      const stateDir = openCodeStateDir(session);
+      return stateDir ? getOpenCodeTranscriptFingerprint(stateDir) : null;
+    },
+    readOpenCode(session) {
+      const stateDir = openCodeStateDir(session);
+      if (!stateDir) return ACTIVITY_UNKNOWN;
+      const snapshot = readOpenCodeTranscript(stateDir, session.cwd, { limit: 1 });
+      // The adapter deliberately returns an empty, complete snapshot on an
+      // unavailable or locked DB. Its fingerprint distinguishes that fallback
+      // from an authoritative terminal state.
+      if (!snapshot.fingerprint || snapshot.entries.length === 0) return ACTIVITY_UNKNOWN;
+      return snapshot.turnComplete ? ACTIVITY_IDLE : ACTIVITY_RUNNING;
+    },
+    ...(opts.activityTrackerOptions || {}),
+  });
+  const subagentTracker = new SubagentTracker({
+    staleAfterMs: config.subagentStaleMinutes * 60_000,
+    getSessions: () => db.getAllSessions(),
+    ...(opts.subagentTrackerOptions || {}),
+  });
+  const lastPublishedActivity = new Map();
+
+  function presentSession(session) {
+    if (!session) return session;
+    const presented = withResume(session);
+    if (usesNativeInteractiveHooks(presented.cli_type)) {
+      return {
+        ...presented,
+        activity_state: nativeCliActivity(presented),
+        ...(presented.resumable && !nativeCliExecutable(presented.cli_type) ? { resumable: false } : {}),
+      };
+    }
+    const activity = activityTracker.stateFor(presented);
+    if (presented.parent_session_id) return { ...presented, activity_state: activity };
+    if (presented.cli_type && presented.cli_type !== 'claude' && presented.cli_type !== 'codex') {
+      return { ...presented, activity_state: activity };
+    }
+    const runningSubagents = subagentTracker.snapshot(presented).count;
+    return {
+      ...presented,
+      activity_state: presented.status === 'active' && runningSubagents > 0
+        ? ACTIVITY_RUNNING
+        : activity,
+      running_subagents: runningSubagents,
+    };
+  }
+
+  function rememberPublishedActivity(session) {
+    if (session?.session_id) {
+      lastPublishedActivity.set(session.session_id, `${session.activity_state}:${session.running_subagents ?? ''}`);
+    }
+  }
+
+  function refreshActivityBroadcasts() {
+    if (dashboardClients.size === 0) return;
+    const sessions = db.getAllSessions();
+    const presentIds = new Set();
+    for (const session of sessions) {
+      presentIds.add(session.session_id);
+      const presented = presentSession(session);
+      const state = `${presented.activity_state}:${presented.running_subagents ?? ''}`;
+      const previous = lastPublishedActivity.get(session.session_id);
+      if (previous === undefined) {
+        lastPublishedActivity.set(session.session_id, state);
+      } else if (state !== previous) {
+        broadcastSessionUpdate(session);
+      }
+    }
+    for (const sessionId of lastPublishedActivity.keys()) {
+      if (!presentIds.has(sessionId)) {
+        lastPublishedActivity.delete(sessionId);
+        activityTracker.delete(sessionId);
+      }
+    }
+  }
 
   // Creating a pane runs a real CLI, and delivering a prompt types into it —
   // the two things a test cannot do. Everything else here talks to ptyManager
@@ -893,12 +1093,127 @@ export async function buildServer(opts = {}) {
     execFileSync('tmux', ['send-keys', '-t', target, 'Enter'], { timeout: 10_000 });
   });
 
+  // Voice delivery has a separate, deliberately narrower path. It resolves an
+  // exact pane and foreground agent, writes without Enter, then re-inspects the
+  // same pane/process before submitting. Tests inject both boundaries and never
+  // touch a real tmux server.
+  const voiceInspector = opts.voiceInspector ?? inspectVoicePane;
+  const voiceSender = opts.voiceSender ?? createTmuxVoiceSender();
+  const voiceInputDelayMs = opts.voiceInputDelayMs ?? 200;
+  const voiceDeliveryLocks = new Set(); // expected tmux target -> delivery in progress
+
+  function currentVoiceSession(sessionId, expectedTmuxTarget, cliType) {
+    const current = db.getSession(sessionId);
+    if (!current) throw new VoiceInputError('Session no longer exists');
+    if (current.status !== 'active') {
+      throw new VoiceInputError(`Voice input is unavailable while the session is ${current.status}`);
+    }
+    if (current.tmux_target !== expectedTmuxTarget) {
+      throw new VoiceInputError('The session terminal changed; review the draft and try again');
+    }
+    if (current.cli_type !== cliType) {
+      throw new VoiceInputError('The session CLI changed; review the draft and try again');
+    }
+    return current;
+  }
+
+  async function inspectVoiceTarget(expectedTmuxTarget, cliType) {
+    try {
+      return await voiceInspector({
+        target: ptyManager.exactTarget(expectedTmuxTarget),
+        cliType,
+      });
+    } catch (err) {
+      if (err instanceof VoiceInputError) throw err;
+      throw new VoiceInputError('Could not safely verify the live agent terminal');
+    }
+  }
+
+  function requireVoiceComposer(snapshot, cliType, expectedText = null) {
+    const decision = voiceComposerDecision({ cliType, screen: snapshot?.screen, expectedText });
+    if (!decision.ok) throw new VoiceInputError(decision.error);
+  }
+
+  async function deliverVoiceInput(session, text, expectedTmuxTarget) {
+    validateVoiceRequest({ text, cliType: session.cli_type, expectedTmuxTarget });
+    if (session.tmux_target !== expectedTmuxTarget) {
+      throw new VoiceInputError('The selected session terminal changed; review the draft and try again');
+    }
+    if (voiceDeliveryLocks.has(expectedTmuxTarget)) {
+      throw new VoiceInputError('Another voice message is already being delivered to this terminal');
+    }
+
+    voiceDeliveryLocks.add(expectedTmuxTarget);
+    let pasted = false;
+    let submissionAttempted = false;
+    try {
+      currentVoiceSession(session.session_id, expectedTmuxTarget, session.cli_type);
+      const binding = await inspectVoiceTarget(expectedTmuxTarget, session.cli_type);
+      requireVoiceComposer(binding, session.cli_type);
+
+      // Inspection itself takes time. Re-read both database state and live pane
+      // immediately before the first write rather than trusting the first view.
+      currentVoiceSession(session.session_id, expectedTmuxTarget, session.cli_type);
+      const beforePaste = await inspectVoiceTarget(expectedTmuxTarget, session.cli_type);
+      if (!sameVoiceBinding(binding, beforePaste)) {
+        throw new VoiceInputError('The live agent terminal changed before the voice draft was pasted');
+      }
+      requireVoiceComposer(beforePaste, session.cli_type);
+
+      await voiceSender.write({
+        paneId: binding.paneId,
+        cliType: session.cli_type,
+        text,
+      });
+      pasted = true;
+
+      if (voiceInputDelayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, voiceInputDelayMs));
+      }
+
+      currentVoiceSession(session.session_id, expectedTmuxTarget, session.cli_type);
+      const beforeSubmit = await inspectVoiceTarget(expectedTmuxTarget, session.cli_type);
+      if (!sameVoiceBinding(binding, beforeSubmit)) {
+        throw new VoiceInputError('The live agent terminal changed before the voice draft was submitted');
+      }
+      requireVoiceComposer(beforeSubmit, session.cli_type, text);
+      submissionAttempted = true;
+      await voiceSender.submit({ paneId: binding.paneId });
+      activityTracker.observeTurnBoundary(session, ACTIVITY_RUNNING);
+    } catch (err) {
+      if (submissionAttempted) {
+        throw new VoiceInputError(
+          'Voice submission outcome is uncertain. Check the session before retrying.',
+          409,
+          { pasted: true, submissionUncertain: true },
+        );
+      }
+      if (pasted) {
+        const detail = err instanceof VoiceInputError ? err.message : 'The terminal could not be reverified';
+        throw new VoiceInputError(
+          `The voice draft was pasted but not submitted. Review the agent composer. ${detail}`,
+          err.statusCode || 409,
+          { pasted: true },
+        );
+      }
+      if (err instanceof VoiceInputError) throw err;
+      throw new VoiceInputError('Voice input could not be delivered safely');
+    } finally {
+      voiceDeliveryLocks.delete(expectedTmuxTarget);
+    }
+  }
+
   async function deliverSessionInput(session, text) {
     if (!session?.tmux_target) throw new Error('No tmux target linked');
     if (session.status === 'stopped') throw new Error('Session is stopped');
     if (session.status === 'paused') throw new Error('Local GPU is paused; resume the session before sending input');
     const target = ptyManager.exactTarget(session.tmux_target);
     await inputSender(session, target, text);
+    // The transcript toolbar also sends raw Ctrl/Tab/arrow bytes through this
+    // endpoint. Those may edit or interrupt the TUI without starting a turn.
+    if (!text.startsWith('\u001b') && /[^\u0000-\u001f\u007f]/u.test(text)) {
+      activityTracker.observeTurnBoundary(session, ACTIVITY_RUNNING);
+    }
   }
 
   async function reviveLocalOpenCode(session) {
@@ -1006,6 +1321,38 @@ export async function buildServer(opts = {}) {
     }
   });
 
+  registerJobRoutes(fastify, { store: jobStore, getSession: db.getSession });
+  registerResourceRoutes(fastify, { cwd: resolve(dirname(config.dbPath)), ...(opts.resourceOptions || {}) });
+  registerCheckpointRoutes(fastify, {
+    store: checkpointStore,
+    getSession: db.getSession,
+    getProjectSessions: project => db.getAllSessions().filter(session => session.project === project && !session.parent_session_id).map(presentSession),
+    getJobs: id => jobStore.list(id),
+    getUsage: checkpointUsage,
+    getUsageDelta: usageDelta,
+  });
+  registerUsageCheckpointRoutes(fastify, { store: usageCheckpointStore, getSession: db.getSession, getUsage: checkpointUsage });
+  registerResultsRoutes(fastify, {
+    store: resultsStore,
+    getSession: db.getSession,
+    getJobOutputs: id => jobStore.listOutputPaths(id),
+    getOpenCodeOffers(id, session) {
+      if (session.cli_type !== 'opencode' && session.cli_type !== 'opencode-cloud') return [];
+      const stateDir = openCodeStateDir(session);
+      if (!stateDir) return [];
+      const fingerprint = getOpenCodeTranscriptFingerprint(stateDir);
+      if (!fingerprint) return [];
+      const cached = openCodeResultsCache.get(id);
+      if (cached?.fingerprint === fingerprint) return cached.offers;
+      const snapshot = readOpenCodeTranscript(stateDir, session.cwd, { limit: 2000 });
+      const offers = snapshot.entries.filter(entry => entry.type === 'assistant')
+        .flatMap(entry => extractDownloadMarkers(entry.content)
+          .map(path => ({ path, offeredAt: entry.timestamp })));
+      if (snapshot.fingerprint) openCodeResultsCache.set(id, { fingerprint, offers });
+      return offers;
+    },
+  });
+
   // The built bundle's content hash, which changes exactly when the frontend
   // does. An open tab keeps running whatever JavaScript it loaded, so after a
   // deploy it silently stays on the old version — with no hint that the feature
@@ -1075,7 +1422,10 @@ export async function buildServer(opts = {}) {
     dashboardClients.add(socket);
 
     // Send full current state on connect
-    const sessions = db.getAllSessions().map(withResume);
+    const sessions = db.getAllSessions().map(presentSession);
+    // The first viewer establishes the comparison baseline. Later viewers get
+    // their own fresh init without hiding a change from already-open clients.
+    if (dashboardClients.size === 1) sessions.forEach(rememberPublishedActivity);
     const recentEvents = db.getRecentEvents(50);
     const pulseMemberships = db.getAllPulseMemberships();
     // pendingLaunches so a browser opening mid-stall sees the stuck launch too,
@@ -1117,6 +1467,7 @@ export async function buildServer(opts = {}) {
         sockets.delete(socket);
         if (sockets.size === 0) pendingTranscriptSubs.delete(sid);
       }
+      if (dashboardClients.size === 0) lastPublishedActivity.clear();
     };
     socket.on('close', cleanup);
     socket.on('error', cleanup);
@@ -1141,11 +1492,25 @@ export async function buildServer(opts = {}) {
   }
 
   function broadcastSessionUpdate(session) {
-    const msg = JSON.stringify({ type: 'session_update', session: withResume(session) });
+    if (dashboardClients.size === 0) return;
+    const presented = presentSession(session);
+    rememberPublishedActivity(presented);
+    const msg = JSON.stringify({ type: 'session_update', session: presented });
     for (const client of dashboardClients) {
       try {
         if (client.readyState === 1) client.send(msg);
       } catch { /* client gone */ }
+    }
+  }
+
+  function broadcastSubagentAncestors(parentId) {
+    const seen = new Set();
+    let current = db.getSession(parentId);
+    while (current && !seen.has(current.session_id)) {
+      seen.add(current.session_id);
+      subagentTracker.invalidate(current.session_id);
+      broadcastSessionUpdate(current);
+      current = current.parent_session_id ? db.getSession(current.parent_session_id) : null;
     }
   }
 
@@ -1208,7 +1573,7 @@ export async function buildServer(opts = {}) {
               let summary = null;
 
               // Try Claude-powered summary first
-              if (config.anthropicApiKey) {
+              if (config.anthropicApiKey && !usesNativeInteractiveHooks(session.cli_type)) {
                 const turns = readTranscriptTail(session.transcript, 48_000);
                 if (turns.length > 0) {
                   const lines = [];
@@ -1232,7 +1597,7 @@ export async function buildServer(opts = {}) {
 
               // Fallback: raw last assistant text
               if (!summary) {
-                const text = getLastAssistantText(session.transcript);
+                const text = sessionPreview(session);
                 if (text && text.length > 20) summary = text.slice(0, 500);
               }
 
@@ -1250,7 +1615,7 @@ export async function buildServer(opts = {}) {
 
         // Capture token usage + dollar cost from the transcript (final value —
         // a stopped session's transcript is frozen).
-        if (ownTranscript) {
+        if (ownTranscript && !usesNativeInteractiveHooks(session.cli_type)) {
           try {
             const tokenData = sumTranscriptTokens(session.transcript);
             if (tokenData) db.updateSessionTokens(sessionId, tokenData.inputTokens, tokenData.outputTokens);
@@ -1351,6 +1716,8 @@ export async function buildServer(opts = {}) {
         try {
           const meta = JSON.parse(readFirstLine(path));
           if (meta.type !== 'session_meta' || meta.payload?.cwd !== cwd) continue;
+          const source = meta.payload?.source;
+          if (source === 'subagent' || (source && typeof source === 'object' && source.subagent != null)) continue;
           const ts = Date.parse(meta.payload.timestamp);
           if (!Number.isFinite(ts) || ts < startedAtMs - 5000) continue;
           if (!best || ts < best.ts) best = { path, ts };
@@ -1452,51 +1819,51 @@ export async function buildServer(opts = {}) {
       : null;
   }
 
-  function subscribeOpenCodeTranscript(socket, session) {
-    let entry = transcriptWatchers.get(session.session_id);
+  function subscribeMutableTranscript(socket, sessionId, getFingerprint) {
+    const sendReady = (sock) => {
+      try {
+        if (sock.readyState === 1) sock.send(JSON.stringify({ type: 'transcript_ready', session_id: sessionId }));
+      } catch { /* gone */ }
+    };
+    let entry = transcriptWatchers.get(sessionId);
     if (entry) {
       entry.subscribers.add(socket);
-      try {
-        if (socket.readyState === 1) socket.send(JSON.stringify({ type: 'transcript_ready', session_id: session.session_id }));
-      } catch { /* gone */ }
+      sendReady(socket);
       return;
     }
 
-    const stateDir = openCodeStateDir(session);
-    if (!stateDir) return;
     entry = {
-      kind: 'opencode',
       subscribers: new Set([socket]),
-      stateDir,
-      fingerprint: getOpenCodeTranscriptFingerprint(stateDir),
+      fingerprint: getFingerprint(),
       timer: null,
     };
     entry.timer = setInterval(() => {
-      const current = transcriptWatchers.get(session.session_id);
-      if (!current || current.kind !== 'opencode' || current.subscribers.size === 0) return;
-      const fingerprint = getOpenCodeTranscriptFingerprint(current.stateDir);
-      if (!fingerprint || fingerprint === current.fingerprint) return;
-      current.fingerprint = fingerprint;
-      const ready = JSON.stringify({ type: 'transcript_ready', session_id: session.session_id });
-      for (const sub of current.subscribers) {
-        try { if (sub.readyState === 1) sub.send(ready); } catch { /* gone */ }
-      }
+      const fingerprint = getFingerprint();
+      if (fingerprint === entry.fingerprint) return;
+      entry.fingerprint = fingerprint;
+      for (const sub of entry.subscribers) sendReady(sub);
     }, 1000);
     entry.timer.unref();
-    transcriptWatchers.set(session.session_id, entry);
+    transcriptWatchers.set(sessionId, entry);
     // Establishing the fingerprint can race the view's initial HTTP snapshot:
     // an update between that GET and this baseline would otherwise look seen.
     // Force one authoritative refetch after the subscription is attached.
-    try {
-      if (socket.readyState === 1) socket.send(JSON.stringify({ type: 'transcript_ready', session_id: session.session_id }));
-    } catch { /* gone */ }
+    sendReady(socket);
   }
 
   function subscribeTranscript(socket, sessionId) {
     if (!sessionId) return;
     const session = db.getSession(sessionId);
-    if (openCodeStateDir(session)) {
-      subscribeOpenCodeTranscript(socket, session);
+    if (usesNativeInteractiveHooks(session?.cli_type)) {
+      subscribeMutableTranscript(socket, sessionId, () => {
+        const current = db.getSession(sessionId);
+        return `${getTranscriptFileFingerprint(current?.transcript)}:${nativeCliActivity(current || session)}`;
+      });
+      return;
+    }
+    const stateDir = openCodeStateDir(session);
+    if (stateDir) {
+      subscribeMutableTranscript(socket, sessionId, () => getOpenCodeTranscriptFingerprint(stateDir));
       return;
     }
     if (!session?.transcript) {
@@ -1727,7 +2094,9 @@ export async function buildServer(opts = {}) {
           // permission prompt — clear waiting_permission immediately so the Grant
           // button disappears without waiting for the next hook event.
           const cur = db.getSession(sessionId);
-          if (cur?.status === 'waiting_permission') {
+          // Moving through a question's choices is not an answer. Its tool
+          // result (or a new user prompt) clears the question instead.
+          if (cur?.status === 'waiting_permission' && !isWaitingForInput(cur)) {
             db.updateStatus(sessionId, 'active');
             db.clearPendingPermission(sessionId);
             const updated = db.getSession(sessionId);
@@ -1747,7 +2116,7 @@ export async function buildServer(opts = {}) {
   });
 
   // ──────────────────────────────────────────────
-  // REST: Hook ingest (called by Claude Code hook scripts)
+  // REST: Hook ingest (called by interactive CLI hook scripts)
   // ──────────────────────────────────────────────
 
   fastify.post('/api/hooks', { bodyLimit: 65_536 }, async (request, reply) => {
@@ -1766,19 +2135,71 @@ export async function buildServer(opts = {}) {
     }
 
     const { event, session_id } = payload;
+    const nativeCli = usesNativeInteractiveHooks(payload.cli_type);
+    const antigravity = payload.cli_type === 'antigravity';
+    const previous = nativeCli ? db.getSession(session_id) : null;
+    // Antigravity fires SessionStart only on a new conversation. The first
+    // invocation can instead identify a resumed or switched conversation.
+    const bindOnInvocation = antigravity && event === 'UserPromptSubmit' && payload.hook_event_name === 'PreInvocation'
+      && (!previous || previous.status === 'stopped' || previous.tmux_target !== payload.tmux_session);
+    const bindSession = event === 'SessionStart' || bindOnInvocation;
+    // The native shim includes the originating tmux session on every event.
+    // Older clients used the generic hook schema and omitted it on heartbeats.
+    const nativeHook = nativeCli && typeof payload.hook_event_name === 'string';
+    if (nativeHook && event === 'PermissionRequest') return { auto_approve: false };
+    if (nativeHook && !bindSession) {
+      if (previous?.cli_type !== payload.cli_type || payload.tmux_session !== previous.tmux_target) {
+        return reply.status(204).send();
+      }
+      // A native recording can be initialized after the first hook.
+      const reported = nativeTranscriptPath(payload.transcript_path, previous.transcript);
+      const transcript = reported && reported !== previous.transcript ? reported : undefined;
+      const model = antigravity && typeof payload.model === 'string' && payload.model !== previous.model
+        ? payload.model : undefined;
+      if (transcript || model) {
+        db.updateSession(session_id, { transcript, model });
+        fulfilPendingSubs(session_id);
+        if (event === 'Heartbeat') broadcastSessionUpdate(db.getSession(session_id));
+      }
+    }
 
-    // 1. Upsert session on SessionStart
-    if (event === 'SessionStart') {
+    // 1. Bind a conversation reported by the interactive CLI.
+    if (bindSession) {
       // Ignore headless sessions (not running inside a tmux pane).
       // Only interactive sessions in tmux get a dashboard card.
       if (!payload.tmux_session) {
         return reply.status(204).send();
       }
+      const tmuxSessions = launcher.listTmuxSessions() || [];
+      if (nativeHook && !tmuxSessions.some(ts => ts.name === payload.tmux_session)) {
+        return reply.status(204).send();
+      }
+      if (previous && previous.cli_type !== payload.cli_type) return reply.status(409).send({ error: 'Session ID belongs to another CLI' });
+      if (antigravity) {
+        const pending = pendingLabels.get(payload.tmux_session);
+        if (pending?.cliType === 'antigravity' && pending.resumedFrom && pending.resumedFrom !== session_id) {
+          return reply.status(409).send({ error: 'Antigravity reported a different conversation than the one being resumed' });
+        }
+        if (previous && previous.status !== 'stopped' && previous.tmux_target !== payload.tmux_session
+            && tmuxSessions.some(ts => ts.name === previous.tmux_target)) {
+          return reply.status(409).send({ error: 'Antigravity conversation is attached to another live terminal' });
+        }
+        // /resume can switch conversations within one terminal. Retire the
+        // previous card so it cannot send input to the newly selected session.
+        for (const old of db.getActiveSessions()) {
+          if (old.cli_type === 'antigravity' && old.session_id !== session_id && old.tmux_target === payload.tmux_session) {
+            db.updateStatus(old.session_id, 'stopped');
+            broadcastSessionUpdate(db.getSession(old.session_id));
+          }
+        }
+      }
       db.upsertSession({
         session_id,
         cwd: payload.cwd,
         model: payload.model,
-        transcript: payload.transcript_path,
+        transcript: nativeCli
+          ? nativeTranscriptPath(payload.transcript_path, previous?.transcript)
+          : payload.transcript_path,
         cli_type: payload.cli_type,
       });
       // Auto-link tmux target by matching cwd, and apply any pending label from launch
@@ -1786,7 +2207,6 @@ export async function buildServer(opts = {}) {
       // fall back to CWD matching when Claude Code is not running inside tmux.
       // For CWD-match: skip targets already claimed by another active session —
       // prevents headless/batch Claude Code runs from hijacking the interactive terminal.
-      const tmuxSessions = launcher.listTmuxSessions() || [];
       let match;
       if (payload.tmux_session) {
         match = tmuxSessions.find(ts => ts.name === payload.tmux_session);
@@ -1799,19 +2219,20 @@ export async function buildServer(opts = {}) {
         match = tmuxSessions.find(ts => ts.cwd === payload.cwd && !claimedTargets.has(ts.name));
       }
       if (match) {
-        const pending = pendingLabels.get(match.name);
+        const queued = pendingLabels.get(match.name);
+        const pending = queued && (!queued.cliType || queued.cliType === payload.cli_type) ? queued : undefined;
         // The CLI is reporting from this pane right now, so the launch plainly
         // did happen; only the stale backstop can rule it out.
-        const validPending = pending && (Date.now() - pending.createdAt < PENDING_LAUNCH_BACKSTOP_MS);
+        const validPending = pending && (nativeCli || Date.now() - pending.createdAt < PENDING_LAUNCH_BACKSTOP_MS);
         const existing = db.getSession(session_id);
-        const defaultLabel = (!existing?.label && !validPending)
+        const defaultLabel = (!existing?.label && (!validPending || nativeCli))
           ? `${hostname()}:${basename(payload.cwd || process.env.HOME || '~')}`
           : undefined;
         db.updateSession(session_id, {
           tmux_target: match.name,
-          label: validPending ? pending.label : defaultLabel,
+          label: (validPending ? pending.label : undefined) || defaultLabel,
           project: validPending ? pending.project : undefined,
-          auto_approve: validPending ? pending.autoApproveDbVal : undefined,
+          auto_approve: antigravity ? 0 : validPending ? pending.autoApproveDbVal : undefined,
           auto_continue: validPending ? pending.autoContinue : undefined,
           // A resumed CLI reports SessionStart as a new session, so this is
           // where the two are tied together. Claude keeps its id across a
@@ -1819,6 +2240,12 @@ export async function buildServer(opts = {}) {
           resumed_from: (validPending && pending.resumedFrom && pending.resumedFrom !== session_id)
             ? pending.resumedFrom : undefined,
         });
+        if (nativeCli && previous?.status === 'stopped') sessionsEnded.delete(session_id);
+        if (nativeCli && validPending && pending.resumedFrom &&
+            (pending.resumedFrom === session_id || payload.source === 'resume')) {
+          db.insertEvent({ session_id: pending.resumedFrom, event: RESUMED_EVENT });
+          if (pending.resumedFrom !== session_id) broadcastSessionUpdate(db.getSession(pending.resumedFrom));
+        }
         if (pending) {
           if (pending.todoId) {
             db.linkTodoSession(pending.todoId, session_id);
@@ -1832,6 +2259,8 @@ export async function buildServer(opts = {}) {
           pendingLabels.delete(match.name);
         }
       }
+
+      if (bindOnInvocation) db.insertEvent({ session_id, event: 'SessionStart' });
 
       // Fulfill pending transcript subscriptions now that path is known
       if (payload.transcript_path) fulfilPendingSubs(session_id);
@@ -1861,6 +2290,7 @@ export async function buildServer(opts = {}) {
     // 1b. Handle SubagentStart — create child session
     if (event === 'SubagentStart') {
       const agentId = payload.agent_id || session_id;
+      const parentId = payload.parent_session_id || session_id;
       db.upsertSession({
         session_id: agentId,
         cwd: payload.cwd,
@@ -1868,7 +2298,7 @@ export async function buildServer(opts = {}) {
         transcript: payload.transcript_path,
         cli_type: payload.cli_type || 'claude',
       });
-      db.setParentSession(agentId, payload.parent_session_id || session_id);
+      db.setParentSession(agentId, parentId);
       // Inherit project from parent
       const parentSession = db.getSession(payload.parent_session_id || session_id);
       if (parentSession?.project) {
@@ -1881,11 +2311,13 @@ export async function buildServer(opts = {}) {
       }
       const childSession = db.getSession(agentId);
       if (childSession) broadcastSessionUpdate(childSession);
+      broadcastSubagentAncestors(parentId);
     }
 
     // 1c. Handle SubagentStop — mark child stopped, store pulse entry
     if (event === 'SubagentStop') {
       const agentId = payload.agent_id || session_id;
+      const existingChild = db.getSession(agentId);
       db.updateStatus(agentId, 'stopped');
       // Store last assistant message as pulse entry if substantive
       if (payload.last_assistant_message && payload.last_assistant_message.length > 20) {
@@ -1907,6 +2339,9 @@ export async function buildServer(opts = {}) {
       handleSessionEnded(agentId);
       const childSession = db.getSession(agentId);
       if (childSession) broadcastSessionUpdate(childSession);
+      if (existingChild?.parent_session_id) {
+        broadcastSubagentAncestors(existingChild.parent_session_id);
+      }
     }
 
     // 1d. Handle TaskCreated/TaskCompleted — create status pulse entries
@@ -1956,13 +2391,18 @@ export async function buildServer(opts = {}) {
       // PermissionRequest may have already fired and set 'waiting_permission'.
       // Also don't revert a killed session (status=stopped) back to active.
       const stopping = db.getSession(session_id);
+      const nativeSnapshot = nativeCli && stopping?.transcript ? readNativeTranscript(stopping, { limit: 1 }) : null;
+      if (nativeSnapshot?.model && nativeSnapshot.model !== stopping.model) {
+        db.updateSession(session_id, { model: nativeSnapshot.model });
+      }
+      if (stopping && !nativeCli) activityTracker.observeTurnBoundary(stopping, ACTIVITY_IDLE);
       if (stopping?.status !== 'waiting_permission' && stopping?.status !== 'stopped') {
         db.updateStatus(session_id, 'active');
         // Measure the turn from the prompt that started it. Falling back to the
         // previous Stop would count idle time between turns as work.
         notifySessionFinished(
           stopping,
-          (stopping?.transcript && lastUserPromptTime(stopping.transcript))
+          (nativeCli ? nativeSnapshot?.startedAt : stopping?.transcript && lastUserPromptTime(stopping.transcript))
             || db.getLastEventTime(session_id, 'SessionStart')
             || stopping?.created_at,
         );
@@ -1983,9 +2423,43 @@ export async function buildServer(opts = {}) {
       // not be revived into waiting_permission (Grant would then press Enter
       // in whatever session owns that name now). Stop leaves stopped rows
       // alone for the same reason.
-      if (!autoApproved && sess?.status !== 'stopped') {
+      if (payload.tool_name === 'AskUserQuestion') {
+        // Allowing the tool to run does not supply the user's answer.
+        requireClaudeInput(sess, 'AskUserQuestion', payload.tool_input, payload.tool_use_id);
+      } else if (!autoApproved && sess?.status !== 'stopped') {
         db.updateStatus(session_id, 'waiting_permission');
         db.setPendingPermission(session_id, payload.tool_name, payload.tool_input);
+      }
+    }
+
+    const attentionSession = db.getSession(session_id);
+    if (event === 'PreToolUse' && payload.tool_name === 'AskUserQuestion') {
+      requireClaudeInput(attentionSession, 'AskUserQuestion', payload.tool_input, payload.tool_use_id);
+    } else if (['PostToolUse', 'PostToolUseFailure'].includes(event) && payload.tool_name === 'AskUserQuestion') {
+      const id = pendingInput(attentionSession)._cc_attention_id;
+      if (attentionSession?.pending_tool === 'AskUserQuestion' &&
+          (!id || !payload.tool_use_id || id === payload.tool_use_id)) clearClaudeAttention(attentionSession);
+    } else if (event === 'UserPromptSubmit' && isWaitingForInput(attentionSession)) {
+      clearClaudeAttention(attentionSession);
+    } else if (event === 'Elicitation') {
+      requireClaudeInput(attentionSession, 'Elicitation', { message: payload.message }, payload.request_id);
+    } else if (event === 'ElicitationResult' && attentionSession?.pending_tool === 'Elicitation') {
+      const id = pendingInput(attentionSession)._cc_attention_id;
+      if (!id || !payload.request_id || id === payload.request_id) clearClaudeAttention(attentionSession);
+    } else if (event === 'Notification' && attentionSession?.status !== 'stopped') {
+      // The native Notification hook also covers dialogs whose tool was
+      // already allowed by Claude's own policy and skipped PermissionRequest.
+      if (['permission_prompt', 'idle_prompt', 'agent_needs_input'].includes(payload.notification_type)) {
+        syncClaudeQuestion(attentionSession);
+      }
+      const current = db.getSession(session_id);
+      if (current?.status !== 'waiting_permission') {
+        if (['elicitation_dialog', 'elicitation_url_dialog'].includes(payload.notification_type)) {
+          requireClaudeInput(current, 'Elicitation', { message: payload.message }, payload.request_id);
+        } else if (['agent_needs_input', 'permission_prompt'].includes(payload.notification_type)) {
+          // Without a known tool, the safe action is to open the native dialog.
+          requireClaudeInput(current, 'ClaudeInput', { message: payload.message }, payload.request_id);
+        }
       }
     }
 
@@ -2018,14 +2492,18 @@ export async function buildServer(opts = {}) {
       if (payload.file_path) {
         const session = db.getSession(session_id);
         if (session) {
-          const updateMsg = { type: 'session_update', session };
-          if (session.project) {
-            const conflicts = db.getActiveFileConflicts(session.project);
-            if (conflicts.length > 0) updateMsg.file_conflicts = conflicts;
-          }
-          const msg = JSON.stringify(updateMsg);
-          for (const client of dashboardClients) {
-            try { if (client.readyState === 1) client.send(msg); } catch { /* client gone */ }
+          if (dashboardClients.size > 0) {
+            const presented = presentSession(session);
+            rememberPublishedActivity(presented);
+            const updateMsg = { type: 'session_update', session: presented };
+            if (session.project) {
+              const conflicts = db.getActiveFileConflicts(session.project);
+              if (conflicts.length > 0) updateMsg.file_conflicts = conflicts;
+            }
+            const msg = JSON.stringify(updateMsg);
+            for (const client of dashboardClients) {
+              try { if (client.readyState === 1) client.send(msg); } catch { /* client gone */ }
+            }
           }
 
           // File change debounce: accumulate file edits and batch into pulse entry every 30s
@@ -2078,9 +2556,9 @@ export async function buildServer(opts = {}) {
     if (session) broadcastSessionUpdate(session);
 
     // 6. Web Push notification for permission requests (skip auto-approved — resolved silently).
-    if (!autoApproved && event === 'PermissionRequest') {
+    if (!autoApproved && event === 'PermissionRequest' && payload.tool_name !== 'AskUserQuestion' && session?.status !== 'stopped') {
       const label = session?.label || session_id.slice(0, 12);
-      sendPushNotification(
+      sendAttentionNotification(
         `Permission needed — ${label}`,
         `Tool: ${payload.tool_name || 'unknown'}`,
         `permission-${session_id}`,
@@ -2101,7 +2579,7 @@ export async function buildServer(opts = {}) {
   // REST: Sessions CRUD
   // ──────────────────────────────────────────────
 
-  fastify.get('/api/sessions', async () => db.getAllSessions().map(withResume));
+  fastify.get('/api/sessions', async () => db.getAllSessions().map(presentSession));
 
   fastify.get('/api/sessions/history', async (request) => {
     const { project, q, from, to, limit, offset } = request.query;
@@ -2117,7 +2595,7 @@ export async function buildServer(opts = {}) {
   fastify.get('/api/sessions/:id', async (request, reply) => {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
-    return withResume(session);
+    return presentSession(session);
   });
 
   fastify.patch('/api/sessions/:id', async (request, reply) => {
@@ -2203,8 +2681,13 @@ export async function buildServer(opts = {}) {
     if (project && (typeof project !== 'string' || project.length > 128)) {
       return reply.status(400).send({ error: 'Project must be a string under 128 characters' });
     }
-    if (cli_type && !['claude', 'gemini', 'codex', 'opencode', 'opencode-cloud'].includes(cli_type)) {
-      return reply.status(400).send({ error: "cli_type must be 'claude', 'gemini', 'codex', 'opencode', or 'opencode-cloud'" });
+    if (cli_type && !['claude', 'gemini', 'antigravity', 'codex', 'opencode', 'opencode-cloud'].includes(cli_type)) {
+      return reply.status(400).send({ error: "cli_type must be 'claude', 'gemini', 'antigravity', 'codex', 'opencode', or 'opencode-cloud'" });
+    }
+    const nativeCli = usesNativeInteractiveHooks(cli);
+    const nativeBin = nativeCli ? nativeCliExecutable(cli) : null;
+    if (nativeCli && !nativeBin) {
+      return reply.status(503).send({ error: nativeCliUnavailable(cli) });
     }
     if (cli === 'opencode' && !localModelEnabled) {
       return reply.status(503).send({ error: 'Managed local model sessions are disabled on this Control Center server' });
@@ -2380,6 +2863,7 @@ export async function buildServer(opts = {}) {
         cli_type: cli,
         reservedNames: db.getReservedTmuxTargets(),
         autocompact: autocompactWindow, // Claude only; undefined leaves the config default
+        ...(nativeBin ? { [`${cli}Bin`]: nativeBin } : {}),
       });
 
       // Start headless PTY capture immediately so scrollback is captured from session start
@@ -2422,13 +2906,14 @@ export async function buildServer(opts = {}) {
         return { success: true, tmux_target: tmuxTarget, label, session_id: sessionId };
       }
 
-      // Claude/Gemini: the SessionStart hook handler applies the label and
-      // delivers the prompt once the CLI is actually running
+      // The CLI hook applies the label. Claude receives the launch prompt
+      // after that hook reports in. The other CLIs receive it at startup.
       pendingLabels.set(tmuxTarget, {
         label,
         project: project || undefined,
-        autoApproveDbVal,
-        initialPrompt: promptWithPulse || undefined,
+        autoApproveDbVal: nativeCli ? 0 : autoApproveDbVal,
+        initialPrompt: cli === 'claude' ? promptWithPulse || undefined : undefined,
+        ...(nativeCli ? { cliType: cli } : {}),
         cwd: cwd || process.env.HOME,
         createdAt: Date.now(),
       });
@@ -2638,17 +3123,25 @@ export async function buildServer(opts = {}) {
       return reply.status(409).send({ error: 'Local GPU is paused; resume the session before sending input' });
     }
     if (!session.tmux_target) return reply.status(400).send({ error: 'No tmux target linked' });
-    const { text } = request.body || {};
+    const { text, source, expectedTmuxTarget } = request.body || {};
     if (!text) return reply.status(400).send({ error: 'Missing text' });
     if (typeof text !== 'string' || text.length > 1_000_000) {
       return reply.status(400).send({ error: 'Text too large (max 1MB)' });
     }
+    if (source !== undefined && source !== 'voice') {
+      return reply.status(400).send({ error: 'Unsupported input source' });
+    }
 
     try {
-      await deliverSessionInput(session, text);
+      if (source === 'voice') await deliverVoiceInput(session, text, expectedTmuxTarget);
+      else await deliverSessionInput(session, text);
       return { success: true };
     } catch (err) {
-      return reply.status(500).send({ error: err.message });
+      return reply.status(err.statusCode || 500).send({
+        error: err.message,
+        ...(err.pasted ? { pasted: true } : {}),
+        ...(err.submissionUncertain ? { submissionUncertain: true } : {}),
+      });
     }
   });
 
@@ -2838,6 +3331,27 @@ export async function buildServer(opts = {}) {
     const cwd = session.cwd || process.env.HOME;
 
     try {
+      if (usesNativeInteractiveHooks(plan.cli_type)) {
+        const { cli_type, resumeId } = plan;
+        const bin = nativeCliExecutable(cli_type);
+        if (!bin) return reply.status(503).send({ error: nativeCliUnavailable(cli_type) });
+        sweepPendingLaunches();
+        if ([...pendingLabels.values()].some(entry => entry.resumedFrom === session.session_id)) {
+          return reply.status(409).send({ error: `A ${nativeCliSettings[cli_type].name} resume is already waiting for its terminal to report in` });
+        }
+        const tmuxTarget = launcher.createTmuxSession({
+          label: session.label, cwd, cli_type, [`${cli_type}Bin`]: bin, resumeId,
+          initialPrompt: notice, reservedNames: db.getReservedTmuxTargets(),
+        });
+        setTimeout(() => launcher.startCapture(tmuxTarget), 1000).unref();
+        // Wait for the CLI to confirm the resume. If it exits during startup,
+        // the pending pane is pruned and the user can retry the same UUID.
+        pendingLabels.set(tmuxTarget, {
+          label: session.label, project: session.project || undefined, cwd,
+          cliType: cli_type, autoApproveDbVal: 0, resumedFrom: session.session_id, createdAt: Date.now(),
+        });
+        return { success: true, tmux_target: tmuxTarget, resumed_from: session.session_id };
+      }
       const cloudOpenCodePort = plan.cli_type === 'opencode-cloud'
         ? await cloudPortAllocator()
         : null;
@@ -2922,6 +3436,9 @@ export async function buildServer(opts = {}) {
     // below would land in whatever is on screen (a stale card, a composer).
     if (session.status !== 'waiting_permission') {
       return reply.status(409).send({ error: 'Session is not waiting for permission' });
+    }
+    if (isWaitingForInput(session)) {
+      return reply.status(409).send({ error: 'Claude needs an answer or choice. Open the terminal to respond.' });
     }
 
     // Send "1\n" to the tmux pane to answer the TUI permission prompt.
@@ -3032,10 +3549,7 @@ export async function buildServer(opts = {}) {
     if (!session) return reply.status(404).send({ error: 'Session not found' });
     const stateDir = openCodeStateDir(session);
     if (stateDir) return { text: getOpenCodePreview(stateDir, session.cwd) };
-    // A known session with no transcript yet is not an error — it has no
-    // preview. 404 here only made the client log a console error.
-    if (!session.transcript) return { text: null };
-    return { text: getLastAssistantText(session.transcript) };
+    return { text: sessionPreview(session) };
   });
 
   // ──────────────────────────────────────────────
@@ -3051,6 +3565,11 @@ export async function buildServer(opts = {}) {
     // are not unique, so pagination includes a count at the boundary.
     const skip = clampInt(request.query.skip, 0, 0, 1000);
 
+    if (usesNativeInteractiveHooks(session.cli_type)) {
+      const { entries, hasMore, turnComplete } = readNativeTranscript(session, { limit, before, skip });
+      const state = nativeCliActivity(session);
+      return { entries, hasMore, turnComplete: state === ACTIVITY_UNKNOWN ? turnComplete : state === ACTIVITY_IDLE };
+    }
     const stateDir = openCodeStateDir(session);
     if (stateDir) {
       const snapshot = readOpenCodeTranscript(stateDir, session.cwd, { limit, before, skip });
@@ -3160,9 +3679,12 @@ export async function buildServer(opts = {}) {
   // `claude --autocompact` when a launch does not override it.
   fastify.get('/api/info', async () => ({
     serverCwd: __dirname,
+    voiceInputGuard: true,
     aiSummaryEnabled: config.aiSummaryEnabled,
     codexCompactAt: config.codexCompactAt,
     claudeAutocompact: config.claudeAutocompact,
+    geminiEnabled: !!nativeCliExecutable('gemini'),
+    antigravityEnabled: !!nativeCliExecutable('antigravity'),
     localModelEnabled,
     unionAlphaEnabled,
     unionAlphaModel: config.unionAlphaModel,
@@ -3251,7 +3773,7 @@ export async function buildServer(opts = {}) {
   function refreshSessionCost(sessionLike) {
     if (!sessionLike?.session_id) return null;
     const session = db.getSession(sessionLike.session_id) || sessionLike;
-    if (!session.transcript) return null;
+    if (!session.transcript || usesNativeInteractiveHooks(session.cli_type)) return null;
     if (session.parent_session_id) return null; // a subagent's cost is in its parent's ledger
     let size;
     try { size = statSync(session.transcript).size; } catch { return null; }
@@ -3387,6 +3909,23 @@ export async function buildServer(opts = {}) {
     };
   }
 
+  // Checkpoints compare the existing CLI counters. A rate-table fingerprint
+  // prevents a price refresh from being presented as new spending. Missing
+  // counters remain unknown rather than becoming a fabricated zero baseline.
+  function checkpointUsage(session) {
+    const usage = usagePayload(session);
+    const current = db.getSession(session.session_id) || session;
+    if (!usage.source) return null;
+    let models;
+    try { models = Object.keys(JSON.parse(current.cost_by_model || '{}')); } catch { models = []; }
+    if (models.length === 0 && usage.model) models = [usage.model];
+    const priceIdentity = models.sort().map(model => [model, pricing.priceForModel(model)]);
+    return {
+      ...usage,
+      pricing_key: usage.source === 'ledger' ? 'cli-ledger' : crypto.createHash('sha256').update(JSON.stringify(priceIdentity)).digest('hex'),
+    };
+  }
+
   fastify.get('/api/sessions/:id/usage', async (request, reply) => {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
@@ -3512,54 +4051,15 @@ export async function buildServer(opts = {}) {
   // once each one finishes. Only the running ones are reported: the finished
   // ones already appear in the parent's transcript with their summary.
   //
-  // The task comes from the head of the subagent's own transcript and the
-  // activity from its tail; the row's `transcript` column is the *parent's*
-  // path, so the files are found under the parent's transcript directory.
+  // Claude tasks come from each child's own file under the parent's transcript
+  // tree. Native Codex tasks and liveness come from its indexed thread graph and
+  // latest turn receipt; no synthetic Control Center child rows are created.
   fastify.get('/api/sessions/:id/subagents', async (request, reply) => {
     const session = db.getSession(request.params.id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
-
-    const rows = db.getSubagentsBySession(session.session_id).filter(r => r.status !== 'stopped');
-    if (rows.length === 0) return { subagents: [] };
-
-    const files = new Map();
-    for (const { path } of listSubagentTranscripts(session.transcript)) {
-      files.set(basename(path), path);
-    }
-
-    const now = Date.now();
-    const subagents = rows.map(r => {
-      // A subagent's row id IS its agent id, and its transcript is agent-<id>.jsonl.
-      const file = files.get(`agent-${r.session_id}.jsonl`) || null;
-      const startedMs = Date.parse((r.created_at || '').replace(' ', 'T') + 'Z');
-      // The meta file carries the label the delegating agent wrote for the job;
-      // reconstructing one from the prompt is only the fallback.
-      const meta = file ? readSubagentMeta(file) : null;
-      let mtimeMs = NaN;
-      if (file) { try { mtimeMs = statSync(file).mtimeMs; } catch { /* vanished */ } }
-      const { running, quietMs } = subagentLiveness({
-        mtimeMs, now, startedMs, staleAfterMs: config.subagentStaleMinutes * 60_000,
-      });
-      return {
-        session_id: r.session_id,
-        model: meta?.model || r.model || null,
-        agent_type: meta?.agentType || null,
-        started_at: r.created_at || null,
-        running_seconds: Number.isFinite(startedMs) ? Math.max(0, Math.round((now - startedMs) / 1000)) : null,
-        task: meta?.description || (file ? readSubagentTask(file) : ''),
-        activity: file ? readSubagentActivity(file) : null,
-        running,
-        quiet_seconds: Math.round(quietMs / 1000),
-      };
-    });
-
-    // An agent that stopped writing is not working, whatever its row says. It is
-    // reported as a count rather than listed, so a crash that took six of them
-    // does not fill the chat with things that are not happening.
-    return {
-      subagents: subagents.filter(s => s.running),
-      stalled: subagents.filter(s => !s.running).length,
-    };
+    const snapshot = subagentTracker.snapshot(session);
+    if (snapshot.subagents.length === 0 && snapshot.stalled === 0) return { subagents: [] };
+    return { subagents: snapshot.subagents, stalled: snapshot.stalled };
   });
 
   // ──────────────────────────────────────────────
@@ -4335,7 +4835,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
     const now = Date.now();
     let live;
     try {
-      live = new Set(ptyManager.listTmuxSessions().map(t => t.name));
+      live = new Set(launcher.listTmuxSessions().map(t => t.name));
     } catch {
       return new Map(); // tmux unreadable this tick: keep what we have rather than lose it
     }
@@ -4345,7 +4845,9 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
         createdAt: entry.createdAt,
         now,
         paneAlive: live.has(target),
-        backstopMs: PENDING_LAUNCH_BACKSTOP_MS,
+        // These CLIs own their pane. Keep the pending entry while that pane
+        // exists so a resume cannot be launched twice.
+        backstopMs: usesNativeInteractiveHooks(entry.cliType) ? Infinity : PENDING_LAUNCH_BACKSTOP_MS,
         stallMs: PENDING_LAUNCH_STALL_MS,
       });
       if (!keep) pendingLabels.delete(target);
@@ -4428,6 +4930,11 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       const prevMtime = transcriptMtimes.get(session.session_id);
       transcriptMtimes.set(session.session_id, mtimeMs);
 
+      // Exact tool calls/results catch questions in already-running sessions,
+      // including calls that skip permission hooks. Metadata/file growth alone
+      // is never evidence that the user answered a question.
+      if (!prevMtime || mtimeMs > prevMtime) syncClaudeQuestion(session);
+
       // First sight of this transcript (e.g. right after a server restart)
       // only seeds the baseline — emitting a heartbeat here would credit
       // pre-restart writes as fresh activity and shield sessions that died
@@ -4442,8 +4949,9 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       // model's next message is appended. Growth well after the prompt appeared
       // therefore means the session is no longer waiting. (Codex rollouts keep
       // growing while a prompt is open, so they are excluded.)
-      if (session.status === 'waiting_permission' && session.cli_type === 'claude' && session.updated_at) {
-        const sinceMs = Date.now() - new Date(session.updated_at.replace(' ', 'T') + 'Z').getTime();
+      const waiting = db.getSession(session.session_id);
+      if (waiting?.status === 'waiting_permission' && !isWaitingForInput(waiting) && session.cli_type === 'claude' && waiting.updated_at) {
+        const sinceMs = Date.now() - new Date(waiting.updated_at.replace(' ', 'T') + 'Z').getTime();
         if (sinceMs > 5000) {
           db.updateStatus(session.session_id, 'active');
           db.clearPendingPermission(session.session_id);
@@ -4462,6 +4970,9 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       db.upsertHeartbeat({ session_id: session.session_id, tool_name: session.last_tool || 'unknown' });
       broadcastEvent({ event: 'Heartbeat', session_id: session.session_id, tool_name: session.last_tool || null, timestamp: now });
     }
+    // Transcript parsing is only needed while a dashboard is watching. REST
+    // requests and WebSocket init calculate their own fresh state on demand.
+    refreshActivityBroadcasts();
   }, 1000);
   activityTimer.unref(); // Don't keep process alive (for tests)
 
@@ -4541,6 +5052,7 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       }
 
       const { idle, busy } = codexPaneState(screen);
+      activityTracker.observePane(s.session_id, activityFromCodexPane(screen));
 
       // A /compact we typed that never got submitted. Recover it before doing
       // anything else: while it sits in the composer the session cannot read as
@@ -4600,6 +5112,14 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
     try { pollCodexPrompts(); } catch (err) { fastify.log.debug({ err }, 'codex prompt poll failed'); }
   }, 2_000);
   codexPromptTimer.unref();
+  fastify.addHook('onClose', async () => {
+    clearInterval(pendingLaunchTimer);
+    clearInterval(activityTimer);
+    clearInterval(codexPromptTimer);
+    subagentTracker.close();
+    resultsStore.close();
+    openCodeResultsCache.clear();
+  });
 
   // Durable message scheduler and Claude limit-reset continuation. Discovery
   // and delivery share one non-overlapping tick so a slow tmux paste cannot be
@@ -4664,7 +5184,11 @@ Begin by reading CLAUDE.md and the relevant source files, then present your impl
       }
 
       for (const message of db.getDueScheduledMessages(new Date(now).toISOString())) {
-        const current = db.getSession(message.session_id);
+        let current = db.getSession(message.session_id);
+        // A preallowed question may have skipped PermissionRequest. Check its
+        // explicit transcript call before a scheduled prompt can hit the pane.
+        syncClaudeQuestion(current);
+        current = db.getSession(message.session_id);
         // A scheduled prompt must never become an answer to a permission
         // dialog. Keep it pending and try again after the dialog clears.
         if (current?.status === 'waiting_permission' || current?.status === 'paused' || current?.status === 'pausing' || current?.status === 'starting') continue;

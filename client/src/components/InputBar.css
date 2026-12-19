@@ -65,11 +65,32 @@
   transform: scale(0.96);
 }
 
+.input-bar-mic.requesting {
+  color: var(--color-primary);
+  border-color: var(--color-primary);
+  animation: mic-pulse 1.1s ease-in-out infinite;
+}
+
 .input-bar-mic.listening {
   background: var(--ctp-red);
   border-color: var(--ctp-red);
   color: var(--ctp-crust);
   animation: mic-pulse 1.5s ease-in-out infinite;
+}
+
+.input-bar-mic.error {
+  color: var(--color-error);
+  border-color: var(--color-error);
+}
+
+.input-bar-mic:disabled,
+.input-bar-attach:disabled,
+.input-bar-schedule:disabled,
+.input-bar-send:disabled,
+.input-bar-quick button:disabled {
+  cursor: default;
+  opacity: 0.5;
+  transform: none;
 }
 
 @keyframes mic-pulse {
@@ -113,6 +134,28 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.voice-status {
+  padding: 4px 12px;
+  color: var(--ctp-subtext0);
+  background: var(--ctp-mantle);
+  font-size: 12px;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+.voice-status-error {
+  color: var(--color-error);
+}
+
+.voice-draft-status {
+  color: var(--color-primary);
+}
+
+.voice-schedule-note {
+  margin: 8px 0 0;
+  color: var(--color-primary);
 }
 
 /* Quick-action buttons row — always visible */

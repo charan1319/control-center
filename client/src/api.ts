@@ -68,6 +68,11 @@ function del<T>(url: string, body?: unknown): Promise<T> {
   return fetchJson<T>(url, init);
 }
 
+export type SendInputOptions = {
+  source: 'voice';
+  expectedTmuxTarget: string;
+};
+
 export const api = {
   // Sessions
   getSessions: () => fetchJson<Session[]>('/api/sessions'),
@@ -76,8 +81,8 @@ export const api = {
     patch<Session>(`/api/sessions/${id}`, data),
   launchSession: (data: { label?: string; cwd?: string; initialPrompt?: string; project?: string; cli_type?: string; autocompact?: number | 'auto'; compactAt?: number }) =>
     post<{ success: boolean; tmux_target: string; session_id?: string }>('/api/sessions/launch', data, data.cli_type === 'opencode' ? 160_000 : undefined),
-  sendInput: (id: string, text: string) =>
-    post<{ ok: boolean }>(`/api/sessions/${id}/input`, { text }),
+  sendInput: (id: string, text: string, options?: SendInputOptions) =>
+    post<{ ok: boolean }>(`/api/sessions/${id}/input`, { text, ...options }),
   getScheduledMessages: (id: string) =>
     fetchJson<{ messages: ScheduledMessage[] }>(`/api/sessions/${id}/scheduled-messages`),
   scheduleMessage: (id: string, data: { text: string; sendAt?: string; afterLimitReset?: true }) =>

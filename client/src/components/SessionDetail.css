@@ -1,4 +1,5 @@
 /* ─── SessionDetail: Mobile-first ─── */
+.sd-progress { overflow-y: auto; height: 100%; }
 
 .session-detail {
   display: flex;
@@ -59,7 +60,8 @@
   animation: sdBadgePulse 1.5s infinite;
 }
 
-.sd-status-badge.stopped {
+.sd-status-badge.stopped,
+.sd-status-badge.unknown {
   background: color-mix(in srgb, var(--color-muted) 15%, transparent);
   color: var(--color-muted);
   border: 1px solid color-mix(in srgb, var(--color-muted) 30%, transparent);

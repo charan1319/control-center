@@ -3,6 +3,7 @@ import { join, dirname } from 'node:path';
 import crypto from 'node:crypto';
 import * as db from './db.js';
 import config from './config.js';
+import { buildProjectCheckpointContext, readStoredProjectCheckpoint } from './project-checkpoints.js';
 
 // Next to the database, so an isolated CC_DB_PATH never reads another instance's notes.
 const PULSE_DIR = join(dirname(config.dbPath), 'pulse');
@@ -89,22 +90,116 @@ export function assemblePulseContent(pulseId, { charBudget = 6000 } = {}) {
   const pulse = db.getPulse(pulseId);
   if (!pulse) return '';
 
-  const entries = db.getPulseEntriesAsc(pulseId);
+  const budget = Number.isFinite(charBudget) ? Math.max(0, Math.floor(charBudget)) : 6000;
+  if (budget === 0) return '';
+  // Bound the read and start at the newest entry. Reading every historical row
+  // before slicing from the oldest end made recent context disappear.
+  const entries = db.default.prepare(
+    `SELECT pe.*, s.label AS session_label
+       FROM pulse_entries pe
+       LEFT JOIN sessions s ON pe.session_id = s.session_id
+      WHERE pe.pulse_id = ?
+      ORDER BY pe.created_at DESC, pe.id DESC
+      LIMIT 200`
+  ).all(pulseId);
+  const latestNote = db.default.prepare(
+    `SELECT pe.*, s.label AS session_label
+       FROM pulse_entries pe
+       LEFT JOIN sessions s ON pe.session_id = s.session_id
+      WHERE pe.pulse_id = ? AND pe.entry_type = 'user_note'
+      ORDER BY pe.created_at DESC, pe.id DESC
+      LIMIT 1`
+  ).get(pulseId);
+  if (latestNote && !entries.some(entry => entry.id === latestNote.id)) entries.push(latestNote);
+  entries.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')) || b.id - a.id);
   if (entries.length === 0) return '';
 
-  let md = '';
-  for (const e of entries) {
-    const label = e.session_label || (e.session_id ? e.session_id.slice(0, 8) : 'System');
-    const typeIcon = { briefing: '📋', file_change: '📁', status: '🔄', user_note: '📝', compaction: '📦' }[e.entry_type] || '';
-    const line = `[${e.entry_type}] ${label}: ${e.content}\n`;
-    md += line;
-    if (md.length > charBudget) {
-      md = md.slice(md.length - charBudget);
-      break;
+  const render = e => {
+    const sourceLabel = e.session_label
+      || (e.session_id ? e.session_id.slice(0, 8) : (e.entry_type === 'user_note' ? 'User' : 'System'));
+    const label = String(sourceLabel).replace(/[\r\n]+/g, ' ').slice(0, 200);
+    const rawDate = typeof e.created_at === 'string' ? e.created_at : 'unknown date';
+    const date = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(rawDate)
+      ? `${rawDate.replace(' ', 'T')}Z`
+      : rawDate;
+    const content = String(e.content ?? '').replace(/\r?\n/g, '\n  ');
+    const header = `[${date}] [${e.entry_type}] [source: ${label}] `;
+    return { entry: e, header, content, text: `${header}${content}\n` };
+  };
+  const truncate = (rendered, available) => {
+    if (available <= 0) return '';
+    const marker = '\n[truncated: newest pulse entry exceeded the context budget]\n';
+    const compact = `${rendered.header}[truncated]\n`;
+    if (rendered.header.length + marker.length > available) {
+      return compact.length <= available ? compact : '[truncated]'.slice(0, available);
     }
-  }
+    const room = available - rendered.header.length - marker.length;
+    return `${rendered.header}${rendered.content.slice(0, room)}${marker}`;
+  };
+  const selectNewest = (sourceEntries, available) => {
+    if (sourceEntries.length === 0 || available <= 0) return [];
+    const rendered = sourceEntries.map(render);
+    if (rendered[0].text.length > available) {
+      return [{ entry: rendered[0].entry, text: truncate(rendered[0], available) }];
+    }
+    const selected = [];
+    let used = 0;
+    for (const item of rendered) {
+      if (used + item.text.length > available) break;
+      selected.push({ entry: item.entry, text: item.text });
+      used += item.text.length;
+    }
+    return selected;
+  };
 
-  return md;
+  let selected;
+  if (!latestNote || entries[0].id === latestNote.id) {
+    selected = selectNewest(entries, budget);
+  } else {
+    // Preserve a bounded share for the latest actual user note even after more
+    // than 200 noisy file/status rows. The remaining share still selects the
+    // newest contiguous agent entries.
+    const note = render(latestNote);
+    const noteBudget = Math.min(budget, 1_500, Math.max(120, Math.floor(budget / 3)));
+    const noteText = note.text.length <= noteBudget ? note.text : truncate(note, noteBudget);
+    selected = [
+      { entry: latestNote, text: noteText },
+      ...selectNewest(entries.filter(entry => entry.id !== latestNote.id), budget - noteText.length),
+    ];
+  }
+  selected.sort((a, b) => String(a.entry.created_at || '').localeCompare(String(b.entry.created_at || '')) || a.entry.id - b.entry.id);
+  return selected.map(item => item.text).join('');
+}
+
+function boundedContextBlock(value, budget, marker = '[context block truncated to fit]') {
+  const text = String(value || '').trim();
+  if (text.length <= budget) return text;
+  const suffix = `\n${marker}`;
+  if (suffix.length >= budget) return suffix.slice(0, budget);
+  return text.slice(0, budget - suffix.length) + suffix;
+}
+
+function joinContextBlocks(blocks, budget = 12_000) {
+  let result = '';
+  for (const raw of blocks) {
+    const block = String(raw || '').trim();
+    if (!block) continue;
+    const separator = result ? '\n\n' : '';
+    if (result.length + separator.length + block.length <= budget) {
+      result += separator + block;
+      continue;
+    }
+    const marker = `${separator}[additional context omitted to preserve the ${budget}-character bound]`;
+    if (result.length + marker.length <= budget) result += marker;
+    break;
+  }
+  return result;
+}
+
+function checkpointContext(project) {
+  if (!project) return '';
+  const checkpoint = readStoredProjectCheckpoint(db.default, project);
+  return buildProjectCheckpointContext(checkpoint, { charBudget: 3_000 });
 }
 
 /**
@@ -137,6 +232,7 @@ export function assembleProjectPulseContext(project) {
     }
     header += '\n';
   }
+  header = boundedContextBlock(header, 1_800, '[live project state truncated to fit]');
 
   // Main pulse entries
   const mainContent = assemblePulseContent(mainPulse.id, { charBudget: 6000 });
@@ -144,16 +240,20 @@ export function assembleProjectPulseContext(project) {
   // Topic pulses for the project
   const allPulses = db.getPulsesByProject(project);
   const topicPulses = allPulses.filter(p => !p.is_main);
-  let topicContent = '';
+  const topicContent = [];
   for (const tp of topicPulses) {
     const content = assemblePulseContent(tp.id, { charBudget: 3000 });
     if (content.trim()) {
-      topicContent += `\n--- ${tp.name} ---\n${content}`;
+      topicContent.push(`--- ${tp.name} ---\n${content}`);
     }
   }
 
-  const full = [header, mainContent, topicContent].filter(Boolean).join('\n').trim();
-  return full.slice(0, 12000); // Hard cap
+  return joinContextBlocks([
+    checkpointContext(project),
+    header,
+    mainContent,
+    ...topicContent,
+  ]);
 }
 
 /**
@@ -162,17 +262,18 @@ export function assembleProjectPulseContext(project) {
  */
 export function assembleSessionPulseContext(sessionId) {
   const pulses = db.getSessionPulses(sessionId);
-  if (pulses.length === 0) return '';
+  let session = db.getSession(sessionId);
+  if (session?.parent_session_id) session = db.getSession(session.parent_session_id) || session;
+  const blocks = [checkpointContext(session?.project)];
 
-  let result = '';
   for (const p of pulses) {
     const budget = p.is_main ? 6000 : 3000;
     const content = assemblePulseContent(p.id, { charBudget: budget });
     if (content.trim()) {
-      result += `--- ${p.name} ---\n${content}\n`;
+      blocks.push(`--- ${p.name} ---\n${content}`);
     }
   }
-  return result.trim().slice(0, 12000);
+  return joinContextBlocks(blocks);
 }
 
 // ──────────────────────────────────────────────
@@ -182,8 +283,13 @@ export function assembleSessionPulseContext(sessionId) {
 export function getUserNotes(project) {
   const mainPulse = getOrCreateMainPulse(project);
   if (!mainPulse) return '';
-  const entries = db.getPulseEntries(mainPulse.id, { limit: 1 });
-  const note = entries.find(e => e.entry_type === 'user_note');
+  // Query the entry type itself: a newer status/file entry must not hide the
+  // latest user-authored note.
+  const note = db.default.prepare(
+    `SELECT content FROM pulse_entries
+      WHERE pulse_id = ? AND entry_type = 'user_note'
+      ORDER BY created_at DESC, id DESC LIMIT 1`
+  ).get(mainPulse.id);
   return note?.content || '';
 }
 

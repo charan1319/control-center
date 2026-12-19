@@ -4,6 +4,7 @@ import { SessionCard } from './SessionCard';
 import { PulsePanel } from './PulsePanel';
 import { TeamPanel } from './TeamPanel';
 import { TodoSection } from './TodoSection';
+import { ProjectCheckpointPanel } from './ProjectCheckpointPanel';
 import type { Session, SessionEvent, ServerInfo } from '../types';
 import './ProjectGroup.css';
 
@@ -34,6 +35,7 @@ export function ProjectGroup({
   const color = projectColor(projectName);
   const [pulseOpen, setPulseOpen] = useState(false);
   const [teamOpen, setTeamOpen] = useState(false);
+  const [checkpointOpen, setCheckpointOpen] = useState(false);
 
   return (
     <section className="project-group" aria-label={projectName || 'Ungrouped sessions'}>
@@ -43,6 +45,7 @@ export function ProjectGroup({
           style={color ? { color, borderLeftColor: color } : undefined}
         >
           <h2 className="project-heading-name">{projectName}</h2>
+          <button type="button" className="btn-pulse" onClick={() => setCheckpointOpen(true)} aria-label={`Checkpoint for ${projectName}`}>Checkpoint</button>
           <button
             type="button"
             className="btn-pulse"
@@ -83,6 +86,7 @@ export function ProjectGroup({
       {teamOpen && projectName && (
         <TeamPanel project={projectName} onClose={() => setTeamOpen(false)} />
       )}
+      {checkpointOpen && projectName && <ProjectCheckpointPanel key={projectName} project={projectName} onClose={() => setCheckpointOpen(false)} onOpenSession={onSelectSession} />}
     </section>
   );
 }

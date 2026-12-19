@@ -112,8 +112,9 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       setSessions(prev => {
         const idx = prev.findIndex(s => s.session_id === sessionId);
         if (idx >= 0) {
-          // Only update if status actually changed (avoid unnecessary re-renders)
-          if (prev[idx].status === session.status && prev[idx].pending_tool === session.pending_tool) return prev;
+          // REST is a complete snapshot and may carry activity, label, counts,
+          // heartbeat, or other changes even when lifecycle state is unchanged.
+          if (JSON.stringify(prev[idx]) === JSON.stringify(session)) return prev;
           const next = [...prev];
           next[idx] = session;
           return next;
@@ -193,10 +194,12 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
 
           case 'event':
             if (msg.event === 'Heartbeat') {
-              // Update session in-place — preserve 'stopped' and 'waiting_permission'
+              // Heartbeats carry event detail only. Lifecycle and authoritative
+              // activity arrive in session snapshots, so a late event cannot
+              // revive a stopped/paused/transitioning session in the UI.
               setSessions(prev => prev.map(s =>
                 s.session_id === msg.session_id
-                  ? { ...s, last_tool: msg.tool_name ?? s.last_tool, last_heartbeat: msg.timestamp ?? s.last_heartbeat, status: (s.status === 'stopped' || s.status === 'waiting_permission') ? s.status : 'active' }
+                  ? { ...s, last_tool: msg.tool_name ?? s.last_tool, last_heartbeat: msg.timestamp ?? s.last_heartbeat }
                   : s
               ));
             } else if (msg.event === 'PermissionRequest' && !msg.auto_approved) {

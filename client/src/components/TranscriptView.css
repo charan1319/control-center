@@ -631,6 +631,12 @@
   margin-top: 4px;
 }
 
+.tx-live-input-note {
+  color: var(--ctp-subtext0);
+  font-size: 12px;
+  margin-top: 0;
+}
+
 /* ─── Tablet+ ─── */
 @media (min-width: 768px) {
   .transcript-view {

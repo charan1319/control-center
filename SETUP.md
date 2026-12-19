@@ -164,7 +164,15 @@ Then add to `~/.claude/settings.json` under `"hooks"`:
     "Stop":              [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-report.sh" }] }],
     "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-report.sh" }] }],
     "Notification":      [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-report.sh" }] }],
-    "PostToolUse":       [{ "matcher": "Bash|Write|Edit|MultiEdit", "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-heartbeat.sh", "timeout": 5 }] }]
+    "UserPromptSubmit":  [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-report.sh" }] }],
+    "Elicitation":       [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-report.sh" }] }],
+    "ElicitationResult": [{ "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-report.sh" }] }],
+    "PreToolUse":        [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-report.sh" }] }],
+    "PostToolUseFailure": [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-report.sh" }] }],
+    "PostToolUse": [
+      { "matcher": "Bash|Write|Edit|MultiEdit", "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-heartbeat.sh", "timeout": 5 }] },
+      { "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "~/.claude/hooks/cc-report.sh" }] }
+    ]
   }
 }
 ```
@@ -174,6 +182,40 @@ Then add to `~/.claude/settings.json` under `"hooks"`:
 ```bash
 export CC_SERVER_URL=http://127.0.0.1:YOUR_PORT
 ```
+
+### Optional Gemini CLI
+
+Gemini CLI sessions support dashboard launch, terminal and text input, live transcript and preview, and recovery after a host restart when Gemini still has the saved conversation. Tool approvals appear in the Gemini terminal. Gemini quota and cost reporting and voice input are outside this integration.
+
+1. Install `@google/gemini-cli` as the user who runs Control Center. Start `gemini` in a project directory and configure that user’s authentication. Google supports Code Assist Standard and Enterprise and paid API access for Gemini CLI. Individual Google AI subscriptions use Antigravity CLI. [Install Gemini CLI](https://geminicli.com/docs/get-started/installation/) · [Authentication](https://geminicli.com/docs/get-started/authentication/) · [Google’s transition announcement](https://developers.googleblog.com/en/an-important-update-transitioning-gemini-cli-to-antigravity-cli/)
+2. In the Control Center checkout, run `python3 hooks/register-gemini-hooks.py`. This adds session, turn, and tool reporting to Gemini’s user settings. If you use a custom Gemini home, run the installer with the same `GEMINI_CLI_HOME` used by Gemini CLI, or pass `--settings /absolute/path/to/settings.json`.
+3. Set `CC_GEMINI_ENABLED=true` in Control Center’s `.env`. Set `CC_GEMINI_BIN` to the absolute executable path if the service’s `PATH` does not include it. Configure Google credentials through Gemini CLI, for example in its user `.gemini/.env` for API-key authentication.
+4. Restart Control Center and choose **Gemini CLI** in **New Session**. Use **Terminal** to answer folder-trust prompts or complete authentication. For a manually launched Gemini session in tmux, set `CC_SERVER_URL` if your server uses a non-default address. For a headless run inside tmux, use `CC_SKIP_REPORT=1` to omit dashboard tracking.
+
+To remove the Gemini hooks, run `python3 hooks/register-gemini-hooks.py --remove`. Set `CC_GEMINI_ENABLED=false` to hide new launches and disable dashboard recovery.
+
+### Antigravity CLI with Google sign-in
+
+Use Antigravity CLI (`agy`) for a personal Google account on the Free, Pro, or Ultra plan. Antigravity stores the sign-in under the Linux user running the CLI. [Google’s authentication guide](https://antigravity.google/docs/install/?tab=cli)
+
+1. SSH into the Control Center host as the Linux user who runs Control Center. Install `agy` using Google’s installer. [Official download](https://antigravity.google/download/)
+
+   ```bash
+   curl -fsSL https://antigravity.google/cli/install.sh | bash
+   ~/.local/bin/agy --version
+   ```
+
+2. Start the browser sign-in flow from SSH. Open the URL in your browser, sign in with your personal Google account, and paste the authorization code back into the SSH terminal. Verify the saved login with `~/.local/bin/agy login --status`. If your installation lacks the `login` subcommand, run `~/.local/bin/agy` from SSH to start the flow. [Remote SSH sign-in](https://antigravity.google/docs/install/?tab=cli#remote-ssh-oauth-flow)
+
+   ```bash
+   ~/.local/bin/agy login --no-browser
+   ```
+
+3. From the Control Center checkout, run `python3 hooks/register-antigravity-hooks.py`. The script adds Control Center reporting to `~/.gemini/config/hooks.json` and preserves your other hooks. [Antigravity hook configuration](https://antigravity.google/docs/hooks/#managing-hooks-in-antigravity-cli)
+4. Add `CC_ANTIGRAVITY_ENABLED=true` to Control Center’s `.env`. If the service’s `PATH` does not include `agy`, set `CC_ANTIGRAVITY_BIN` to its absolute path, for example `/home/your-user/.local/bin/agy`. Run `npm run build`, restart Control Center, and select **Antigravity CLI** in **New Session**.
+5. If Antigravity is waiting for setup or its first prompt, open **Terminal** on the pending launch card. The session card appears when Antigravity reports the conversation. Use **Terminal** to approve tools and run `/model` to choose a Gemini model available to your account. [Antigravity CLI commands](https://antigravity.google/docs/cli/reference/)
+
+For a manually launched `agy` session inside tmux, run it in its own tmux session and set `CC_SERVER_URL` if your Control Center uses a non-default address. Set `CC_SKIP_REPORT=1` for headless runs inside tmux. To remove the hooks, run `python3 hooks/register-antigravity-hooks.py --remove`.
 
 ---
 
@@ -315,9 +357,119 @@ tailscale serve --bg 7700
 5. Click the bell icon in the header to enable notifications
 6. Allow notifications when your browser prompts
 
-You'll now get push notifications when any session needs permission approval.
+You'll now get push notifications when a session needs permission approval or Claude needs an answer or option selection. Questions still notify in full auto mode. The session shows **Answer needed**; open its **Terminal** tab to respond. Duplicate hook events for the same question produce one alert.
 
 ---
+
+## Voice Dictation (Claude Code and Codex)
+
+Open a Claude Code or Codex session and tap the microphone beside the message
+field. Allow microphone access, dictate, tap Stop, review or edit the draft,
+then press Send. Existing typed text is preserved. Saying “send it” or “send
+message” adds those words to the draft; it never submits a message. Dictation
+stops when you edit the draft, switch sessions or tabs, or hide the page. A
+recording is limited to one minute; tap the microphone again to append more.
+
+Use the private HTTPS address from Tailscale Serve on phones and other remote
+devices. A plain HTTP LAN or Tailscale IP address does not provide the secure
+browser context needed for microphone access. Local development at `localhost`
+is the browser exception. Enable Serve using the existing remote-access setup,
+then open its `https://…ts.net` address.
+
+Dictation uses the browser's speech recognition service. Support varies by
+browser and device; if unavailable, the UI explains the limitation and ordinary
+typing remains available. The browser may send audio to its recognition
+provider. Control Center does not add an audio API key, record audio files, or
+promise that recognition runs entirely on your device. No read-aloud feature
+is included.
+
+A draft containing dictated text must be sent manually, so scheduling is
+disabled for that draft. Sending it checks that the selected tmux target still
+matches, the expected CLI is running in the foreground, and its empty input
+prompt is ready. Permission dialogs, busy or unknown states, shells, and
+changed targets are rejected; your draft remains available to review. Voice
+input cannot grant permission or change approval settings. These terminal
+checks reduce accidental delivery risk; they cannot make a CLI exit atomic
+with a terminal send.
+
+Dictated messages must be a single line without tabs or control characters;
+edit any line breaks before sending. The live process check currently requires
+Linux `/proc`, as used by this WSL setup. If the terminal layout cannot be
+verified, sending is blocked and the draft is retained.
+
+Frontend and backend must both be updated. If the browser reports that the
+server needs an update, rebuild and safely restart Control Center. The client
+refuses a dictated send when the server does not advertise voice input checks.
+Before restarting, verify that the tmux server and agent processes are outside
+`control-center.service`'s cgroup, as described in `update.sh`.
+
+---
+
+## Jobs
+
+Use the job wrapper when starting a long command whose process, exit receipt,
+log, and declared result files should remain visible in the session's Jobs tab.
+Run it from the command's intended working directory while Control Center is
+available on its loopback address:
+
+```bash
+node /absolute/path/to/control-center/scripts/cc-job.js run \
+  --session SESSION_ID \
+  --title "Descriptive job title" \
+  --output /absolute/path/to/result.csv \
+  -- command --flag value
+```
+
+Repeat `--output PATH` for each expected result. These are explicit file paths,
+not claims that the command produced valid scientific results. Existing files
+appear in the session's Results tab. The wrapper passes the command and its
+arguments directly without a shell, captures output in its registered log, and
+returns the command's exit status.
+
+The wrapper stays in the foreground and does not detach itself. For a job that
+must outlive the current shell, start the wrapper in an existing tmux pane or
+use your normal `nohup` setup. The dashboard can also attach a read-only tracker
+to an already running PID, but that tracker cannot recover the process's exit
+code or signal after it disappears. Removing a tracker leaves its process,
+logs, receipts, and output files untouched. Job tracking never launches, stops,
+retries, or interprets an attached process automatically. The explicit wrapper
+refuses to start a command if registration fails; if its running receipt cannot
+be initialized, it ends only the command it just spawned and records a runner
+failure.
+
+---
+
+## Saved Drafts and Panels
+
+Each browser remembers unsent session drafts and the left/right panel selections.
+It retains up to 50 recent drafts within a bounded storage budget.
+Drafts include typed text, finalized dictation and references to uploaded
+attachments. Reloading restores them without starting the microphone or sending
+a message. Successful sending or scheduling clears the submitted draft; failed
+sends keep it available for editing.
+
+Storage is local to that browser and address, so drafts do not sync between a
+phone and laptop or between the HTTP and HTTPS addresses. Clearing site data
+removes them. If browser storage is unavailable, the current page remains usable.
+Uploaded files remain on the server; restoring a reference does not upload a
+second copy. Dictated drafts retain their original session target and still pass
+the live voice checks when you press Send.
+
+## Results
+
+The Results tab collects files offered by the assistant with a `Download:` line,
+files you pin by path, and outputs explicitly declared by registered jobs. Code
+edits and files mentioned inside code examples are not automatically cataloged.
+Recent offers appear first while older transcript offers are indexed in bounded
+passes. Pins and catalog entries remain available after a server restart.
+
+Paths are resolved from the session's working directory. The shelf checks the
+current file's size and modified time, and marks missing or unreadable files as
+unavailable. Downloads use the existing session download endpoint. These are
+live server files, so replacing a file changes what its download returns;
+the shelf does not make historical copies. Unpinning removes only the pin and
+never deletes the file. An offered or declared job output remains listed after
+its pin is removed.
 
 ## Troubleshooting
 
@@ -388,3 +540,89 @@ EOF
 ```
 
 Then restart WSL from PowerShell: `wsl --shutdown` and reopen your terminal.
+
+## Project checkpoints, handoffs and reported progress
+
+Use **Checkpoint** beside a project heading to save its objective, completed work,
+remaining steps, constraints and absolute document references. Saving also
+captures that project's available CLI usage counters. Saved state survives server
+restarts. Concurrent saves use revision checks; a stale editor retains its draft
+and offers an explicit reload instead of overwriting a newer checkpoint.
+
+**Prepare handoff** combines the saved checkpoint with current sessions,
+registered running jobs and reported milestones. Review and edit the generated
+text, then copy it into the destination session. Preparing or copying a handoff
+does not submit a message or launch another agent. The checkpoint's date and
+sources are included; recorded completion is not scientific acceptance.
+
+Pulse now selects recent entries within its context budget and preserves a
+dated user note. Saved checkpoint context is included in project launch context
+and explicit Pulse sync. Historical Pulse entries remain intact.
+
+Each session's **Progress** tab shows explicitly reported milestones and a
+separate usage checkpoint. Reports can be edited in the browser or published by
+an agent using the local helper. Reporting instructions can be copied from this
+tab; existing agents do not discover milestones automatically.
+
+Example session report JSON:
+
+```json
+{
+  "objective": "Produce and review the analysis report",
+  "note": "The computation is running; review remains outstanding.",
+  "milestones": [
+    {"id": "prepare", "title": "Prepare inputs", "status": "done", "evidence_path": "/absolute/path/to/input-manifest.json"},
+    {"id": "compute", "title": "Run computation", "status": "working"},
+    {"id": "review", "title": "Review results", "status": "pending"}
+  ]
+}
+```
+
+Run from the machine hosting Control Center, using the installation's absolute
+path and the intended session ID:
+
+```bash
+node /absolute/path/to/control-center/scripts/cc-progress.js session \
+  --session SESSION_ID --file /absolute/path/to/progress.json
+```
+
+The helper reads the current revision and performs one update; it does not retry
+a conflict. A project checkpoint can similarly be published with `project
+--project "Project Name" --file /absolute/path/to/checkpoint.json`. Its JSON fields
+are `objective`, `completed`, `remaining`, `constraints` (strings), and `documents`
+(an array of `{ "path": "/absolute/path", "label": "Current plan" }`).
+
+### Job counters and machine resources
+
+Jobs displays explicit reported counters and the log file's last modification
+time. A command launched by `cc-job run` receives `CC_JOB_ID` and
+`CC_JOB_SESSION_ID`; it can report progress with:
+
+```bash
+node /absolute/path/to/control-center/scripts/cc-job.js progress \
+  --session "$CC_JOB_SESSION_ID" --job "$CC_JOB_ID" \
+  --completed 12 --total 40 --unit recordings --message "Processing recording 13"
+```
+
+Counters do not change a job's process status or certify its output. Runtime and
+log silence are not used to invent a percentage, ETA or stalled status.
+
+The Jobs tab samples host CPU, RAM, disk and available NVIDIA GPU metrics on
+demand, with a shared five-second cache. The first CPU observation needs a second
+sample to calculate utilization. Unsupported or unavailable metrics remain
+unknown. Sampling does not start, pause or terminate workloads, and host readings
+are not attributed to an individual job.
+
+### Delegate models and usage comparisons
+
+The working-agent list displays each worker's own reported model, preferring its
+transcript over metadata or registration. The badge's tooltip identifies the
+source; an unavailable model is shown as unknown.
+
+Use **Save usage checkpoint** in Progress to compare subsequent available CLI
+counters with a saved session baseline. Project checkpoint saves capture a
+project baseline too. Counter resets, accounting source changes, missing data,
+unpriced models and changed price tables produce explicit unavailable or partial
+comparisons. Token coverage follows the existing CLI counters; the view does not
+claim complete per-worker accounting. Estimated API costs are distinct from
+subscription charges and the account quota displays.

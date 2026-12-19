@@ -3,7 +3,7 @@ import { useTranscript } from '../hooks/useTranscript';
 import { api } from '../api';
 import { useToast } from './Toast';
 import { RunningAgents } from './RunningAgents';
-import { formatToolDetail, getStatusClass } from '../utils';
+import { formatToolDetail, getStatusClass, isWaitingForInput } from '../utils';
 import type { TranscriptEntry, Session, FileInfo } from '../types';
 import { prepareOpenCodeEntries } from '../opencode-display.js';
 import './TranscriptView.css';
@@ -497,7 +497,7 @@ interface TranscriptViewProps {
 }
 
 export function TranscriptView({ sessionId, session, queuedMessages, hidden }: TranscriptViewProps) {
-  const mutableTranscript = session?.cli_type === 'opencode' || session?.cli_type === 'opencode-cloud';
+  const mutableTranscript = session?.cli_type === 'gemini' || session?.cli_type === 'antigravity' || session?.cli_type === 'opencode' || session?.cli_type === 'opencode-cloud';
   const { entries, loading, error, loadOlder, hasMore, turnComplete, prependVersion } = useTranscript(sessionId, mutableTranscript);
   const { showToast } = useToast();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -695,7 +695,13 @@ export function TranscriptView({ sessionId, session, queuedMessages, hidden }: T
         )}
 
         {paired.length === 0 && !session?.status?.startsWith('waiting') && (
-          <div className="transcript-empty-inline">No transcript entries yet</div>
+          <div className="transcript-empty-inline">
+            {session?.cli_type === 'antigravity' && session.tmux_target && session.status !== 'stopped'
+              ? 'No transcript entries yet. Open Terminal for Antigravity Google sign-in, setup, approvals, or launch errors.'
+              : session?.cli_type === 'gemini' && session.tmux_target && session.status !== 'stopped'
+              ? 'No transcript entries yet. Open Terminal for Gemini sign-in, setup, or launch errors.'
+              : 'No transcript entries yet'}
+          </div>
         )}
 
         {paired.map((p, i) => renderEntry(p, i, sessionId))}
@@ -744,25 +750,38 @@ function LiveStatus({ session, entries, turnComplete }: { session: Session; entr
 
   // Permission request
   if (statusClass === 'waiting') {
+    const waitingForInput = isWaitingForInput(session);
     const toolDetail = session.pending_tool
       ? formatToolDetail(session.pending_tool, session.pending_tool_input)
       : 'a tool';
 
     return (
       <div className="tx-live-permission" role="alert">
-        <div className="tx-live-permission-icon" aria-hidden="true">⏸</div>
+        <div className="tx-live-permission-icon" aria-hidden="true">{waitingForInput ? '❓' : '⏸'}</div>
         <div className="tx-live-permission-body">
-          <div className="tx-live-permission-title">Permission requested</div>
+          <div className="tx-live-permission-title">{waitingForInput ? 'Answer needed' : 'Permission requested'}</div>
           <div className="tx-live-permission-detail">{toolDetail}</div>
-          <button
-            className="tx-live-permission-grant"
-            onClick={handleGrant}
-            disabled={granting || !session.tmux_target}
-          >
-            {granting ? 'Granting...' : 'Grant Permission'}
-          </button>
-          {!session.tmux_target && (
-            <div className="tx-live-permission-note">Link a tmux session to grant permissions</div>
+          {waitingForInput || session.cli_type === 'gemini' || session.cli_type === 'antigravity' ? (
+            <div className="tx-live-permission-note tx-live-input-note">
+              {session.cli_type === 'antigravity'
+                ? 'Open Terminal to answer Antigravity approval prompts or pick an option'
+                : session.cli_type === 'gemini'
+                ? 'Open Terminal to answer Gemini approval prompts or pick an option'
+                : 'Open Terminal to answer or pick an option'}
+            </div>
+          ) : (
+            <>
+              <button
+                className="tx-live-permission-grant"
+                onClick={handleGrant}
+                disabled={granting || !session.tmux_target}
+              >
+                {granting ? 'Granting...' : 'Grant Permission'}
+              </button>
+              {!session.tmux_target && (
+                <div className="tx-live-permission-note">Link a tmux session to grant permissions</div>
+              )}
+            </>
           )}
         </div>
       </div>

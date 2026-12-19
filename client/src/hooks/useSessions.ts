@@ -2,10 +2,12 @@ import { useMemo, useState, useEffect } from 'react';
 import { useWebSocket } from './useWebSocket';
 import { getStatusClass, groupByProject } from '../utils';
 import { api } from '../api';
+import { useNow } from './useNow';
 
 export function useSessions() {
   const { sessions: allSessions, recentEvents } = useWebSocket();
   const [projectOrder, setProjectOrder] = useState<string[]>([]);
+  const now = useNow();
 
   useEffect(() => {
     api.getProjects().then(projects => setProjectOrder(projects.map(p => p.name))).catch(() => {});
@@ -35,12 +37,17 @@ export function useSessions() {
       if (!s.parent_session_id || s.status === 'stopped') continue;
       counts.set(s.parent_session_id, (counts.get(s.parent_session_id) ?? 0) + 1);
     }
+    for (const s of allSessions) {
+      if (!s.parent_session_id && s.running_subagents !== undefined) {
+        counts.set(s.session_id, s.running_subagents);
+      }
+    }
     return counts;
   }, [allSessions]);
 
-  const activeCount = useMemo(() => sessions.filter(s => getStatusClass(s) === 'active').length, [sessions]);
-  const waitingCount = useMemo(() => sessions.filter(s => getStatusClass(s) === 'waiting').length, [sessions]);
-  const idleCount = useMemo(() => sessions.filter(s => getStatusClass(s) === 'idle').length, [sessions]);
+  const activeCount = useMemo(() => sessions.filter(s => getStatusClass(s, now) === 'active').length, [sessions, now]);
+  const waitingCount = useMemo(() => sessions.filter(s => getStatusClass(s, now) === 'waiting').length, [sessions, now]);
+  const idleCount = useMemo(() => sessions.filter(s => getStatusClass(s, now) === 'idle').length, [sessions, now]);
   const byProject = useMemo(() => groupByProject(sessions, projectOrder), [sessions, projectOrder]);
   const pendingSessions = useMemo(
     () => sessions

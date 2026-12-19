@@ -99,6 +99,29 @@
   font-variant-numeric: tabular-nums;
 }
 
+.running-agent-model {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: min(42%, 230px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border: 1px solid var(--ctp-surface1);
+  border-radius: 999px;
+  color: var(--ctp-subtext0);
+  background: var(--ctp-surface0);
+  font-family: 'Fira Code', 'Cascadia Code', 'JetBrains Mono', 'SF Mono', 'Consolas', monospace;
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.running-agent-model-unknown {
+  color: var(--color-muted);
+  font-family: inherit;
+  font-style: italic;
+}
+
 .running-agent-activity {
   display: flex;
   align-items: baseline;

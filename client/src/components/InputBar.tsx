@@ -1,16 +1,21 @@
 import { useRef, useEffect, useCallback, useState } from 'react';
 import { api } from '../api';
+import type { SendInputOptions } from '../api';
+import { usePersistentSessionDraft } from '../hooks/usePersistentSessionDraft';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { useToast } from './Toast';
 import type { ScheduledMessage } from '../types';
+import type { VoiceDraftBinding } from '../persistence.js';
+import { MAX_DRAFT_ATTACHMENTS, MAX_DRAFT_TEXT_LENGTH } from '../persistence.js';
 import './InputBar.css';
 
 interface InputBarProps {
   sessionId: string;
   mode: 'transcript' | 'terminal';
   terminalWs?: WebSocket | null;
-  onSendMessage?: (text: string) => void;
+  tmuxTarget: string | null;
+  onSendMessage?: (text: string, options?: SendInputOptions) => Promise<void>;
   cliType?: string;
   autoContinue?: number;
   onAutoContinueChange?: (enabled: boolean) => Promise<void>;
@@ -52,11 +57,18 @@ function ClockIcon() {
   );
 }
 
-export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, autoContinue, onAutoContinueChange }: InputBarProps) {
+function appendDictation(draft: string, dictated: string): string {
+  const clean = dictated.trim();
+  if (!clean) return draft;
+  if (!draft) return clean;
+  return `${draft}${/\s$/.test(draft) ? '' : ' '}${clean}`;
+}
+
+export function InputBar({ sessionId, mode, terminalWs, tmuxTarget, onSendMessage, cliType, autoContinue, onAutoContinueChange }: InputBarProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [value, setValue] = useState('');
-  const [attachments, setAttachments] = useState<Array<{ path: string; name: string; size: number }>>([]);
+  const { draft, draftRef, updateDraft, clearIfUnchanged } = usePersistentSessionDraft(sessionId);
+  const { text: value, attachments, voiceBinding } = draft;
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -65,8 +77,10 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
   const [scheduled, setScheduled] = useState<ScheduledMessage[]>([]);
   const [continuationMessage, setContinuationMessage] = useState('Continue from where you left off. First check for interrupted agents, jobs, and partial edits, then resume incomplete work without duplicating completed work.');
   const [scheduleBusy, setScheduleBusy] = useState(false);
-  const spaceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const spaceHeldRef = useRef(false);
+  const [isSending, setIsSending] = useState(false);
+  const sendingRef = useRef(false);
+  const uploadingRef = useRef(false);
+  const activeVoiceContextRef = useRef<VoiceDraftBinding | null>(null);
   const { showToast } = useToast();
 
   const refreshScheduled = useCallback(async () => {
@@ -96,29 +110,75 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
     return () => window.clearInterval(timer);
   }, [scheduleOpen, refreshScheduled]);
 
-  // Deliver a line of text. In terminal mode the terminal socket is preferred;
-  // while it is connecting or has dropped, the tmux paste path delivers it
-  // instead of the text silently vanishing.
-  const sendText = useCallback((text: string) => {
+  // Dictated drafts always use the guarded REST path, even while the terminal
+  // tab is active. Typed terminal input retains its existing socket path.
+  const sendText = useCallback(async (text: string, options?: SendInputOptions): Promise<void> => {
+    if (options?.source === 'voice') {
+      const info = await api.getInfo();
+      if (info.voiceInputGuard !== true) {
+        throw new Error('Voice delivery is unavailable until the server voice guard is active. The draft was kept.');
+      }
+      if (onSendMessage) await onSendMessage(text, options);
+      else await api.sendInput(sessionId, text, options);
+      return;
+    }
+
     if (mode === 'terminal') {
       if (terminalWs && terminalWs.readyState === WebSocket.OPEN) {
         terminalWs.send(JSON.stringify({ type: 'input', data: text + '\n' }));
       } else {
-        api.sendInput(sessionId, text).catch(err => showToast(`Failed to send: ${err instanceof Error ? err.message : String(err)}`, 'error'));
+        await api.sendInput(sessionId, text);
       }
     } else if (onSendMessage) {
-      onSendMessage(text);
+      await onSendMessage(text);
+    } else {
+      await api.sendInput(sessionId, text);
     }
-  }, [mode, terminalWs, sessionId, onSendMessage, showToast]);
+  }, [mode, terminalWs, sessionId, onSendMessage]);
 
-  // Voice: send through the same pipeline as typed input
-  const voiceSend = useCallback((text: string) => sendText(text), [sendText]);
+  const handleVoiceFinal = useCallback((text: string) => {
+    const voiceContext = activeVoiceContextRef.current;
+    if (!text.trim() || !voiceContext) return;
+    if (appendDictation(draftRef.current.text, text).length > MAX_DRAFT_TEXT_LENGTH) {
+      showToast('The draft is at its 200,000 character limit. The latest dictated text was not added.', 'error');
+      return;
+    }
+    updateDraft(current => ({
+      text: appendDictation(current.text, text),
+      attachments: current.attachments,
+      voiceBinding: current.voiceBinding ?? voiceContext,
+    }));
+    window.requestAnimationFrame(() => {
+      if (!textareaRef.current) return;
+      textareaRef.current.style.height = 'auto';
+      textareaRef.current.style.height = Math.min(textareaRef.current.scrollHeight, 80) + 'px';
+    });
+  }, [draftRef, showToast, updateDraft]);
 
   const {
-    isListening, isSupported,
-    transcript: voiceTranscript, interimText,
-    toggle: toggleVoice, clearTranscript
-  } = useVoiceInput({ onSend: voiceSend });
+    status: voiceStatus,
+    isActive: isVoiceActive,
+    isListening,
+    isSupported: isVoiceSupported,
+    isSecureContext,
+    interimText,
+    error: voiceError,
+    toggle: toggleVoice,
+    abort: abortVoice,
+    clearError: clearVoiceError,
+  } = useVoiceInput({ onFinalTranscript: handleVoiceFinal });
+
+  const handleToggleVoice = useCallback(() => {
+    if (!isVoiceActive) {
+      if (!tmuxTarget) return;
+      activeVoiceContextRef.current = { sessionId, tmuxTarget };
+    }
+    toggleVoice();
+  }, [isVoiceActive, tmuxTarget, sessionId, toggleVoice]);
+
+  useEffect(() => {
+    if (!isVoiceActive) activeVoiceContextRef.current = null;
+  }, [isVoiceActive]);
 
   // Focus textarea on mount — only for transcript mode.
   // In terminal mode, xterm.js should have focus for keyboard input.
@@ -128,36 +188,41 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
     }
   }, [mode]);
 
-  // Sync voice transcript into the textarea while listening
+  // Abort recognition when its destination or visible tab changes. The hook
+  // invalidates the old instance before aborting, so late callbacks are ignored.
+  const previousVoiceContextRef = useRef({ sessionId, mode, tmuxTarget, cliType });
   useEffect(() => {
-    if (isListening) {
-      setValue(voiceTranscript);
-      if (textareaRef.current) {
-        textareaRef.current.style.height = 'auto';
-        textareaRef.current.style.height = Math.min(textareaRef.current.scrollHeight, 80) + 'px';
-      }
+    const previous = previousVoiceContextRef.current;
+    if (
+      sessionId !== previous.sessionId
+      || mode !== previous.mode
+      || tmuxTarget !== previous.tmuxTarget
+      || cliType !== previous.cliType
+    ) {
+      previousVoiceContextRef.current = { sessionId, mode, tmuxTarget, cliType };
+      activeVoiceContextRef.current = null;
+      abortVoice();
     }
-  }, [isListening, voiceTranscript]);
-
-  // Stop voice when session changes (InputBar stays mounted across session switches)
-  const prevSessionRef = useRef(sessionId);
-  useEffect(() => {
-    if (sessionId !== prevSessionRef.current) {
-      prevSessionRef.current = sessionId;
-      if (isListening) toggleVoice();
+    if (sessionId !== previous.sessionId) {
       setScheduleOpen(false);
       setScheduled([]);
       setScheduleMode(cliType === 'claude' ? 'after_reset' : 'at');
     }
-  }, [sessionId, cliType, isListening, toggleVoice]);
+  }, [sessionId, mode, tmuxTarget, cliType, abortVoice]);
 
   // Auto-grow textarea
   const handleChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    setValue(e.target.value);
+    if (isVoiceActive) abortVoice();
+    const text = e.target.value;
+    updateDraft(current => ({
+      text,
+      attachments: current.attachments,
+      voiceBinding: text.length === 0 ? null : current.voiceBinding,
+    }));
     const ta = e.target;
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 80) + 'px';
-  }, []);
+  }, [isVoiceActive, abortVoice, updateDraft]);
 
   // Raw keystrokes (Ctrl+C, Tab, arrows) only make sense through the terminal
   // socket; the paste path cannot carry them.
@@ -176,20 +241,40 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
   // Attachments: the file is uploaded when you add it, and the message carries
   // the path it was saved to. Nothing binary travels through the tmux pane.
   const addFiles = useCallback(async (files: File[]) => {
-    const usable = files.filter(f => f && f.size > 0);
-    if (!usable.length) return;
-    setUploading(true);
-    for (const file of usable) {
-      try {
-        const saved = await api.uploadAttachment(sessionId, file);
-        setAttachments(prev => [...prev, saved]);
-      } catch (err) {
-        showToast(`Could not attach ${file.name}: ${err instanceof Error ? err.message : String(err)}`, 'error');
-      }
+    if (sendingRef.current || uploadingRef.current) return;
+    const remaining = Math.max(0, MAX_DRAFT_ATTACHMENTS - draftRef.current.attachments.length);
+    const candidates = files.filter(f => f && f.size > 0);
+    const usable = candidates.slice(0, remaining);
+    if (candidates.length > remaining) {
+      showToast(`A draft can contain up to ${MAX_DRAFT_ATTACHMENTS} attachments. Extra files were not uploaded.`, 'error');
     }
-    setUploading(false);
-    textareaRef.current?.focus();
-  }, [sessionId, showToast]);
+    if (!usable.length) return;
+    uploadingRef.current = true;
+    setUploading(true);
+    try {
+      for (const file of usable) {
+        try {
+          const saved = await api.uploadAttachment(sessionId, file);
+          // updateDraft is bound to this render's sessionId, so a late upload
+          // remains with its original session even after a rapid panel switch.
+          const next = updateDraft(current => ({
+            text: current.text,
+            attachments: [...current.attachments, saved],
+            voiceBinding: current.voiceBinding,
+          }));
+          if (!next.attachments.some(attachment => attachment.path === saved.path)) {
+            showToast(`A draft can contain up to ${MAX_DRAFT_ATTACHMENTS} attachments. ${file.name} was uploaded but could not be added to the draft.`, 'error');
+          }
+        } catch (err) {
+          showToast(`Could not attach ${file.name}: ${err instanceof Error ? err.message : String(err)}`, 'error');
+        }
+      }
+    } finally {
+      uploadingRef.current = false;
+      setUploading(false);
+      textareaRef.current?.focus();
+    }
+  }, [draftRef, sessionId, showToast, updateDraft]);
 
   const handlePaste = useCallback((e: React.ClipboardEvent) => {
     const files = Array.from(e.clipboardData?.files || []);
@@ -207,29 +292,54 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
     addFiles(files);
   }, [addFiles]);
 
-  const handleSend = useCallback(() => {
-    const text = value.trim();
-    if (!text && attachments.length === 0) return;
+  const handleSend = useCallback(async () => {
+    if (sendingRef.current || isVoiceActive || uploading) return;
+    const sendingDraft = draftRef.current;
+    const text = sendingDraft.text.trim();
+    if (!text && sendingDraft.attachments.length === 0) return;
     // Each path on its own line, labelled, so the agent knows to open it.
-    const lines = attachments.map(a => `Attached file: ${a.path}`);
-    const message = [text, ...lines].filter(Boolean).join('\n');
-    sendText(message);
-    setValue('');
-    setAttachments([]);
-    if (isListening) clearTranscript();
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
+    const lines = sendingDraft.attachments.map(a => `Attached file: ${a.path}`);
+    const message = [text, ...lines].filter(Boolean).join(sendingDraft.voiceBinding ? ' ' : '\n');
+    let options: SendInputOptions | undefined;
+    if (sendingDraft.voiceBinding) {
+      if (sendingDraft.voiceBinding.sessionId !== sessionId || sendingDraft.voiceBinding.tmuxTarget !== tmuxTarget) {
+        showToast('This dictated draft belongs to a different session target. Clear it and dictate again.', 'error');
+        return;
+      }
+      if (/[\u0000-\u001f\u007f]/.test(message)) {
+        showToast('Dictated drafts must be a single line without tabs or control characters. The draft was kept for editing.', 'error');
+        return;
+      }
+      options = { source: 'voice', expectedTmuxTarget: sendingDraft.voiceBinding.tmuxTarget };
     }
-  }, [value, attachments, sendText, isListening, clearTranscript]);
 
-  const composedMessage = useCallback(() => {
-    const text = value.trim();
-    const lines = attachments.map(a => `Attached file: ${a.path}`);
-    return [text, ...lines].filter(Boolean).join('\n');
-  }, [value, attachments]);
+    sendingRef.current = true;
+    setIsSending(true);
+    try {
+      await sendText(message, options);
+      // A response from an older send must not erase edits made after it began
+      // (including edits in a newly mounted view of this same session).
+      if (clearIfUnchanged(sendingDraft.changeId)) {
+        clearVoiceError();
+        if (textareaRef.current) textareaRef.current.style.height = 'auto';
+      }
+    } catch (err) {
+      showToast(`Failed to send: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      sendingRef.current = false;
+      setIsSending(false);
+    }
+  }, [draftRef, sessionId, tmuxTarget, sendText, isVoiceActive, uploading, clearIfUnchanged, clearVoiceError, showToast]);
 
   const handleSchedule = useCallback(async () => {
-    const message = composedMessage();
+    const scheduledDraft = draftRef.current;
+    if (scheduledDraft.voiceBinding) {
+      showToast('Dictated drafts need a live session check when you press Send, so scheduling is unavailable.', 'error');
+      return;
+    }
+    const text = scheduledDraft.text.trim();
+    const lines = scheduledDraft.attachments.map(a => `Attached file: ${a.path}`);
+    const message = [text, ...lines].filter(Boolean).join('\n');
     if (!message) return;
     setScheduleBusy(true);
     try {
@@ -239,8 +349,7 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
       } else {
         await api.scheduleMessage(sessionId, { text: message, afterLimitReset: true });
       }
-      setValue('');
-      setAttachments([]);
+      clearIfUnchanged(scheduledDraft.changeId);
       await refreshScheduled();
       showToast('Message scheduled', 'success');
     } catch (err) {
@@ -248,7 +357,7 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
     } finally {
       setScheduleBusy(false);
     }
-  }, [composedMessage, scheduleMode, scheduleAt, sessionId, refreshScheduled, showToast]);
+  }, [draftRef, scheduleMode, scheduleAt, sessionId, clearIfUnchanged, refreshScheduled, showToast]);
 
   const handleCancelSchedule = useCallback(async (id: number) => {
     try {
@@ -274,40 +383,11 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
   }, [continuationMessage, refreshScheduled, showToast]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      handleSend();
-      return;
+      void handleSend();
     }
-    // Space hold: activate voice when input is empty, not already listening, first press only
-    if (e.key === ' ' && !e.repeat && !isListening && value.trim() === '') {
-      spaceHeldRef.current = true;
-      spaceTimerRef.current = setTimeout(() => {
-        if (spaceHeldRef.current) {
-          setValue(''); // Clear accumulated spaces from the hold
-          toggleVoice();
-          spaceHeldRef.current = false;
-        }
-      }, 2000);
-    }
-  }, [handleSend, isListening, value, toggleVoice]);
-
-  const handleKeyUp = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === ' ') {
-      spaceHeldRef.current = false;
-      if (spaceTimerRef.current) {
-        clearTimeout(spaceTimerRef.current);
-        spaceTimerRef.current = null;
-      }
-    }
-  }, []);
-
-  // Cleanup space timer on unmount
-  useEffect(() => {
-    return () => {
-      if (spaceTimerRef.current) clearTimeout(spaceTimerRef.current);
-    };
-  }, []);
+  }, [handleSend]);
 
   // Quick action handlers
   const handleCtrlC = useCallback(() => sendRaw('\x03'), [sendRaw]);
@@ -316,14 +396,31 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
   const handleUp = useCallback(() => sendRaw('\x1b[A'), [sendRaw]);
   const handleDown = useCallback(() => sendRaw('\x1b[B'), [sendRaw]);
 
-  // Phones: the 16px field is one line wide (~28 characters); the Space hint
-  // would wrap and clip, and the mic button is the discoverable path there.
+  // Keep the phone placeholder short enough to fit on one line.
   const isPhone = useMediaQuery('(max-width: 767px)');
-  const placeholder = isListening
-    ? (isPhone ? 'Listening\u2026' : 'Listening\u2026 say "send message" to send')
-    : mode === 'terminal'
-      ? (isPhone ? 'Type here\u2026' : 'Type or hold Space to dictate\u2026')
-      : (isPhone ? 'Send input\u2026' : 'Send input or hold Space to dictate\u2026');
+  const placeholder = isVoiceActive
+    ? (voiceStatus === 'requesting' ? 'Requesting microphone\u2026' : 'Listening\u2026')
+    : mode === 'terminal' ? 'Type here\u2026' : (isPhone ? 'Send input\u2026' : 'Send input\u2026');
+  const isVoiceCli = cliType === 'claude' || cliType === 'codex';
+  const voiceUnavailableReason = !tmuxTarget
+    ? 'Voice input needs a live Claude or Codex terminal target.'
+    : !isSecureContext
+      ? 'Voice input requires HTTPS (or localhost) so the browser can use the microphone.'
+      : !isVoiceSupported
+        ? 'Voice input is not available in this browser. Try a browser with Web Speech recognition support.'
+        : null;
+  const voiceStatusMessage = voiceError
+    ?? (voiceStatus === 'requesting'
+      ? 'Requesting microphone access\u2026'
+      : voiceStatus === 'listening'
+        ? 'Listening. Tap Stop, then review the draft and press Send.'
+        : voiceUnavailableReason);
+  const micLabel = voiceStatus === 'requesting'
+    ? 'Cancel voice input request'
+    : isListening ? 'Stop voice input' : 'Start voice input';
+  const voiceDraftHasControlInput = !!voiceBinding && /[\u0000-\u001f\u007f]/.test(value);
+  const voiceDraftDestinationChanged = !!voiceBinding
+    && (voiceBinding.sessionId !== sessionId || voiceBinding.tmuxTarget !== tmuxTarget);
 
   return (
     <>
@@ -338,10 +435,16 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
             {scheduleMode === 'at' && (
               <input type="datetime-local" value={scheduleAt} onChange={e => setScheduleAt(e.target.value)} aria-label="Scheduled date and time" />
             )}
-            <button type="button" onClick={handleSchedule} disabled={scheduleBusy || (!value.trim() && attachments.length === 0)}>
+            <button type="button" onClick={handleSchedule} disabled={scheduleBusy || !!voiceBinding || (!value.trim() && attachments.length === 0)}>
               Schedule current message
             </button>
           </div>
+
+          {voiceBinding && (
+            <p className="voice-schedule-note" role="status">
+              Dictated drafts need a live session check when you press Send, so scheduling is unavailable.
+            </p>
+          )}
 
           {cliType === 'claude' && (
             <div className="schedule-auto">
@@ -375,14 +478,28 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
         </div>
       )}
       <div className="input-bar-quick" role="group" aria-label="Quick keys">
-        <button type="button" onClick={handleCtrlC} title="Send Ctrl+C (interrupt)" aria-label="Send Ctrl+C (interrupt)">Ctrl+C</button>
-        <button type="button" onClick={handleCtrlB} title="Send Ctrl+B (tmux prefix)" aria-label="Send Ctrl+B (tmux prefix)">Ctrl+B</button>
-        <button type="button" onClick={handleTab} title="Send Tab" aria-label="Send Tab">Tab</button>
-        <button type="button" onClick={handleUp} title="Send Arrow Up" aria-label="Send Arrow Up">{'\u2191'}</button>
-        <button type="button" onClick={handleDown} title="Send Arrow Down" aria-label="Send Arrow Down">{'\u2193'}</button>
+        <button type="button" onClick={handleCtrlC} disabled={isVoiceActive || isSending} title="Send Ctrl+C (interrupt)" aria-label="Send Ctrl+C (interrupt)">Ctrl+C</button>
+        <button type="button" onClick={handleCtrlB} disabled={isVoiceActive || isSending} title="Send Ctrl+B (tmux prefix)" aria-label="Send Ctrl+B (tmux prefix)">Ctrl+B</button>
+        <button type="button" onClick={handleTab} disabled={isVoiceActive || isSending} title="Send Tab" aria-label="Send Tab">Tab</button>
+        <button type="button" onClick={handleUp} disabled={isVoiceActive || isSending} title="Send Arrow Up" aria-label="Send Arrow Up">{'\u2191'}</button>
+        <button type="button" onClick={handleDown} disabled={isVoiceActive || isSending} title="Send Arrow Down" aria-label="Send Arrow Down">{'\u2193'}</button>
       </div>
-      {isListening && interimText && (
+      {isVoiceActive && interimText && (
         <div className="voice-interim" aria-live="polite">{interimText}</div>
+      )}
+      {voiceBinding && !isVoiceActive && !voiceError && (
+        <div className="voice-status voice-draft-status" role="status">
+          {voiceDraftDestinationChanged
+            ? 'This dictated draft belongs to a different session target. Clear it and dictate again.'
+            : voiceDraftHasControlInput
+            ? 'Dictated drafts must be a single line without tabs or control characters. Edit the draft before sending.'
+            : 'Dictated draft: review it, then press Send. Scheduling is unavailable because delivery checks the live session.'}
+        </div>
+      )}
+      {isVoiceCli && voiceStatusMessage && (
+        <div id={`voice-status-${sessionId}`} className={`voice-status voice-status-${voiceStatus}`} role={voiceError ? 'alert' : 'status'}>
+          {voiceStatusMessage}
+        </div>
       )}
       {(attachments.length > 0 || uploading) && (
         <div className="input-bar-attachments" aria-label="Attached files">
@@ -391,7 +508,12 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
               {a.name.replace(/^\d+-/, '')}
               <button
                 type="button"
-                onClick={() => setAttachments(prev => prev.filter(x => x.path !== a.path))}
+                disabled={isSending}
+                onClick={() => updateDraft(current => ({
+                  text: current.text,
+                  attachments: current.attachments.filter(x => x.path !== a.path),
+                  voiceBinding: current.voiceBinding,
+                }))}
                 aria-label={`Remove ${a.name}`}
               >
                 {'×'}
@@ -417,6 +539,7 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
         <button
           type="button"
           className="input-bar-attach"
+          disabled={isSending}
           onClick={() => fileInputRef.current?.click()}
           title="Attach an image or file — the agent opens it from disk"
           aria-label="Attach a file"
@@ -426,8 +549,9 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
         <button
           type="button"
           className={`input-bar-schedule${scheduleOpen ? ' active' : ''}`}
+          disabled={isSending || !!voiceBinding}
           onClick={toggleSchedule}
-          title="Schedule this message or configure automatic continuation"
+          title={voiceBinding ? 'Dictated drafts need a live session check when you press Send, so scheduling is unavailable' : 'Schedule this message or configure automatic continuation'}
           aria-label="Schedule a message"
           aria-expanded={scheduleOpen}
         >
@@ -438,27 +562,35 @@ export function InputBar({ sessionId, mode, terminalWs, onSendMessage, cliType, 
           className="input-bar-textarea"
           rows={1}
           value={value}
+          maxLength={MAX_DRAFT_TEXT_LENGTH}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
-          onKeyUp={handleKeyUp}
           onPaste={handlePaste}
           placeholder={placeholder}
           aria-label="Message to session"
+          disabled={isSending}
         />
-        {isSupported && (
+        {isVoiceCli && (
           <button
             type="button"
-            className={`input-bar-mic${isListening ? ' listening' : ''}`}
-            onClick={toggleVoice}
-            title={isListening ? 'Stop voice input' : 'Start voice input (or hold Space)'}
-            aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
-            aria-pressed={isListening}
+            className={`input-bar-mic ${voiceStatus}`}
+            onClick={handleToggleVoice}
+            disabled={isSending || (!isVoiceActive && !!voiceUnavailableReason)}
+            title={voiceUnavailableReason ?? micLabel}
+            aria-label={micLabel}
+            aria-describedby={voiceStatusMessage ? `voice-status-${sessionId}` : undefined}
+            aria-pressed={isVoiceActive}
           >
-            {isListening ? <StopIcon /> : <MicIcon />}
+            {isVoiceActive ? <StopIcon /> : <MicIcon />}
           </button>
         )}
-        <button type="button" className="input-bar-send" onClick={handleSend}>
-          Send
+        <button
+          type="button"
+          className="input-bar-send"
+          onClick={() => { void handleSend(); }}
+          disabled={isSending || isVoiceActive || uploading || (!value.trim() && attachments.length === 0)}
+        >
+          {isSending ? 'Sending\u2026' : 'Send'}
         </button>
       </div>
     </>

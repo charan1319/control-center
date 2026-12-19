@@ -1,0 +1,26 @@
+.checkpoint-overlay { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 12px; background: rgb(0 0 0 / 60%); }
+.checkpoint-panel { width: min(850px, 96vw); max-height: 90dvh; display: flex; flex-direction: column; background: var(--ctp-mantle); color: var(--ctp-text); border: 1px solid var(--ctp-surface1); border-radius: 12px; overflow: hidden; }
+.checkpoint-header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--ctp-surface1); }
+.checkpoint-header h2 { font-size: 17px; margin: 0; flex: 1; overflow-wrap: anywhere; }
+.checkpoint-body { overflow-y: auto; padding: 16px; font-size: 13px; }
+.checkpoint-body h3 { font-size: 14px; margin: 16px 0 6px; }
+.checkpoint-body ul { padding-left: 18px; }
+.checkpoint-body li { margin: 8px 0; overflow-wrap: anywhere; }
+.checkpoint-body li > span { display: block; color: var(--ctp-subtext0); margin-top: 3px; }
+.checkpoint-panel button { min-height: 36px; padding: 6px 10px; border: 1px solid var(--ctp-surface2); border-radius: 6px; background: var(--ctp-surface0); color: var(--ctp-text); cursor: pointer; }
+.checkpoint-panel button:disabled { opacity: .55; cursor: default; }
+.checkpoint-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.checkpoint-time { color: var(--ctp-subtext0); font-size: 12px; }
+.checkpoint-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.checkpoint-error { color: var(--ctp-red); }
+.checkpoint-form label { display: block; margin: 12px 0; }
+.checkpoint-form input, .checkpoint-form textarea, .checkpoint-handoff textarea { display: block; box-sizing: border-box; width: 100%; margin-top: 6px; border: 1px solid var(--ctp-surface2); border-radius: 6px; padding: 8px; background: var(--ctp-base); color: var(--ctp-text); font: inherit; }
+.checkpoint-form textarea, .checkpoint-handoff textarea { resize: vertical; }
+.checkpoint-form fieldset { border: 1px solid var(--ctp-surface1); border-radius: 6px; margin: 12px 0; }
+.checkpoint-document-edit { border-bottom: 1px solid var(--ctp-surface1); padding-bottom: 10px; margin-bottom: 10px; }
+.checkpoint-path { display: block; color: var(--ctp-subtext0); overflow-wrap: anywhere; margin-top: 4px; }
+.checkpoint-usage small { display: block; color: var(--ctp-subtext0); margin: 5px 0; }
+.checkpoint-session { text-align: left; }
+.checkpoint-handoff { border-top: 1px solid var(--ctp-surface1); margin-top: 16px; }
+.checkpoint-handoff .checkpoint-actions { margin-top: 10px; }
+@media (max-width: 767px) { .checkpoint-panel button { min-height: 44px; } .checkpoint-body { padding: 12px; } }
