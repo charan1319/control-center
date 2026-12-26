@@ -167,6 +167,12 @@ const config = {
   })(),
   limitsClaudeProbeModel: process.env.CC_LIMITS_CLAUDE_PROBE_MODEL || 'haiku',
   limitsCodexAppServer: process.env.CC_LIMITS_CODEX_APP_SERVER !== 'false',
+  // Gemini quota for a personal Google account is read with the Antigravity
+  // CLI's own `agy usage --json` (CC_ANTIGRAVITY_BIN), which costs no quota.
+  // It follows CC_ANTIGRAVITY_ENABLED unless set either way here.
+  limitsGemini: process.env.CC_LIMITS_GEMINI === 'true' ? true
+    : process.env.CC_LIMITS_GEMINI === 'false' ? false
+      : process.env.CC_ANTIGRAVITY_ENABLED === 'true',
   limitsHistoryDays: (() => {
     const n = parseInt(process.env.CC_LIMITS_HISTORY_DAYS || '30', 10);
     return Number.isInteger(n) && n >= 1 && n <= 365 ? n : 30;

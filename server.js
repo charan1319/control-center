@@ -923,13 +923,15 @@ export async function buildServer(opts = {}) {
       claudeProbeModel: config.limitsClaudeProbeModel,
       claudeBin: config.claudeBin,
       codexBin: config.codexBin,
+      geminiUsage: config.limitsGemini,
+      agyBin: config.antigravityBin,
     },
     log: fastify.log,
     // An empty folder of its own, outside every project: a `claude -p` run
     // loads the CLAUDE.md, hooks and MCP servers of wherever it starts and of
     // the folders above it, and this checkout is one of those. Under the home
     // directory rather than the shared temp folder, because whatever sits in
-    // the starting folder gets run.
+    // the starting folder gets run. `agy usage` starts there too.
     probeCwd: join(homedir(), '.cache', 'control-center', 'limits-probe'),
     clientVersion: LOCAL_VERSION,
     readCodexRolloutImpl: () => limits.readCodexLimits(),

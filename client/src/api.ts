@@ -1,7 +1,7 @@
 import type {
   Session, SessionEvent, TranscriptEntry, ContextUsage, FileEdit, FileInfo, RunningSubagent,
   Todo, PulseDocument, ProjectPreset, SessionTemplate,
-  ServerInfo, VersionInfo, Stats, PlanLimits, LimitSnapshot, LimitHistory, LimitCheckResult,
+  ServerInfo, VersionInfo, Stats, PlanLimits, LimitSnapshot, LimitHistory, LimitCheckResult, LimitProvider,
   Pulse, PulseEntry, TeamTemplate, TeamInstance,
   SessionUsage, UsageSummary, ScheduledMessage,
 } from './types';
@@ -172,7 +172,7 @@ export const api = {
   getLimitSnapshot: () => fetchJson<LimitSnapshot>('/api/limits/snapshot'),
   getLimitHistory: (hours = 168) => fetchJson<LimitHistory>(`/api/limits/history?hours=${hours}`),
   // A Claude check runs the CLI, which can take most of a minute.
-  checkLimits: (provider: 'claude' | 'codex') => post<LimitCheckResult>('/api/limits/check', { provider }, 120_000),
+  checkLimits: (provider: LimitProvider) => post<LimitCheckResult>('/api/limits/check', { provider }, 120_000),
   triggerUpdate: () => post<{ status: string }>('/api/update'),
 
   // Cost / token usage

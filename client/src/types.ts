@@ -305,9 +305,12 @@ export interface PlanLimits {
 
 // ─── Plan limits, as kept by the server (limits-collector.js) ───
 
-// Where a reading came from. All but the last are the CLIs' own reports; the
-// last is what the header's on-demand reader fetched.
-export type LimitSource = 'statusline' | 'headless' | 'app-server' | 'rollout' | 'usage-endpoint';
+// Where a reading came from. All but 'usage-endpoint' are the CLIs' own
+// reports; that one is what the header's on-demand reader fetched.
+export type LimitSource = 'statusline' | 'headless' | 'app-server' | 'rollout' | 'usage-endpoint' | 'agy-usage';
+
+// Gemini is the Google account's quota as Antigravity CLI reports it.
+export type LimitProvider = 'claude' | 'codex' | 'gemini';
 
 export interface LimitWindowReading {
   key: string;
@@ -347,19 +350,26 @@ export interface LimitProviderSnapshot {
 
 export interface LimitSnapshot {
   generatedAt: string;
-  providers: { claude: LimitProviderSnapshot; codex: LimitProviderSnapshot };
-  settings: { checkMinutes: number; claudeProbe: boolean; claudeStaleMinutes: number; codexAppServer: boolean };
+  providers: Record<LimitProvider, LimitProviderSnapshot>;
+  settings: {
+    checkMinutes: number;
+    claudeProbe: boolean;
+    claudeStaleMinutes: number;
+    codexAppServer: boolean;
+    // Whether the server reads Gemini quota at all (Antigravity CLI set up).
+    geminiUsage: boolean;
+  };
 }
 
 export interface LimitHistoryPoint { t: string; percent: number; resetsAt: string | null }
 
 export interface LimitHistory {
   hours: number;
-  providers: Record<'claude' | 'codex', Record<string, LimitHistoryPoint[]>>;
+  providers: Record<LimitProvider, Record<string, LimitHistoryPoint[]>>;
 }
 
 export interface LimitCheckResult {
-  results: Partial<Record<'claude' | 'codex', { ok: boolean; skipped?: string; error?: string }>>;
+  results: Partial<Record<LimitProvider, { ok: boolean; skipped?: string; error?: string }>>;
   snapshot: LimitSnapshot;
 }
 
