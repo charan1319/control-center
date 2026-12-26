@@ -4,7 +4,7 @@ import { useNow } from '../hooks/useNow';
 import { resetsIn } from '../hooks/useLimits';
 import { useToast } from './Toast';
 import type {
-  LimitHistory, LimitHistoryPoint, LimitProviderSnapshot, LimitSnapshot, LimitSource, LimitWindowReading,
+  LimitHistory, LimitHistoryPoint, LimitProvider, LimitProviderSnapshot, LimitSnapshot, LimitSource, LimitWindowReading,
 } from '../types';
 // The bar and its severity colours are the header's.
 import './LimitsMenu.css';
@@ -14,12 +14,21 @@ interface LimitsViewProps {
   onClose: () => void;
 }
 
-type Provider = 'claude' | 'codex';
+type Provider = LimitProvider;
 
+// Gemini is the Google account's quota, read through Antigravity CLI. Its card
+// is only shown on a server that reads it (see the render below).
 const PROVIDERS: Array<{ id: Provider; name: string }> = [
   { id: 'claude', name: 'Claude Code' },
   { id: 'codex', name: 'Codex' },
+  { id: 'gemini', name: 'Gemini' },
 ];
+
+const CHECK_HINT: Record<Provider, string> = {
+  claude: 'Runs one tiny claude -p request, which counts against your plan',
+  codex: 'Asks codex app-server; uses none of your plan',
+  gemini: 'Asks agy usage (Antigravity CLI); uses none of your quota',
+};
 
 const SOURCE_LABEL: Record<LimitSource, string> = {
   statusline: 'Claude Code status line',
@@ -27,6 +36,7 @@ const SOURCE_LABEL: Record<LimitSource, string> = {
   'app-server': 'codex app-server',
   rollout: 'Codex session file',
   'usage-endpoint': 'usage endpoint (header reader)',
+  'agy-usage': 'agy usage (Antigravity CLI)',
 };
 
 function ago(iso: string | null, now: number): string {
@@ -160,6 +170,14 @@ function providerNotes(id: Provider, data: LimitProviderSnapshot, now: number): 
     }
     if (data.check.error) notes.push(`Headless check: ${data.check.error}`);
     else if (!data.check.enabled) notes.push('Scheduled Claude checks are off, so readings arrive only while Claude Code runs on this machine.');
+  } else if (id === 'gemini') {
+    if (data.check.error) {
+      notes.push(data.windows.length > 0
+        ? `Last check failed (${data.check.error}). These numbers are from the check before it.`
+        : `Gemini: ${data.check.error}`);
+    } else if (data.windows.length === 0) {
+      notes.push('Gemini quota is read from the Antigravity CLI signed in on this server. The first check runs shortly after the server starts.');
+    }
   } else {
     if (data.check.error) {
       notes.push(data.windows.length > 0 && data.check.via === 'rollout'
@@ -197,9 +215,7 @@ function ProviderCard({
           className="lv-check-btn"
           onClick={() => onCheck(id)}
           disabled={checking}
-          title={id === 'claude'
-            ? 'Runs one tiny claude -p request, which counts against your plan'
-            : 'Asks codex app-server; uses none of your plan'}
+          title={CHECK_HINT[id]}
         >
           {checking ? 'Checking…' : 'Check now'}
         </button>
@@ -245,7 +261,7 @@ function ProviderCard({
   );
 }
 
-// The kept plan limits for both CLIs: each window with when it was read and
+// The kept plan limits for each CLI: each window with when it was read and
 // from what, how it compares with an even pace, and when it resets. The header
 // answers "how much is left?"; this is for "can I trust that number, and will
 // it last?".
@@ -286,7 +302,7 @@ export function LimitsView({ onClose }: LimitsViewProps) {
       if (!mounted.current) return;
       setSnapshot(next);
       const result = results[provider];
-      const name = provider === 'claude' ? 'Claude' : 'Codex';
+      const name = provider === 'claude' ? 'Claude' : provider === 'codex' ? 'Codex' : 'Gemini';
       if (result?.ok) showToast(`${name} limits updated`, 'success');
       else showToast(`${name}: ${result?.skipped || result?.error || 'no reading'}`, result?.skipped ? 'info' : 'error');
       api.getLimitHistory(168).then(hist => { if (mounted.current) setHistory(hist); }).catch(() => {});
@@ -299,13 +315,23 @@ export function LimitsView({ onClose }: LimitsViewProps) {
 
   const schedule = useMemo(() => {
     if (!snapshot) return '';
-    const { checkMinutes, claudeProbe, claudeStaleMinutes } = snapshot.settings;
+    const { checkMinutes, claudeProbe, claudeStaleMinutes, geminiUsage } = snapshot.settings;
     if (checkMinutes <= 0) return 'Scheduled checks are off (CC_LIMITS_CHECK_MINUTES=0).';
     const claude = claudeProbe
       ? `A Claude check sends one tiny request, and only when no reading is newer than ${claudeStaleMinutes} min.`
       : 'Claude is never checked by request (CC_LIMITS_CLAUDE_PROBE=false).';
-    return `Checked every ${checkMinutes} min. A Codex check uses none of your plan. ${claude}`;
+    const free = geminiUsage ? 'Codex and Gemini checks use none of your plan.' : 'A Codex check uses none of your plan.';
+    return `Checked every ${checkMinutes} min. ${free} ${claude}`;
   }, [snapshot]);
+
+  // Gemini has a card only where the server reads it, or still holds a reading
+  // from when it did: most servers have no Antigravity CLI, and an empty card
+  // would be a standing question. The first test also covers a server that has
+  // not been restarted since this client was built and sends no Gemini at all.
+  const shown = PROVIDERS.filter(({ id }) => {
+    const data = snapshot?.providers[id];
+    return !!data && (id !== 'gemini' || snapshot?.settings.geminiUsage === true || data.windows.length > 0);
+  });
 
   return (
     <div className="usage-view limits-view">
@@ -324,7 +350,7 @@ export function LimitsView({ onClose }: LimitsViewProps) {
         <div className="lv-body">
           {failed && <div className="lv-note" role="status">Could not refresh: {failed}</div>}
           <div className="lv-cards">
-            {PROVIDERS.map(({ id, name }) => (
+            {shown.map(({ id, name }) => (
               <ProviderCard
                 key={id}
                 id={id}
