@@ -7,8 +7,8 @@
 // anything else that wants the numbers with no browser open, such as a phone
 // widget reading /api/limits/snapshot.
 //
-// The readings this module goes and gets come only from what the two CLIs
-// report about themselves, through their own sign-in:
+// The readings this module goes and gets come only from what the CLIs report
+// about themselves, through their own sign-in:
 //
 //   Claude Code  the `rate_limits` block it hands a status line script
 //                (documented; both windows; arrives after every reply in any
@@ -18,6 +18,11 @@
 //                the CLI version).
 //   Codex        `account/rateLimits/read` on `codex app-server` (the CLI's own
 //                JSON-RPC interface), falling back to the newest rollout.
+//   Gemini       `agy usage --json`, the Antigravity CLI's own quota command.
+//                A personal Google account (Free, AI Plus, Pro, Ultra) has run
+//                through Antigravity CLI since Gemini CLI stopped serving it in
+//                June 2026, so that is where its Gemini quota is reported.
+//                Off unless Antigravity is set up for this server.
 //
 // It never opens a credentials file and never calls a usage endpoint itself.
 // What the dashboard's older on-demand reader (limits.js) has already fetched
@@ -32,8 +37,8 @@ import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { windowLabel } from './limits.js';
 
-export const SOURCES = ['statusline', 'headless', 'app-server', 'rollout', 'usage-endpoint'];
-const PROVIDERS = ['claude', 'codex'];
+export const SOURCES = ['statusline', 'headless', 'app-server', 'rollout', 'usage-endpoint', 'agy-usage'];
+const PROVIDERS = ['claude', 'codex', 'gemini'];
 const KNOWN_WINDOWS = { five_hour: 300, seven_day: 10080 };
 const HOUR_MS = 3_600_000;
 
@@ -242,6 +247,119 @@ export function parseCodexAppServerResult(result) {
   // so this reads the forms seen there and otherwise reports nothing.
   const resetCredits = resetCreditsFrom(result.rateLimitResetCredits ?? main.rateLimitResetCredits);
   return { readings, plan: plan ? plan.slice(0, 40) : null, credits, resetCredits };
+}
+
+// ─── Gemini: `agy usage --json` ───
+// Antigravity CLI documents the command ("Show your model quota without
+// starting the TUI. Add --json ... for scripts") but not what the JSON looks
+// like. The shape read here is the one third-party tools parse today:
+//
+//   { status: "SUCCESS", response: "<the same rows as text>",
+//     command: { data: { groups: [ { name: "Gemini Models", buckets: [
+//       { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly",
+//         remaining_fraction: 0.99, reset_time: "2026-12-14T05:43:25Z" },
+//       { id: "gemini-5h", window: "5h", ... } ] },
+//       { name: "Claude and GPT models", buckets: [ ... ] } ] } } }
+//
+// Quota is per model group. A Free or AI Plus account has a weekly window only;
+// Pro and Ultra add a five-hour one. The numbers are what is *left*, as a
+// fraction, so they are turned round to match every other window here. Anything
+// that does not carry a number is left out rather than guessed at.
+
+const AGY_MAIN_BUCKETS = ['gemini-weekly', 'gemini-5h'];
+
+// What agy says when it has no numbers, turned into what to do about it. The
+// same sentences arrive on stderr with a failing exit code or inside the JSON,
+// depending on the version.
+function agyFailure(said, fallback) {
+  const text = typeof said === 'string' ? said : '';
+  if (/api[\s_-]?key/i.test(text)) {
+    return { apiKey: true, error: 'agy is signed in with a Gemini API key, which has no account quota to read' };
+  }
+  if (/unknown (sub)?command|unknown flag|unknown shorthand|unrecognized/i.test(text)) {
+    return { unsupported: true, error: 'this Antigravity CLI has no `agy usage --json` (added in 1.5.22); run `agy update` on the server' };
+  }
+  if (/authentication required|unauthenticated|not (signed|logged)[\s-]?in|(signed|logged) out|to (log|sign) in|please (log|sign) in/i.test(text)) {
+    return { signedOut: true, error: 'Antigravity CLI is not signed in on this server (run `agy login` there)' };
+  }
+  return { error: shortError(text, fallback) };
+}
+
+// How long a bucket's window is: from `window` ("weekly", "5h") where it says,
+// else from the id ("gemini-weekly") or the label ("Five Hour Limit Remaining").
+function agyWindowMinutes(bucket) {
+  for (const value of [bucket.window, bucket.id, bucket.name]) {
+    if (typeof value !== 'string') continue;
+    const text = value.trim().toLowerCase();
+    const stated = /^(\d{1,4})\s*(m|min|h|d)$/.exec(text);
+    if (stated) return Number(stated[1]) * (stated[2] === 'h' ? 60 : stated[2] === 'd' ? 1440 : 1);
+    if (/\b(weekly|week|seven[\s_-]?day)\b/.test(text)) return 10080;
+    if (/\b(5[\s_-]?h(ou)?r?|five[\s_-]?hour)\b/.test(text)) return 300;
+    if (/\b(daily|day)\b/.test(text)) return 1440;
+  }
+  return null;
+}
+
+// A reset that is not ahead of the reading says nothing about when the window
+// comes back: an unused window is stamped with the epoch. Dropped, not shown.
+function agyReset(value, nowMs) {
+  const iso = toIso(value);
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return ms > nowMs && ms - nowMs <= 35 * 24 * HOUR_MS ? iso : null;
+}
+
+function agyGroupScope(name) {
+  return cleanScope(typeof name === 'string' ? name.replace(/\s+models?$/i, '') : null);
+}
+
+export function parseAgyUsage(raw, { now = Date.now() } = {}) {
+  const empty = error => ({ readings: [], error });
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return empty('agy usage printed something other than a JSON object');
+  const said = [raw.error, raw.message, raw.response].find(value => typeof value === 'string' && value.trim());
+  if (typeof raw.status === 'string' && raw.status.toUpperCase() !== 'SUCCESS') {
+    return empty(agyFailure(said, `agy usage ended with status ${raw.status.slice(0, 32)}`).error);
+  }
+  if (typeof raw.error === 'string' && raw.error.trim()) return empty(agyFailure(raw.error, 'agy usage reported an error').error);
+
+  const data = [raw.command?.data, raw.data, raw].find(value => value && typeof value === 'object' && !Array.isArray(value)) || {};
+  const groups = (Array.isArray(data.groups) ? data.groups : []).filter(group => group && typeof group === 'object');
+  if (groups.length === 0) {
+    // What agy says instead of numbers: an API key or a Cloud account has no
+    // account quota, and the reason is worth more than "nothing found".
+    const why = [data.description, said].find(value => typeof value === 'string' && value.trim());
+    return empty(agyFailure(why, 'agy usage answered without any quota group').error);
+  }
+
+  const bucketsOf = group => (Array.isArray(group.buckets) ? group.buckets : []).filter(bucket => bucket && typeof bucket === 'object');
+  // The account's shared Gemini quota is the one without a scope: the group
+  // holding the shared buckets, or failing that the only group named Gemini.
+  // Every other group (third-party models, a model with a pool of its own)
+  // keeps its name as scope, so it can never overwrite the shared windows.
+  const named = groups.filter(group => typeof group.name === 'string' && /gemini/i.test(group.name));
+  const main = groups.find(group => bucketsOf(group).some(bucket => AGY_MAIN_BUCKETS.includes(bucket.id)))
+    || (named.length === 1 ? named[0] : null);
+
+  const readings = [];
+  const nowMs = now instanceof Date ? now.getTime() : Number(now);
+  for (const group of groups) {
+    const scope = group === main ? null : agyGroupScope(group.name) || 'other models';
+    for (const bucket of bucketsOf(group)) {
+      // A switched-off bucket (the five-hour one once the week is spent) still
+      // reads as full; it is not a window to show.
+      if (bucket.disabled === true) continue;
+      const left = [bucket.remaining_fraction, bucket.remainingFraction].find(finite);
+      if (!finite(left) || left < 0 || left > 1.0001) continue;
+      const minutes = agyWindowMinutes(bucket);
+      const fallbackKey = typeof bucket.id === 'string' && /^[a-z0-9_-]{1,40}$/i.test(bucket.id)
+        ? bucket.id.toLowerCase().replace(/-/g, '_') : null;
+      const item = reading('gemini', windowKeyForMinutes(minutes) || fallbackKey, (1 - Math.min(left, 1)) * 100,
+        agyReset(bucket.reset_time ?? bucket.resetTime, nowMs), minutes, scope);
+      if (item && !readings.some(existing => existing.key === item.key)) readings.push(item);
+    }
+  }
+  if (readings.length === 0) return empty('agy usage listed its model groups without any quota number');
+  return { readings, error: null };
 }
 
 // ─── the shape limits.js already produces ───
@@ -527,6 +645,64 @@ export function readCodexAppServer({ bin = 'codex', timeoutMs = 20_000, spawnImp
   });
 }
 
+// Ask the Antigravity CLI for the signed-in account's quota. `agy usage` starts
+// no conversation and sends nothing to a model, so this costs no quota.
+// Resolves, never rejects.
+//
+// Deliberately not `agy -p "/usage"`, which older CLIs offer instead: a CLI
+// that did not expand the slash command would send it to a model as a prompt,
+// on every check. An agy without the subcommand is asked to update instead.
+export function readAgyUsage({ bin = 'agy', cwd, timeoutMs = 30_000, spawnImpl = spawn } = {}) {
+  return new Promise(resolve => {
+    let done = false;
+    let child;
+    let stdout = '';
+    let stderr = '';
+    const finish = value => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (child) stopChild(child);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: 'agy usage did not answer in time' }), timeoutMs);
+    timer.unref?.();
+    const notFound = `${bin} was not found on the server's PATH (set CC_ANTIGRAVITY_BIN to its full path)`;
+
+    try {
+      if (cwd) mkdirSync(cwd, { recursive: true });
+      // No stdin at all: a CLI with nothing to read cannot sit waiting on a prompt.
+      child = spawnImpl(bin, ['usage', '--json'], { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() });
+    } catch (err) {
+      finish({ ok: false, missing: err?.code === 'ENOENT', error: err?.code === 'ENOENT' ? notFound : shortError(err?.message, 'could not start agy') });
+      return;
+    }
+    child.on('error', err => finish({
+      ok: false,
+      missing: err?.code === 'ENOENT',
+      error: err?.code === 'ENOENT' ? notFound : shortError(err?.message, 'could not start agy'),
+    }));
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => { if (stdout.length < 2_000_000) stdout += chunk; });
+    child.stderr.on('data', chunk => { if (stderr.length < 8_000) stderr += chunk; });
+
+    child.on('close', code => {
+      // The answer is one JSON object, on one line or pretty-printed; a notice
+      // printed before it must not hide it.
+      const text = stdout.trim();
+      for (const candidate of [text, text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)]) {
+        if (!candidate.startsWith('{')) continue;
+        try {
+          const result = JSON.parse(candidate);
+          if (result && typeof result === 'object' && !Array.isArray(result)) return finish({ ok: true, result });
+        } catch { /* try the next reading of it */ }
+      }
+      finish({ ok: false, ...agyFailure(`${stderr}\n${stdout}`, `agy usage exited (${code ?? 'signal'}) without an answer`) });
+    });
+  });
+}
+
 const PROBE_PROMPT = 'Reply with the single word OK.';
 
 // The smallest request Claude Code can make: no tools, no MCP servers, a
@@ -631,6 +807,10 @@ export function normalizeLimitSettings(raw = {}) {
     claudeProbeModel: typeof raw.claudeProbeModel === 'string' && /^[\w.[\]-]{1,80}$/.test(raw.claudeProbeModel) ? raw.claudeProbeModel : 'haiku',
     claudeBin: typeof raw.claudeBin === 'string' && raw.claudeBin ? raw.claudeBin : 'claude',
     codexBin: typeof raw.codexBin === 'string' && raw.codexBin ? raw.codexBin : 'codex',
+    // Off unless asked for: most servers have no Antigravity CLI, and a check
+    // that can only fail would put a permanent error on the Limits view.
+    geminiUsage: raw.geminiUsage === true,
+    agyBin: typeof raw.agyBin === 'string' && raw.agyBin ? raw.agyBin : 'agy',
   };
 }
 
@@ -667,6 +847,7 @@ export class LimitsCollector {
     readCodexAppServerImpl = readCodexAppServer,
     readCodexRolloutImpl = null,
     runClaudeProbeImpl = runClaudeProbe,
+    readAgyUsageImpl = readAgyUsage,
   } = {}) {
     if (!(store instanceof LimitReadingStore)) throw new TypeError('LimitsCollector requires a LimitReadingStore');
     this.store = store;
@@ -678,9 +859,10 @@ export class LimitsCollector {
     this.readCodexAppServerImpl = readCodexAppServerImpl;
     this.readCodexRolloutImpl = readCodexRolloutImpl;
     this.runClaudeProbeImpl = runClaudeProbeImpl;
+    this.readAgyUsageImpl = readAgyUsageImpl;
     this.statuslineSeen = new Map();
     this.statuslineNoted = null;
-    this.running = { claude: null, codex: null };
+    this.running = { claude: null, codex: null, gemini: null };
     this.timer = null;
     this.firstTimer = null;
   }
@@ -874,9 +1056,37 @@ export class LimitsCollector {
     return this.running.claude;
   }
 
+  // ── Gemini (through Antigravity CLI) ──
+  async checkGemini() {
+    if (this.running.gemini) return this.running.gemini;
+    if (!this.settings.geminiUsage) {
+      return { ok: false, skipped: 'Gemini checks are off (set CC_ANTIGRAVITY_ENABLED=true, or CC_LIMITS_GEMINI=true)' };
+    }
+    this.running.gemini = (async () => {
+      const attemptAt = this.nowIso();
+      const answer = await this.readAgyUsageImpl({ bin: this.settings.agyBin, cwd: this.probeCwd || undefined });
+      let error = answer?.error || 'agy usage gave no answer';
+      if (answer?.ok) {
+        const parsed = parseAgyUsage(answer.result, { now: this.nowMs() });
+        if (parsed.readings.length > 0) {
+          this.store.record(parsed.readings, { source: 'agy-usage' });
+          this.patchState('gemini.check', { lastAttemptAt: attemptAt, lastOkAt: this.nowIso(), via: 'agy-usage', error: null });
+          return { ok: true, via: 'agy-usage', readings: parsed.readings.length };
+        }
+        error = parsed.error || 'agy usage answered without any quota window';
+      }
+      this.patchState('gemini.check', { lastAttemptAt: attemptAt, error });
+      return { ok: false, error };
+    })().catch(err => {
+      this.log?.warn?.({ err }, 'Gemini limit check failed');
+      return { ok: false, error: 'Gemini limit check failed' };
+    }).finally(() => { this.running.gemini = null; });
+    return this.running.gemini;
+  }
+
   async tick() {
-    const [codex, claude] = await Promise.all([this.checkCodex(), this.checkClaude()]);
-    return { codex, claude };
+    const [codex, claude, gemini] = await Promise.all([this.checkCodex(), this.checkClaude(), this.checkGemini()]);
+    return { codex, claude, gemini };
   }
 
   start() {
@@ -977,6 +1187,7 @@ export class LimitsCollector {
     const claudeAccount = this.store.getState('claude.account');
     const codexCheck = this.store.getState('codex.check');
     const codexAccount = this.store.getState('codex.account');
+    const geminiCheck = this.store.getState('gemini.check');
     const hold = this.claudeProbeHold();
     return {
       generatedAt: this.nowIso(),
@@ -1015,12 +1226,30 @@ export class LimitsCollector {
             waiting: null,
           },
         },
+        // Always present, so a reader can tell "not set up" (check.enabled is
+        // false and there are no windows) from "set up, nothing read yet".
+        gemini: {
+          ...this.providerSnapshot('gemini'),
+          plan: null,
+          resetCredits: null,
+          credits: null,
+          statusline: null,
+          check: {
+            enabled: this.settings.geminiUsage && this.settings.checkMinutes > 0,
+            lastAttemptAt: geminiCheck.lastAttemptAt || null,
+            lastOkAt: geminiCheck.lastOkAt || null,
+            error: this.settings.geminiUsage ? geminiCheck.error || null : null,
+            via: this.settings.geminiUsage ? 'agy-usage' : null,
+            waiting: null,
+          },
+        },
       },
       settings: {
         checkMinutes: this.settings.checkMinutes,
         claudeProbe: this.settings.claudeProbe,
         claudeStaleMinutes: this.settings.claudeStaleMinutes,
         codexAppServer: this.settings.codexAppServer,
+        geminiUsage: this.settings.geminiUsage,
       },
     };
   }
@@ -1028,7 +1257,7 @@ export class LimitsCollector {
   // Each stored run becomes one point, or two when it lasted: enough to draw
   // the line a window followed without one row per reading.
   history({ hours = 168 } = {}) {
-    const providers = { claude: {}, codex: {} };
+    const providers = { claude: {}, codex: {}, gemini: {} };
     for (const row of this.store.history({ hours })) {
       if (!providers[row.provider]) continue;
       const series = providers[row.provider][row.window_key] ||= [];
@@ -1071,12 +1300,14 @@ export function registerLimitCollectorRoutes(fastify, { collector, rateLimited =
   fastify.post('/api/limits/check', { bodyLimit: 1_024 }, async (request, reply) => {
     const provider = request.body && typeof request.body === 'object' ? request.body.provider : undefined;
     if (provider !== undefined && !PROVIDERS.includes(provider)) {
-      return reply.status(400).send({ error: "provider must be 'claude' or 'codex'" });
+      return reply.status(400).send({ error: "provider must be 'claude', 'codex' or 'gemini'" });
     }
     const results = {};
     const jobs = [];
-    if (provider !== 'claude') jobs.push(collector.checkCodex().then(result => { results.codex = result; }));
-    if (provider !== 'codex') jobs.push(collector.checkClaude({ force: true }).then(result => { results.claude = result; }));
+    const wanted = name => provider === undefined || provider === name;
+    if (wanted('codex')) jobs.push(collector.checkCodex().then(result => { results.codex = result; }));
+    if (wanted('claude')) jobs.push(collector.checkClaude({ force: true }).then(result => { results.claude = result; }));
+    if (wanted('gemini')) jobs.push(collector.checkGemini().then(result => { results.gemini = result; }));
     await Promise.all(jobs);
     return { results, snapshot: collector.snapshot() };
   });

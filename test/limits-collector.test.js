@@ -11,9 +11,11 @@ import {
   claudeProbeArgs,
   labelForWindow,
   paceFor,
+  parseAgyUsage,
   parseClaudeRateLimitEvent,
   parseCodexAppServerResult,
   parseStatuslineRateLimits,
+  readAgyUsage,
   readCodexAppServer,
   readingsFromPlanLimits,
   registerLimitCollectorRoutes,
@@ -21,9 +23,11 @@ import {
 } from '../limits-collector.js';
 
 // None of this has been run against a signed-in account. The payloads below are
-// made up from the shapes the two CLIs document (Claude Code's status line
-// input and `rate_limit_event`; Codex's `account/rateLimits/read`), and the
-// "CLIs" the runners talk to are small scripts written into a temp folder.
+// made up from the shapes the CLIs document (Claude Code's status line input
+// and `rate_limit_event`; Codex's `account/rateLimits/read`) or, for
+// Antigravity's `agy usage --json`, whose JSON is not documented, from the
+// shape third-party tools read. The "CLIs" the runners talk to are small
+// scripts written into a temp folder.
 
 const cleanups = [];
 afterEach(async () => {
@@ -43,7 +47,7 @@ function memoryStore(clock) {
 function collectorWith(overrides = {}) {
   const clock = { ms: T0 };
   const store = memoryStore(clock);
-  const calls = { codex: 0, claude: [] };
+  const calls = { codex: 0, claude: [], gemini: [] };
   const collector = new LimitsCollector({
     store,
     now: () => clock.ms,
@@ -51,6 +55,7 @@ function collectorWith(overrides = {}) {
     readCodexAppServerImpl: async () => { calls.codex += 1; return (overrides.codexAnswer || (() => ({ ok: false, error: 'not set' })))(); },
     readCodexRolloutImpl: overrides.rollout || null,
     runClaudeProbeImpl: async options => { calls.claude.push(options); return (overrides.claudeAnswer || (() => ({ ok: false, readings: [], error: 'not set' })))(options); },
+    readAgyUsageImpl: async options => { calls.gemini.push(options); return (overrides.agyAnswer || (() => ({ ok: false, error: 'not set' })))(options); },
   });
   return { clock, store, collector, calls };
 }
@@ -180,6 +185,113 @@ describe('parseCodexAppServerResult', () => {
   it('returns nothing rather than guessing at an unrecognisable answer', () => {
     assert.deepEqual(parseCodexAppServerResult(null).readings, []);
     assert.deepEqual(parseCodexAppServerResult({ rateLimits: { primary: { windowDurationMins: 300 } } }).readings, []);
+  });
+});
+
+// `agy usage --json` as a Google AI Pro account would print it: the shared
+// Gemini quota with both windows, and the third-party models' own quota.
+function agyUsage({ weeklyLeft = 0.88, fiveHourLeft = 0.78, groups } = {}) {
+  return {
+    conversation_id: '',
+    status: 'SUCCESS',
+    response: 'Gemini Models\tWeekly Limit Remaining\t88%\t2026-12-23T05:43:25Z',
+    command: {
+      name: 'usage',
+      data: {
+        description: 'Model quota for your account.',
+        groups: groups || [
+          {
+            name: 'Gemini Models',
+            description: 'Models within this group: Gemini 4 Hydrogen',
+            buckets: [
+              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: weeklyLeft, reset_time: iso(T0 + 4 * 86_400_000) },
+              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: fiveHourLeft, reset_time: iso(T0 + 134 * MIN) },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+              { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.42, reset_time: iso(T0 + 245 * MIN) },
+            ],
+          },
+        ],
+      },
+    },
+  };
+}
+
+describe('parseAgyUsage', () => {
+  const rows = parsed => parsed.readings.map(item => [item.key, item.percent, item.windowMinutes, item.scope]);
+
+  it('turns what is left into what is used, for both Gemini windows', () => {
+    const parsed = parseAgyUsage(agyUsage(), { now: T0 });
+    assert.equal(parsed.error, null);
+    assert.deepEqual(rows(parsed).slice(0, 2), [
+      ['seven_day', 12, 10080, null],
+      ['five_hour', 22, 300, null],
+    ]);
+    assert.ok(parsed.readings.every(item => item.provider === 'gemini'));
+    assert.equal(parsed.readings[0].resetsAt, iso(T0 + 4 * 86_400_000));
+  });
+
+  it('keeps another model group apart from the shared Gemini quota', () => {
+    const parsed = parseAgyUsage(agyUsage(), { now: T0 });
+    assert.deepEqual(rows(parsed).slice(2), [
+      ['seven_day:Claude and GPT', 0, 10080, 'Claude and GPT'],
+      ['five_hour:Claude and GPT', 58, 300, 'Claude and GPT'],
+    ]);
+  });
+
+  it('shows no reset for a window that has not started, rather than 1970', () => {
+    const parsed = parseAgyUsage(agyUsage(), { now: T0 });
+    assert.equal(parsed.readings[2].resetsAt, null);
+    const past = parseAgyUsage(agyUsage({ groups: [{ name: 'Gemini Models', buckets: [
+      { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5, reset_time: iso(T0 - MIN) },
+      { id: 'gemini-5h', window: '5h', remaining_fraction: 0.5 },
+    ] }] }), { now: T0 });
+    assert.deepEqual(past.readings.map(item => item.resetsAt), [null, null]);
+  });
+
+  it('reads a weekly-only account, as the Free and AI Plus plans are', () => {
+    const parsed = parseAgyUsage(agyUsage({ groups: [{ name: 'Gemini Models', buckets: [
+      { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.9891999959945679, reset_time: iso(T0 + 6 * 86_400_000) },
+    ] }] }), { now: T0 });
+    assert.deepEqual(rows(parsed), [['seven_day', 1.1, 10080, null]]);
+  });
+
+  it('names a window by its id or label when `window` is missing', () => {
+    const parsed = parseAgyUsage({ groups: [{ name: 'Gemini Models', buckets: [
+      { id: 'gemini-weekly', remaining_fraction: 0.25 },
+      { name: 'Five Hour Limit Remaining', remainingFraction: 0.5 },
+    ] }] }, { now: T0 });
+    assert.deepEqual(rows(parsed), [['seven_day', 75, 10080, null], ['five_hour', 50, 300, null]]);
+  });
+
+  it('leaves out a switched-off bucket and one without a number', () => {
+    const parsed = parseAgyUsage(agyUsage({ groups: [{ name: 'Gemini Models', buckets: [
+      { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0, reset_time: iso(T0 + 86_400_000) },
+      { id: 'gemini-5h', window: '5h', remaining_fraction: 1, disabled: true },
+      { id: 'gemini-credits', name: 'Requests', remaining_amount: 40 },
+    ] }] }), { now: T0 });
+    assert.deepEqual(rows(parsed), [['seven_day', 100, 10080, null]]);
+  });
+
+  it('gives a model with a pool of its own a scope, never the shared windows', () => {
+    const parsed = parseAgyUsage(agyUsage({ groups: [
+      { name: 'Gemini Models', buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.6 }] },
+      { name: 'Gemini Argon', buckets: [{ id: 'gemini-argon-wtu-weekly', window: 'weekly', remaining_fraction: 0.1 }] },
+    ] }), { now: T0 });
+    assert.deepEqual(rows(parsed), [['seven_day', 40, 10080, null], ['seven_day:Gemini Argon', 90, 10080, 'Gemini Argon']]);
+  });
+
+  it('says why when agy has no numbers to give', () => {
+    assert.match(parseAgyUsage({ status: 'ERROR', response: '', error: "authentication required. Run 'agy' to log in, then retry." }).error, /not signed in/);
+    assert.match(parseAgyUsage({ status: 'SUCCESS', response: '/usage is not available with a Gemini API key', command: { data: { groups: [] } } }).error, /API key/);
+    assert.match(parseAgyUsage({ status: 'SUCCESS', command: { data: { description: 'No account quota summary is available for this account.', groups: [] } } }).error, /No account quota summary/);
+    assert.match(parseAgyUsage({ status: 'SUCCESS', command: { data: { groups: [{ name: 'Gemini Models', buckets: [] }] } } }).error, /without any quota number/);
+    assert.match(parseAgyUsage('Gemini Models 88%').error, /other than a JSON object/);
+    assert.deepEqual(parseAgyUsage(null).readings, []);
   });
 });
 
@@ -410,6 +522,76 @@ describe('LimitsCollector: Codex check', () => {
   });
 });
 
+describe('LimitsCollector: Gemini check', () => {
+  const on = { settings: { geminiUsage: true, agyBin: '/opt/agy' } };
+
+  it('is off, and runs nothing, unless Antigravity is set up', async () => {
+    const { collector, calls } = collectorWith({ agyAnswer: () => ({ ok: true, result: agyUsage() }) });
+    const result = await collector.checkGemini();
+    assert.equal(result.ok, false);
+    assert.match(result.skipped, /CC_ANTIGRAVITY_ENABLED/);
+    assert.equal(calls.gemini.length, 0);
+    const gemini = collector.snapshot().providers.gemini;
+    assert.deepEqual(gemini.windows, []);
+    assert.equal(gemini.check.enabled, false);
+    assert.equal(gemini.check.error, null);
+    assert.equal(collector.snapshot().settings.geminiUsage, false);
+  });
+
+  it('stores what agy usage reports, from the configured CLI in the probe folder', async () => {
+    const built = collectorWith({ ...on, agyAnswer: () => ({ ok: true, result: agyUsage() }) });
+    built.collector.probeCwd = '/tmp/limits-probe';
+    assert.deepEqual(await built.collector.checkGemini(), { ok: true, via: 'agy-usage', readings: 4 });
+    assert.deepEqual(built.calls.gemini, [{ bin: '/opt/agy', cwd: '/tmp/limits-probe' }]);
+    const gemini = built.collector.snapshot().providers.gemini;
+    assert.deepEqual(gemini.windows.map(window => [window.label, window.percent, window.source, window.scope]), [
+      ['5-hour', 22, 'agy-usage', null],
+      ['5-hour · Claude and GPT', 58, 'agy-usage', 'Claude and GPT'],
+      ['Weekly', 12, 'agy-usage', null],
+      ['Weekly · Claude and GPT', 0, 'agy-usage', 'Claude and GPT'],
+    ]);
+    assert.equal(gemini.check.enabled, true);
+    assert.equal(gemini.check.via, 'agy-usage');
+    assert.equal(gemini.check.error, null);
+    assert.equal(gemini.stale, false);
+    assert.equal(gemini.plan, null);
+    assert.deepEqual(built.collector.history({ hours: 24 }).providers.gemini.seven_day.map(point => point.percent), [12]);
+  });
+
+  it('keeps the last reading and says why when a later check fails', async () => {
+    let answer = { ok: true, result: agyUsage() };
+    const { collector, clock } = collectorWith({ ...on, agyAnswer: () => answer });
+    await collector.checkGemini();
+    clock.ms += 15 * MIN;
+    answer = { ok: false, signedOut: true, error: 'Antigravity CLI is not signed in on this server (run `agy login` there)' };
+    const result = await collector.checkGemini();
+    assert.equal(result.ok, false);
+    const gemini = collector.snapshot().providers.gemini;
+    assert.match(gemini.check.error, /not signed in/);
+    assert.equal(gemini.windows.length, 4, 'the earlier reading stays, with its own time');
+    assert.equal(gemini.measuredAt, iso(T0));
+    assert.equal(gemini.check.lastOkAt, iso(T0));
+  });
+
+  it('reports an answer with no numbers instead of storing anything', async () => {
+    const { collector } = collectorWith({ ...on, agyAnswer: () => ({ ok: true, result: { status: 'SUCCESS', response: '/usage is not available with a Gemini API key', command: { data: { groups: [] } } } }) });
+    const result = await collector.checkGemini();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /API key/);
+    assert.deepEqual(collector.snapshot().providers.gemini.windows, []);
+  });
+
+  it('runs with the other two on the timer, and shares one run between callers', async () => {
+    const { collector, calls } = collectorWith({ ...on, agyAnswer: () => ({ ok: true, result: agyUsage() }) });
+    const [a, b] = await Promise.all([collector.checkGemini(), collector.checkGemini()]);
+    assert.deepEqual(a, b);
+    assert.equal(calls.gemini.length, 1);
+    const tick = await collector.tick();
+    assert.equal(tick.gemini.ok, true);
+    assert.equal(calls.gemini.length, 2);
+  });
+});
+
 describe('LimitsCollector: Claude check', () => {
   const windows = (five, seven) => ({
     ok: true,
@@ -534,7 +716,7 @@ describe('LimitsCollector: snapshot and history', () => {
     const { collector } = collectorWith({ settings: { checkMinutes: 30, claudeStaleMinutes: 120 } });
     collector.recordStatusline(statusline('s1', 1, 2));
     const snapshot = collector.snapshot();
-    assert.deepEqual(snapshot.settings, { checkMinutes: 30, claudeProbe: true, claudeStaleMinutes: 120, codexAppServer: true });
+    assert.deepEqual(snapshot.settings, { checkMinutes: 30, claudeProbe: true, claudeStaleMinutes: 120, codexAppServer: true, geminiUsage: false });
     assert.match(snapshot.providers.claude.check.waiting, /recent enough/);
     assert.equal(snapshot.generatedAt, iso(T0));
   });
@@ -795,6 +977,95 @@ describe('runClaudeProbe', () => {
   });
 });
 
+const AGY_CLI = `
+const mode = process.env.FAKE_AGY_MODE || 'ok';
+const args = process.argv.slice(2);
+if (process.env.FAKE_AGY_ARGS) require('node:fs').writeFileSync(process.env.FAKE_AGY_ARGS, JSON.stringify({ args, skip: process.env.CC_SKIP_REPORT, cwd: process.cwd() }));
+if (mode === 'old') { console.error('Error: unknown subcommand: usage'); process.exit(1); }
+if (args[0] !== 'usage' || args[1] !== '--json') { console.error('unexpected args'); process.exit(2); }
+if (mode === 'signed-out') { console.error("Error: authentication required. Run 'agy' to log in, then retry."); process.exit(1); }
+if (mode === 'api-key') { console.error('/usage is not available with a Gemini API key'); process.exit(2); }
+if (mode === 'crash') { console.error('panic: something else entirely'); process.exit(3); }
+if (mode === 'silent') { setInterval(() => {}, 1000); }
+else {
+  const answer = { status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [
+    { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.75, reset_time: '2099-01-01T00:00:00Z' },
+    { id: 'gemini-5h', window: '5h', remaining_fraction: 0.5 },
+  ] }] } } };
+  if (mode === 'pretty') process.stdout.write('A newer version of agy is available.\\n' + JSON.stringify(answer, null, 2) + '\\n');
+  else process.stdout.write(JSON.stringify(answer) + '\\n');
+}
+`;
+
+describe('readAgyUsage', () => {
+  function withMode(mode) {
+    const previous = process.env.FAKE_AGY_MODE;
+    process.env.FAKE_AGY_MODE = mode;
+    cleanups.push(() => { if (previous === undefined) delete process.env.FAKE_AGY_MODE; else process.env.FAKE_AGY_MODE = previous; });
+  }
+  const keys = answer => parseAgyUsage(answer.result, { now: T0 }).readings.map(item => [item.key, item.percent]);
+
+  it('runs `agy usage --json` in its own folder, with the hooks told to stay quiet', async () => {
+    withMode('ok');
+    const { path, dir } = fakeCli('agy', AGY_CLI);
+    const argsFile = join(dir, 'args.json');
+    process.env.FAKE_AGY_ARGS = argsFile;
+    cleanups.push(() => { delete process.env.FAKE_AGY_ARGS; });
+    const cwd = join(dir, 'probe', 'cwd');
+    const answer = await readAgyUsage({ bin: path, cwd, timeoutMs: 10_000 });
+    assert.equal(answer.ok, true);
+    assert.deepEqual(keys(answer), [['seven_day', 25], ['five_hour', 50]]);
+    const { readFileSync, realpathSync } = await import('node:fs');
+    const seen = JSON.parse(readFileSync(argsFile, 'utf8'));
+    assert.deepEqual(seen.args, ['usage', '--json'], 'the quota command, never a prompt');
+    assert.equal(seen.skip, '1');
+    assert.equal(realpathSync(seen.cwd), realpathSync(cwd));
+  });
+
+  it('finds the answer when it is pretty-printed under a notice', async () => {
+    withMode('pretty');
+    const { path } = fakeCli('agy', AGY_CLI);
+    const answer = await readAgyUsage({ bin: path, timeoutMs: 10_000 });
+    assert.equal(answer.ok, true);
+    assert.deepEqual(keys(answer), [['seven_day', 25], ['five_hour', 50]]);
+  });
+
+  it('says what to do when agy is signed out, on an API key, or too old', async () => {
+    const { path } = fakeCli('agy', AGY_CLI);
+    withMode('signed-out');
+    const signedOut = await readAgyUsage({ bin: path, timeoutMs: 10_000 });
+    assert.equal(signedOut.ok, false);
+    assert.equal(signedOut.signedOut, true);
+    assert.match(signedOut.error, /agy login/);
+
+    process.env.FAKE_AGY_MODE = 'api-key';
+    const apiKey = await readAgyUsage({ bin: path, timeoutMs: 10_000 });
+    assert.equal(apiKey.apiKey, true);
+    assert.match(apiKey.error, /no account quota/);
+
+    process.env.FAKE_AGY_MODE = 'old';
+    const old = await readAgyUsage({ bin: path, timeoutMs: 10_000 });
+    assert.equal(old.unsupported, true);
+    assert.match(old.error, /agy update/);
+  });
+
+  it('reports a CLI that fails some other way, never answers, or is not installed', async () => {
+    const { path, dir } = fakeCli('agy', AGY_CLI);
+    withMode('crash');
+    assert.match((await readAgyUsage({ bin: path, timeoutMs: 10_000 })).error, /something else entirely/);
+
+    process.env.FAKE_AGY_MODE = 'silent';
+    const silent = await readAgyUsage({ bin: path, timeoutMs: 400 });
+    assert.equal(silent.ok, false);
+    assert.match(silent.error, /did not answer in time/);
+
+    const missing = await readAgyUsage({ bin: join(dir, 'no-such-agy'), timeoutMs: 10_000 });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.missing, true);
+    assert.match(missing.error, /CC_ANTIGRAVITY_BIN/);
+  });
+});
+
 // ─── routes ───
 
 describe('limit routes', () => {
@@ -814,6 +1085,7 @@ describe('limit routes', () => {
     const snapshot = (await fastify.inject({ method: 'GET', url: '/api/limits/snapshot' })).json();
     assert.deepEqual(snapshot.providers.claude.windows.map(window => [window.key, window.percent]), [['five_hour', 23.5], ['seven_day', 41.2]]);
     assert.deepEqual(snapshot.providers.codex.windows, []);
+    assert.deepEqual(snapshot.providers.gemini.windows, [], 'always there, so a reader can tell "not set up" from "missing"');
     assert.ok(!JSON.stringify(snapshot).includes('fingerprint'));
   });
 
@@ -849,7 +1121,25 @@ describe('limit routes', () => {
     assert.equal(both.results.claude.ok, true);
     assert.equal(both.snapshot.providers.claude.windows[0].percent, 9);
 
-    const bad = await fastify.inject({ method: 'POST', url: '/api/limits/check', payload: { provider: 'gemini' } });
+    assert.match(both.results.gemini.skipped, /off/, 'asked with the others, and says it is not set up');
+
+    const bad = await fastify.inject({ method: 'POST', url: '/api/limits/check', payload: { provider: 'copilot' } });
     assert.equal(bad.statusCode, 400);
+  });
+
+  it('checks Gemini on request where Antigravity is set up', async () => {
+    const { fastify, calls } = await app({
+      settings: { geminiUsage: true },
+      agyAnswer: () => ({ ok: true, result: agyUsage() }),
+    });
+    const body = (await fastify.inject({ method: 'POST', url: '/api/limits/check', payload: { provider: 'gemini' } })).json();
+    assert.deepEqual(Object.keys(body.results), ['gemini']);
+    assert.equal(body.results.gemini.ok, true);
+    assert.equal(calls.codex, 0);
+    assert.equal(calls.claude.length, 0);
+    assert.deepEqual(
+      body.snapshot.providers.gemini.windows.filter(window => !window.scope).map(window => [window.key, window.percent]),
+      [['five_hour', 22], ['seven_day', 12]],
+    );
   });
 });

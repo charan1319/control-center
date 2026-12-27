@@ -213,6 +213,7 @@ Use Antigravity CLI (`agy`) for a personal Google account on the Free, Pro, or U
 
 3. From the Control Center checkout, run `python3 hooks/register-antigravity-hooks.py`. The script adds Control Center reporting to `~/.gemini/config/hooks.json` and preserves your other hooks. [Antigravity hook configuration](https://antigravity.google/docs/hooks/#managing-hooks-in-antigravity-cli)
 4. Add `CC_ANTIGRAVITY_ENABLED=true` to Control Center’s `.env`. If the service’s `PATH` does not include `agy`, set `CC_ANTIGRAVITY_BIN` to its absolute path, for example `/home/your-user/.local/bin/agy`. Run `npm run build`, restart Control Center, and select **Antigravity CLI** in **New Session**.
+   With `CC_ANTIGRAVITY_ENABLED=true`, Control Center also reads the account's Gemini quota on a timer and shows it in the Limits view. [Gemini quota](#gemini-quota-through-antigravity-cli)
 5. If Antigravity is waiting for setup or its first prompt, open **Terminal** on the pending launch card. The session card appears when Antigravity reports the conversation. Use **Terminal** to approve tools and run `/model` to choose a Gemini model available to your account. [Antigravity CLI commands](https://antigravity.google/docs/cli/reference/)
 
 For a manually launched `agy` session inside tmux, run it in its own tmux session and set `CC_SERVER_URL` if your Control Center uses a non-default address. Set `CC_SKIP_REPORT=1` for headless runs inside tmux. To remove the hooks, run `python3 hooks/register-antigravity-hooks.py --remove`.
@@ -405,12 +406,15 @@ Before restarting, verify that the tmux server and agent processes are outside
 
 ---
 
-## Plan Limits (Claude Code and Codex)
+## Plan Limits (Claude Code, Codex and Gemini)
 
-The header shows how much of the 5-hour and weekly windows each CLI has used.
-**Pace & history** (or **Details** on a wide screen) opens the Limits view: each
-window with the time it was read and what it was read from, where it will end
-at the current rate, and the line it has followed since it opened.
+The header shows how much of the 5-hour and weekly windows Claude Code and
+Codex have used. **Pace & history** (or **Details** on a wide screen) opens the
+Limits view: each window with the time it was read and what it was read from,
+where it will end at the current rate, and the line it has followed since it
+opened. Where Antigravity CLI is set up, the Limits view has a Gemini card too
+(see [Gemini quota](#gemini-quota-through-antigravity-cli)); the header stays
+with the two CLIs.
 
 The server takes readings on a timer and keeps them in the database, so the
 numbers are there with no dashboard open:
@@ -428,6 +432,7 @@ Where a reading comes from:
 | `codex app-server` | The Codex CLI's own `account/rateLimits/read`. Needs Codex signed in with ChatGPT. | None |
 | Codex session file | The windows Codex records in its rollouts, as of the last time it ran. Used when `codex app-server` gives no answer. | None |
 | Usage endpoint | What the header's on-demand reader fetched (see `CC_CLAUDE_LIMITS_API` in `.env.example`). Recorded when that reader runs; the timer never calls it. | None |
+| `agy usage --json` | The Antigravity CLI's own quota command, for the Google account signed in on the server. Weekly on Free and AI Plus plans; five-hour and weekly on Pro and Ultra. Off unless Antigravity is set up. | None |
 
 The header keeps its own on-demand reader. Where that reader has no percentages
 for a CLI (for example with `CC_CLAUDE_LIMITS_API=false`, or when its endpoint
@@ -457,6 +462,38 @@ python3 hooks/register-claude-statusline.py --remove ~/.claude/hooks/cc-statusli
 If you later replace the status line with `/statusline` in Claude Code, the
 reports stop; run the register command again to put the script back in front.
 
+### Gemini quota (through Antigravity CLI)
+
+A personal Google account (Free, AI Plus, Pro or Ultra) runs Gemini through
+Antigravity CLI, so that is where its quota is reported. Once
+[Antigravity is set up](#antigravity-cli-with-google-sign-in) and
+`CC_ANTIGRAVITY_ENABLED=true`, the timer runs `agy usage --json` with the other
+checks and the Limits view gains a **Gemini** card. The command starts no
+conversation and sends nothing to a model, so a check uses no quota. It starts
+in the same empty folder as the Claude check.
+
+```bash
+agy usage --json          # what the check runs; needs Antigravity CLI 1.5.22 or newer
+curl -s http://127.0.0.1:7700/api/limits/snapshot | jq '.providers.gemini'
+```
+
+- `providers.gemini` is always in the snapshot. Until Antigravity is set up it
+  has no windows and `check.enabled` is `false`.
+- The account's shared Gemini quota is the pair of windows with no `scope`.
+  Other model groups Antigravity reports, such as its Claude and GPT models,
+  are kept as separate windows named after the group.
+- The card says why when there is no number: `agy` is not on the service's
+  `PATH` (set `CC_ANTIGRAVITY_BIN`), it is signed out (`agy login`), it is older
+  than 1.5.22 (`agy update`), or it is signed in with a Gemini API key, which
+  has no account quota.
+- Set `CC_LIMITS_GEMINI=false` to keep Antigravity sessions without the quota
+  check, or `CC_LIMITS_GEMINI=true` to read quota without offering sessions.
+
+Google documents the command but not its JSON, so the fields are read as
+third-party tools read them today and anything unrecognised is left out. The
+plan's name and AI credits are not read. Gemini CLI itself (API key or Code
+Assist sign-in) has no account quota to report.
+
 ### Settings
 
 All optional, in `.env` (see `.env.example` for the full notes):
@@ -467,7 +504,8 @@ All optional, in `.env` (see `.env.example` for the full notes):
 | `CC_LIMITS_CLAUDE_STALE_MINUTES` | `60` | The timer asks Claude only when no reading is newer than this (minimum 10). Higher means fewer requests. |
 | `CC_LIMITS_CLAUDE_PROBE` | `true` | `false` never spends a request: Claude readings then come from the status line only. |
 | `CC_LIMITS_CODEX_APP_SERVER` | `true` | `false` reads Codex from its session files only. |
-| `CC_CLAUDE_BIN`, `CC_CODEX_BIN` | `claude`, `codex` | Full paths, when the service's `PATH` does not include the CLIs. |
+| `CC_LIMITS_GEMINI` | follows `CC_ANTIGRAVITY_ENABLED` | `true` or `false` turns the Gemini quota check on or off whatever that setting says. |
+| `CC_CLAUDE_BIN`, `CC_CODEX_BIN`, `CC_ANTIGRAVITY_BIN` | `claude`, `codex`, `agy` | Full paths, when the service's `PATH` does not include the CLIs. |
 
 Headless checks that return no limits are spaced out on their own (two tries,
 then one every six hours, then one a day), and none is made while a window is
